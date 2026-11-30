@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.6
 
-FROM oven/bun:1.3 AS runner
+FROM oven/bun:1.4.5 AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
