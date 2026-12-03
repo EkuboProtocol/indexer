@@ -23,6 +23,7 @@ import {
 } from "viem";
 import postgres from "postgres";
 import { logger } from "../_shared/logger";
+import { postgresTls } from "../_shared/pgTls";
 
 export const DEFAULT_MULTICALL3_ADDRESS: Address =
   "0xcA11bde05977b3631167028862bE2a173976CA11";
@@ -439,6 +440,7 @@ export function startUiMultiplierRefresher({
   config: UiMultiplierRefresherConfig;
 }): () => Promise<void> {
   const sql = postgres(pgConnectionString, {
+    ssl: postgresTls(),
     max: 1,
     connect_timeout: 10,
     types: { bigint: postgres.BigInt },

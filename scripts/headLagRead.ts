@@ -1,4 +1,5 @@
 import { SQL } from "bun";
+import { postgresTls } from "../src/_shared/pgTls";
 import type { CursorRow } from "./headLagRules";
 
 /**
@@ -10,7 +11,12 @@ export async function readCursors(
   url: string | undefined,
 ): Promise<CursorRow[]> {
   if (!url) throw new Error("PG_CONNECTION_STRING is required");
-  const sql = new SQL(url, { max: 1, connectionTimeout: 10, idleTimeout: 5 });
+  const sql = new SQL(url, {
+    tls: postgresTls(),
+    max: 1,
+    connectionTimeout: 10,
+    idleTimeout: 5,
+  });
   try {
     const rows = await sql.begin("read only", async (tx) => {
       await tx`SET LOCAL statement_timeout = '15s'`;

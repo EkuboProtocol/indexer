@@ -14,7 +14,16 @@ jobs:
       PGUSER: ${{ secrets.PG_DUMP_USER }}
       PGDATABASE: ${{ secrets.PG_DUMP_DATABASE }}
       PGPASSWORD: ${{ secrets.PG_DUMP_PASSWORD }}
+      # Verify the server's certificate and host name against the cluster CA
+      # before sending the password; libpq's default (`prefer`) checks neither.
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: certs/digitalocean-ekubo-db-nyc1-ca.crt
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: certs/
+          sparse-checkout-cone-mode: false
+
       - name: Install PostgreSQL 18 client
         run: |
           sudo apt-get update

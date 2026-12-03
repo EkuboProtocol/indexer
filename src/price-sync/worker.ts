@@ -1,5 +1,6 @@
 import { Clock, Duration, Effect, Schedule } from "effect";
 import postgres, { type Sql } from "postgres";
+import { postgresTls } from "../_shared/pgTls";
 import { loadPriceSyncConfig } from "./config";
 import { PriceSyncError, tryPriceSync } from "./errors";
 import { makeChainlinkCatalogCache } from "./fetchers/chainlinkCatalog";
@@ -28,6 +29,7 @@ export function acquireSql(connectionString: string) {
     Effect.sync(
       () =>
         postgres(connectionString, {
+          ssl: postgresTls(),
           connect_timeout: 5,
           types: { bigint: postgres.BigInt },
           connection: {

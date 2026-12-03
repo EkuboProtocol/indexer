@@ -2,6 +2,7 @@ import type { Sql, TransactionSql } from "postgres";
 import { type EventKey } from "./eventKey";
 import postgres from "postgres";
 import { pollForAdvisoryLock } from "./advisoryLockPoll";
+import { postgresTls } from "./pgTls";
 import { logger } from "./logger";
 
 export type NumericValue = bigint | number | `0x${string}`;
@@ -467,6 +468,7 @@ export class DAO {
 
   public static create(pgConnectionString: string, chainId: bigint): DAO {
     const sql = postgres(pgConnectionString, {
+      ssl: postgresTls(),
       connect_timeout: 5,
       idle_timeout: 0,
       max_lifetime: null,
