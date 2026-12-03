@@ -7,6 +7,7 @@ interface CommonConfiguration {
   STARTING_CURSOR_BLOCK_NUMBER: string;
 
   PG_CONNECTION_STRING: string;
+  PG_SSL_ROOT_CERT?: string; // PEM CA the database certificate must chain to; required in production
 
   NO_BLOCKS_TIMEOUT_MS: string; // Time in milliseconds before exiting if no blocks are received
   MAX_REORG_DEPTH?: string; // Deepest rollback, in blocks below the persisted cursor, the worker will delete; unset means no limit beyond persisted finality

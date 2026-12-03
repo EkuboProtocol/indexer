@@ -21,6 +21,7 @@
  */
 import postgres from "postgres";
 import { loadHexAddresses } from "../src/_shared/loadHexAddresses";
+import { postgresTls } from "../src/_shared/pgTls";
 import { createEventProcessors } from "../src/starknet/eventProcessors";
 import {
   createStarknetAdapter,
@@ -91,6 +92,7 @@ for (let start = from; start <= to; start += CHUNK) {
 console.log(`\nstream produced ${fromStream.size} Swapped events`);
 
 const sql = postgres(process.env.PG_CONNECTION_STRING!, {
+  ssl: postgresTls(),
   types: { bigint: postgres.BigInt },
 });
 const chainId = BigInt(process.env.CHAIN_ID!);

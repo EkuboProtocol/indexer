@@ -103,7 +103,9 @@ The image sets `NODE_ENV=production`, and in production a worker exits at
 startup unless its `EVM_RPC_URL` or `STARKNET_RPC_URL` is set in the process
 environment. The image still contains the committed `.env.evm.*` files, but their
 key-free public URLs are only for local runs. Pass `-e NODE_ENV=development` to
-use them from the image.
+use them from the image. In production every database connection also needs
+`PG_SSL_ROOT_CERT` (for the production cluster,
+`/app/certs/digitalocean-ekubo-db-nyc1-ca.crt`).
 
 ### Running scripts from the Docker image
 
@@ -446,13 +448,34 @@ Migration files live under `migrations/` and execute in order via `scripts/migra
 The DigitalOcean Apps spec in `.do/app.yaml` documents the full production stack:
 
 - Workers for each network (e.g.: `starknet-mainnet`, `eth-mainnet`, `base-mainnet`) that run the corresponding network entrypoint (`bun src/starknet.ts` or `bun src/evm.ts`) with the appropriate `NETWORK` value, pulling the published Docker image (`ghcr.io/ekuboprotocol/indexer:${IMAGE_TAG}`).
-- Managed Postgres (`indexer-db-nyc1`) wired in via the `PG_CONNECTION_STRING` env var, alongside the per-worker RPC secrets (`EVM_RPC_URL`, `STARKNET_RPC_URL`).
+- Managed Postgres (`ekubo-db-nyc1`) wired in via the `PG_CONNECTION_STRING` env var, verified against the cluster CA named by `PG_SSL_ROOT_CERT`, alongside the per-worker RPC secrets (`EVM_RPC_URL`, `STARKNET_RPC_URL`).
 - A `run-migrations` pre-deploy job and the long-running `src/price-sync/index.ts` process. Each price source/chain job has an independent timer, with separately configured CoinGecko and Chainlink cadences. The app spec discovers Chainlink feeds for eligible tokens on Ethereum, Base, Arbitrum, and Robinhood through Chainlink's multi-network catalogs and the existing Alchemy API key secret.
 - Alerts, emailed by App Platform: a failed deployment, and for every worker sustained CPU or memory saturation and container restarts. The thresholds and the measurements behind them are in the comment above `alerts: &worker-alerts`.
 
 Use this file as a base to recreate the stack in a new DigitalOcean App Platform project or as a reference for configuring similar infrastructure elsewhere.
 
 ## Breaking changelog (tracking as of 2025-11-17)
+
+### 2026-12-03: Database TLS is verified; `NODE_TLS_REJECT_UNAUTHORIZED=0` removed (no schema change)
+
+- `.do/app.yaml` no longer sets `NODE_TLS_REJECT_UNAUTHORIZED=0`, which had
+  turned off certificate checks for every outbound connection of every worker
+  (Postgres, RPC providers, CoinGecko, the quoter).
+- Every Postgres client (workers, price sync, `indexer-monitor`, the
+  `run-migrations` job and the operator scripts) now verifies the server's
+  certificate chain and host name against `PG_SSL_ROOT_CERT`, overriding the
+  connection string's `sslmode=require` (which encrypts but checks nothing).
+  The image ships the public CA of `ekubo-db-nyc1` in `certs/` and the app spec
+  points `PG_SSL_ROOT_CERT` at it. In production (`NODE_ENV=production`, any
+  case) a process exits at its first database connection if the variable is
+  unset. Locally it is optional; set it in `.env.local` to verify a TLS
+  database.
+- The nightly `pg-dump.yaml` workflow connects with `sslmode=verify-full`
+  against the same CA.
+- No operator action for this deploy. If the cluster is ever replaced or its
+  CA rotated, replace `certs/digitalocean-ekubo-db-nyc1-ca.crt` (from
+  `doctl databases get-ca <cluster-id>`) before switching
+  `PG_CONNECTION_STRING`, or every worker will refuse to connect.
 
 ### 2026-11-23: token UI multipliers (00141, additive)
 

@@ -1,6 +1,7 @@
 import postgres from "postgres";
 import { createPublicClient, http } from "viem";
 import type { ChainAdapter } from "../src/_shared/blockStream";
+import { postgresTls } from "../src/_shared/pgTls";
 import { loadConfig } from "../src/config";
 import { createEvmProcessors } from "../src/evm";
 import { createEvmAdapter } from "../src/evm/logStream";
@@ -59,6 +60,7 @@ async function createAuditAdapter(
 const adapter = await createAuditAdapter(rpcUrl);
 
 const sql = postgres(process.env.PG_CONNECTION_STRING!, {
+  ssl: postgresTls(),
   max: 1,
   connection: { default_transaction_read_only: true },
 });

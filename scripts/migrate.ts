@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import postgres from "postgres";
 import shift from "postgres-shift";
+import { postgresTls } from "../src/_shared/pgTls";
 import { loadConfig } from "../src/config";
 
 loadConfig();
@@ -13,6 +14,7 @@ async function main() {
   }
 
   const sql = postgres(connectionString, {
+    ssl: postgresTls(),
     idle_timeout: 1,
   });
 

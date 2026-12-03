@@ -14,6 +14,7 @@ RUN bun ci --omit=dev
 COPY src ./src
 COPY scripts ./scripts
 COPY migrations ./migrations
+COPY certs ./certs
 COPY .env* ./
 
 RUN chmod +x scripts/restart.sh

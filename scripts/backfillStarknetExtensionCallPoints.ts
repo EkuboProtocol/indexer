@@ -7,6 +7,7 @@
  * resets a cursor or replays pool events. Requires RPC event positions (v0.10).
  */
 import postgres from "postgres";
+import { postgresTls } from "../src/_shared/pgTls";
 import { loadConfig } from "../src/config";
 import { createStarknetRpc } from "../src/starknet/eventStream";
 import {
@@ -140,7 +141,10 @@ async function main() {
   }
   const chain = BigInt(CHAIN_ID).toString();
   const core = BigInt(CORE_ADDRESS).toString();
-  const sql = postgres(PG_CONNECTION_STRING, { max: 1 });
+  const sql = postgres(PG_CONNECTION_STRING, {
+    ssl: postgresTls(),
+    max: 1,
+  });
   const rpc = createStarknetRpc(STARKNET_RPC_URL);
   try {
     if (
