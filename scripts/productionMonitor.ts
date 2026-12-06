@@ -98,8 +98,12 @@ async function checkHead(): Promise<void> {
   await send(report);
 }
 
+// Each chain's verdict is posted as soon as its audit ends, not once per
+// cycle: an audit may take up to two 10-minute attempts, so a cycle of failing
+// audits can outlast the receiver's 75-minute freshness window. Posting only at
+// the end turned such failures into silence (`no-report`) instead of
+// `check-failing`.
 async function checkGaps(): Promise<void> {
-  const results = [];
   for (const chain of gapChains) {
     const result = await auditChain(
       chain,
@@ -107,9 +111,8 @@ async function checkGaps(): Promise<void> {
       retrySeconds,
     );
     log({ kind: "event-gap", result });
-    results.push(result);
+    await send(gapReport([result]));
   }
-  await send(gapReport(results));
 }
 
 async function every(intervalMs: number, task: () => Promise<void>) {

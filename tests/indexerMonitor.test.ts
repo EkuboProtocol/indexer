@@ -142,6 +142,34 @@ describe("receiver", () => {
     );
   });
 
+  it("keeps each chain's verdict when chains are reported one at a time", () => {
+    const one = (chain: string, outcome: string) => ({
+      kind: "event-gaps",
+      chains: [{ chain, outcome }],
+    });
+    let state = feed([
+      [t0, headOk()],
+      [t0, one("mainnet", "ok")],
+      [t0 + minute, one("starknet/mainnet", "ok")],
+    ]);
+    expect(monitor(state, expected, t0 + 2 * minute).status).toBe(200);
+    // A slow, failing cycle: each failure arrives as it happens, so the
+    // receiver says the check is failing rather than that it went silent.
+    const now = t0 + GAP_MAX_AGE_MS + 2 * minute;
+    state = feed(
+      [
+        [t0 + 20 * minute, one("mainnet", "check_failed")],
+        [t0 + 40 * minute, one("starknet/mainnet", "check_failed")],
+        [now, headOk()],
+      ],
+      state,
+    );
+    expect(monitor(state, expected, now).body).toBe(
+      "indexer-monitor-unavailable event-gap=check-failing:mainnet,starknet/mainnet",
+    );
+    expect(observations(state, expected).status).toBe(200);
+  });
+
   it("flags a head-lag report that leaves out an expected chain", () => {
     const state = feed([
       [t0, { kind: "head-lag", ok: true, chains: ["eth"], lagging: [] }],
