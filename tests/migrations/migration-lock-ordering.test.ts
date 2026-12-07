@@ -36,6 +36,7 @@ for (const migration of [
   "00137_twamm_hourly_volume",
   "00142_zero_seed_launch",
   "00143_hourly_price_ohlc",
+  "00144_hourly_pool_price_history",
 ]) {
   test(`${migration} parks the indexer workers before taking any other lock`, async () => {
     expect(await leadingStatements(migration)).toEqual([
