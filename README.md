@@ -456,6 +456,28 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-07: hourly pool price history (00144, additive)
+
+`00144_hourly_pool_price_history` adds a per-pool UTC-hour summary for all
+indexed chains. It uses every swap's post-swap sqrt ratio and absolute token
+deltas, not the dust-filtered pair execution prices. New writes and reorgs
+maintain it transactionally. The migration does not scan historical swaps or
+start a backfill. It briefly locks live writes to install the triggers.
+
+After the migration, run `bun scripts/backfillHourlyPoolPriceHistory.ts` with
+production's `PG_CONNECTION_STRING` and TLS configuration. `BATCH_HOURS`
+(default 6) and `PAUSE_MS` (default 200) bound each transaction's window and
+throttle the scan. Run one instance off-peak and monitor DB load and indexer
+lag. Stop on any regression; restarting resumes the committed cursor. The
+backfill takes the same per-pool advisory lock as the trigger and skips empty
+periods using the swaps index. It has no effect on the existing API until
+cutover.
+
+Before deploying the API reader, confirm `through_pool >= last_pool` in
+`hourly_pool_price_backfill`, verify API-role access, and compare raw and
+summary candles for busy pools. If the reader must be rolled back, redeploy
+its previous source; leave the additive tables in place during rollback.
+
 ### 2026-12-07: hourly open, high, low and close per pair (00143, additive)
 
 **`00143_hourly_price_ohlc`. `hourly_price_data` gains nullable

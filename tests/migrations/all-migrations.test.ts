@@ -24,6 +24,7 @@ test("all migrations apply successfully", async () => {
   // 00139 adds five MEVCapture v2.1 tables and the pool-states view; 00141
   // adds the token UI multiplier table and its effective-value view; 00142
   // adds eight zero-seed launch tables and the launch claims view; 00143 adds
-  // the hourly OHLC backfill progress table.
-  expect(result).toBe(108);
+  // the hourly OHLC backfill progress table; 00144 adds the hourly per-pool
+  // summary and its backfill progress table.
+  expect(result).toBe(110);
 });
