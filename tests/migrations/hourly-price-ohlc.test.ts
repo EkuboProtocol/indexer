@@ -186,7 +186,7 @@ test("hourly OHLC follows swaps, reorgs and the backfill", async () => {
   await expectMatchesSwaps();
 
   // Backfill: forget everything and rebuild it in small batches.
-  const { rows: before } = await client.query(
+  const { rows: before } = await client.query<Record<string, unknown>>(
     `SELECT * FROM hourly_price_data ORDER BY chain_id, token0, token1, hour`,
   );
   await client.query(`
@@ -226,7 +226,7 @@ test("hourly OHLC follows swaps, reorgs and the backfill", async () => {
   expect(total).toBe(before.length - 1);
   await expectMatchesSwaps();
 
-  const { rows: after } = await client.query(
+  const { rows: after } = await client.query<Record<string, unknown>>(
     `SELECT * FROM hourly_price_data ORDER BY chain_id, token0, token1, hour`,
   );
   // Apart from the late swap's row, the backfill reproduces the live trigger.
