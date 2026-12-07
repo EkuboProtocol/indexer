@@ -456,6 +456,36 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-07: daily token-price closes (00146, additive)
+
+`00146_daily_token_price_closes` adds a UTC daily projection of hourly token
+prices for all indexed chains. It does not replace hourly history or change
+any API response or scheduled job. Before migration, under the production
+release gate, prevent new executions of `prune_erc20_tokens_usd_prices` and
+wait for any old function invocation to finish; restore the existing hourly
+schedule once the new function is committed. The price writer can stay up.
+
+Run `scripts/backfillDailyTokenPriceCloses.sql` with psql on the primary in a
+single session, **without** psql's single-transaction option. Run one copy.
+The snapshot scan does not lock out pruning; each UTC day merges in its own
+transaction, using a 1 s lock wait and a 2 s statement budget. A timeout stops
+backfill without publishing new coverage. Rerun after the overlapping prune
+finishes; committed rows are safe to merge again. Check replica lag, prune
+runtime and price freshness before and during backfill. Stop on timeouts or
+unexpected degradation; do not raise limits without reviewing the cause.
+
+The reader must use the same statement snapshot for the coverage row and
+price rows. NULL coverage means use the existing lookup. Require both days
+of the price window to be covered and fully retained: the prior day must
+start on or after `coverage_start` and on or after the first UTC midnight
+strictly after `retain_from` (when set). Keep the original raw/hourly lookup
+for dates that can still read raw prices, and keep latest-price fallback when
+no observation exists. A delayed prune must not advance coverage by wall
+clock. Verify projection, reader privileges and chart parity before releasing
+any reader. Roll back the reader first; leave hourly history and pruning
+intact. To remove the additive tables later, separately drain prune and
+restore the `00134` function body before dropping them.
+
 ### 2026-12-07: overview TVL and volume rollups (00145, additive)
 
 `00145_overview_token_rollups` adds UTC-day and UTC-hour totals by chain and

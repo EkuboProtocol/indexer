@@ -149,6 +149,56 @@ test("observations retained while valid fold in later and only replace earlier o
   }
 });
 
+test("daily closes follow late prices and expire with the last retained hour", async () => {
+  const client = await createClient();
+  try {
+    await setup(client);
+    await client.query(`SET TIME ZONE 'Asia/Kolkata'`);
+    await insertPrice(client, 1, "2026-09-12 11:30Z", "ss1", 1);
+    await insertPrice(client, 1, "2026-09-12 12:10Z", "ss1", 2);
+    await insertPrice(client, 1, "2026-09-12 12:40Z", "cl1", 3, AS_OF);
+    await insertPrice(client, 1, "2026-09-12 12:40Z", "qp1", 4, AS_OF);
+    const read = () =>
+      client.query<{ value: number; ready: boolean }>(`
+        SELECT value, coverage_start IS NOT NULL AS ready
+        FROM erc20_tokens_usd_prices_daily CROSS JOIN erc20_tokens_usd_prices_daily_state
+        WHERE day_start = '2026-09-12 00:00Z' AND token_address = 1
+      `);
+
+    expect(await prune(client)).toBe(2);
+    expect((await read()).rows).toEqual([{ value: 2, ready: false }]);
+    expect(await prune(client, "2026-10-13 12:00:01Z")).toBe(2);
+    expect((await read()).rows).toEqual([]);
+
+    // A historical re-run cannot reintroduce an hour past the recorded floor.
+    await insertPrice(client, 1, "2026-09-12 12:59Z", "ss1", 5);
+    expect(await prune(client)).toBe(1);
+    expect((await hourly(client)).map((row) => row.value)).toEqual([]);
+    expect((await read()).rows).toEqual([]);
+  } finally {
+    await client.close();
+  }
+});
+
+test("daily closes update when a late, tied observation wins in a surviving hour", async () => {
+  const client = await createClient();
+  try {
+    await setup(client);
+    await insertPrice(client, 1, "2026-09-13 12:40Z", "cl1", 3);
+    await insertPrice(client, 1, "2026-09-13 12:40Z", "qp1", 4, AS_OF);
+    const read = () =>
+      client.query<{ value: number }>(
+        `SELECT value FROM erc20_tokens_usd_prices_daily`,
+      );
+    expect(await prune(client)).toBe(1);
+    expect((await read()).rows).toEqual([{ value: 3 }]);
+    expect(await prune(client, "2026-10-13 12:00:01Z")).toBe(1);
+    expect((await read()).rows).toEqual([{ value: 4 }]);
+  } finally {
+    await client.close();
+  }
+});
+
 test("hourly history is kept for 31 days", async () => {
   const client = await createClient();
   try {
