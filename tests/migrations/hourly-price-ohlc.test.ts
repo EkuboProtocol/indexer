@@ -241,4 +241,33 @@ test("hourly OHLC follows swaps, reorgs and the backfill", async () => {
         ),
     );
   expect(strip(after)).toEqual(strip(before));
+
+  // The pg_cron step walks the same backfill from its progress table.
+  await client.query(`
+    UPDATE hourly_price_data SET dust_threshold0 = NULL, dust_threshold1 = NULL,
+      min_price = NULL, max_price = NULL, open_price = NULL, open_event_id = NULL,
+      close_price = NULL, close_event_id = NULL, volume0 = NULL, volume1 = NULL,
+      swap_count = NULL
+  `);
+  await client.query(
+    `INSERT INTO hourly_price_ohlc_backfill (chain_id) VALUES ($1)`,
+    [CHAIN_ID],
+  );
+  const {
+    rows: [step],
+  } = await client.query<{ updated: string }>(
+    `SELECT hourly_price_ohlc_backfill_step(4, '1 hour')::text AS updated`,
+  );
+  expect(Number(step.updated)).toBe(after.length);
+  const {
+    rows: [progress],
+  } = await client.query<{ done: boolean; examined: string }>(
+    `SELECT done, examined::text FROM hourly_price_ohlc_backfill`,
+  );
+  expect(progress).toEqual({ done: true, examined: String(after.length) });
+  await expectMatchesSwaps();
+  const { rows: rebuilt } = await client.query<Record<string, unknown>>(
+    `SELECT * FROM hourly_price_data ORDER BY chain_id, token0, token1, hour`,
+  );
+  expect(rebuilt).toEqual(after);
 });

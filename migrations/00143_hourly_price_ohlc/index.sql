@@ -486,3 +486,103 @@ BEGIN
                (SELECT lk.hour FROM last_key lk);
 END;
 $$ LANGUAGE plpgsql;
+
+-- The backfill runs inside the database through pg_cron: every minute,
+-- hourly_price_ohlc_backfill_step fills batches of 1000 rows for at most 10
+-- seconds, keeping its place per chain in hourly_price_ohlc_backfill, and
+-- unschedules itself once every chain is done. That holds it to a small
+-- fraction of one core and never holds a row lock for more than 10 seconds.
+-- Without pg_cron (local databases) run scripts/backfillHourlyPriceOhlc.ts.
+CREATE TABLE hourly_price_ohlc_backfill
+(
+    chain_id    int8        NOT NULL PRIMARY KEY,
+    last_token0 NUMERIC     NOT NULL DEFAULT -1,
+    last_token1 NUMERIC     NOT NULL DEFAULT -1,
+    last_hour   timestamptz NOT NULL DEFAULT 'epoch',
+    examined    int8        NOT NULL DEFAULT 0,
+    updated     int8        NOT NULL DEFAULT 0,
+    done        boolean     NOT NULL DEFAULT false,
+    updated_at  timestamptz
+);
+
+INSERT INTO hourly_price_ohlc_backfill (chain_id)
+WITH RECURSIVE chains AS (
+    SELECT MIN(chain_id) AS chain_id FROM hourly_price_data
+    UNION ALL
+    SELECT (SELECT MIN(h.chain_id) FROM hourly_price_data h WHERE h.chain_id > c.chain_id)
+    FROM chains c
+    WHERE c.chain_id IS NOT NULL
+)
+SELECT chain_id FROM chains WHERE chain_id IS NOT NULL;
+
+CREATE FUNCTION hourly_price_ohlc_backfill_step(p_batch int DEFAULT 1000, p_budget interval DEFAULT '10 seconds')
+    RETURNS int8
+AS
+$$
+DECLARE
+    v_started  timestamptz := clock_timestamp();
+    v_progress hourly_price_ohlc_backfill%ROWTYPE;
+    v_result   record;
+    v_updated  int8        := 0;
+BEGIN
+    WHILE clock_timestamp() - v_started < p_budget LOOP
+        SELECT *
+        INTO v_progress
+        FROM hourly_price_ohlc_backfill
+        WHERE NOT done
+        ORDER BY chain_id
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED;
+
+        IF NOT FOUND THEN
+            IF NOT EXISTS (SELECT 1 FROM hourly_price_ohlc_backfill WHERE NOT done)
+                AND EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+                PERFORM cron.unschedule(jobid) FROM cron.job WHERE jobname = 'hourly_price_ohlc_backfill';
+            END IF;
+            RETURN v_updated;
+        END IF;
+
+        SELECT *
+        INTO v_result
+        FROM backfill_hourly_price_ohlc(v_progress.chain_id, v_progress.last_token0, v_progress.last_token1,
+                                        v_progress.last_hour, p_batch);
+
+        UPDATE hourly_price_ohlc_backfill
+        SET last_token0 = COALESCE(v_result.last_token0, last_token0),
+            last_token1 = COALESCE(v_result.last_token1, last_token1),
+            last_hour   = COALESCE(v_result.last_hour, last_hour),
+            examined    = examined + v_result.examined,
+            updated     = updated + v_result.updated,
+            done        = v_result.examined = 0,
+            updated_at  = clock_timestamp()
+        WHERE chain_id = v_progress.chain_id;
+
+        v_updated := v_updated + v_result.updated;
+    END LOOP;
+
+    RETURN v_updated;
+END;
+$$ LANGUAGE plpgsql;
+
+DO
+$$
+    DECLARE
+        job_id int8;
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+            RAISE NOTICE 'pg_cron not installed; run scripts/backfillHourlyPriceOhlc.ts to backfill hourly OHLC.';
+            RETURN;
+        END IF;
+
+        SELECT jobid INTO job_id FROM cron.job WHERE jobname = 'hourly_price_ohlc_backfill';
+        IF job_id IS NOT NULL THEN
+            PERFORM cron.unschedule(job_id);
+        END IF;
+
+        PERFORM cron.schedule(
+            'hourly_price_ohlc_backfill',
+            '* * * * *',
+            'SELECT hourly_price_ohlc_backfill_step();'
+        );
+    END;
+$$;
