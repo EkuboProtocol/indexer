@@ -456,6 +456,65 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-07: hourly open, high, low and close per pair (00143, additive)
+
+**`00143_hourly_price_ohlc`. `hourly_price_data` gains nullable
+`dust_threshold0`, `dust_threshold1`, `min_price`, `max_price`, `open_price`,
+`open_event_id`, `close_price`, `close_event_id`, `volume0`, `volume1` and
+`swap_count`, maintained by the swaps trigger. Existing rows need a manual
+backfill.**
+
+The new columns cover a pair-hour's qualifying swaps: both deltas non-zero
+and `|delta0| > dust_threshold0`, `|delta1| > dust_threshold1`. The price is
+`|delta1 / delta0|`, the same NUMERIC expression the API's pair history and OHLC
+queries use, and open/close order swaps by `event_id`. `k_volume` and `total`
+are unchanged.
+
+Dust thresholds are fixed when a pair-hour's first swap arrives: 0.01 ETH of
+each token at its VWAP against token 0 (native ETH on EVM chains) over the 24
+hours before that hour (`hourly_price_dust_threshold`), 0 without such a pair,
+so 0 on Starknet. The API currently applies today's ETH price to every past
+hour. Results differ only for hours where the token's ETH price has changed
+enough to move a swap across the threshold.
+
+Reorgs: a deleted qualifying swap recomputes its hour from the remaining swaps
+(`refresh_hourly_price_ohlc`).
+
+Deploy: `ALTER TABLE` on `hourly_price_data` conflicts with the swap trigger,
+so the migration parks the workers on `blocks` first. The column additions are
+metadata-only. Rows written before it have NULL in every new column. A swap
+landing in such a row (the deploy hour) recomputes that row from swaps.
+
+**Backfill, automatic:** the migration records each chain in
+`hourly_price_ohlc_backfill` and schedules the pg_cron job
+`hourly_price_ohlc_backfill`. Every minute it runs
+`hourly_price_ohlc_backfill_step()`, which fills batches of 1000 rows in primary
+key order for at most 10 seconds and saves its place per chain. Once every chain
+is `done` it unschedules itself. On a restored production dump it filled
+3,800 rows/s, so the 1.3 M rows take roughly an hour or two at that duty cycle.
+Progress:
+
+```sql
+SELECT chain_id, examined, updated, done, updated_at FROM hourly_price_ohlc_backfill ORDER BY chain_id;
+```
+
+Without pg_cron (local databases), run the same backfill by hand:
+
+```sh
+PG_CONNECTION_STRING=... bun scripts/backfillHourlyPriceOhlc.ts [chain_id ...]
+```
+
+Both use `backfill_hourly_price_ohlc(chain_id, after_token0, after_token1,
+after_hour, limit)`, which skips rows that already have thresholds, so they are
+idempotent, resumable and safe beside the live trigger. Readers must not use the
+new columns for a pair until no row in their range has `swap_count IS NULL`.
+
+Rollback: restore `upsert_hourly_swap_metrics` from 00026, drop the functions
+`apply_swap_to_hourly_price_data`, `refresh_hourly_price_ohlc`,
+`hourly_price_dust_threshold`, `backfill_hourly_price_ohlc` and
+`hourly_price_ohlc_backfill_step`, unschedule `hourly_price_ohlc_backfill`, drop
+the `hourly_price_ohlc_backfill` table, then drop the eleven columns. Everything removed is derived from `swaps`.
+
 ### 2026-12-06: zero-seed launches on every EVM chain (00142, additive)
 
 Migration 00142 indexes the final `ZeroSeedLaunch` extension
