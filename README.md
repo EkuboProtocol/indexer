@@ -456,6 +456,28 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-07: overview TVL and volume rollups (00145, additive)
+
+`00145_overview_token_rollups` adds UTC-day and UTC-hour totals by chain and
+address for all indexed chains. Only the overview API uses them. Daily rows
+serve complete days; hourly rows preserve the exact start of rolling windows
+and the last-24-hour volume. Token pricing and visibility stay in the API.
+
+The migration briefly blocks writes to the two hourly source tables to install
+triggers and record the pending pool IDs, without reading hourly history. It
+starts coverage 32 UTC days before migration. Indexing and reorgs maintain
+seeded pools and new pools transactionally. Pending pools are seeded from the
+source in bounded transactions, serialized per chain with live rollup writes.
+
+Under the production release gate, run `bun scripts/backfillOverviewTokenRollups.ts`
+from the indexer environment after migration. The default is 16 pools per
+transaction; lower `BATCH_POOLS` if indexer lag or backfill lock timeouts rise.
+Run one instance; interrupt and rerun to resume. The API reader must not deploy
+until `overview_rollup_pending` is empty, coverage starts before the rolling
+30-day cutoff, the reader can access the tables, and sums match the original
+hourly queries. If verification fails after cutover, restore the previous API
+reader first; the additive schema does not need to be rolled back to do so.
+
 ### 2026-12-07: hourly pool price history (00144, additive)
 
 `00144_hourly_pool_price_history` adds a per-pool UTC-hour summary for all
