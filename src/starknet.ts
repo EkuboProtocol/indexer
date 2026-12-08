@@ -18,6 +18,7 @@ import {
   LAUNCHY_START,
 } from "./starknet/launchyDeployments";
 import { launchyFilters, processLaunchyBlock } from "./starknet/launchy";
+import { prepareLaunchyWriter } from "./starknet/launchyStartup";
 
 export function parseStarknetBlockHeader(
   block: unknown,
@@ -66,6 +67,21 @@ export function createStarknetProcessors() {
   return createEventProcessors(starknetAddressConfig);
 }
 
+function activeLaunchyFilters(
+  firstId: number,
+  ready: boolean,
+  boundary: number | null,
+) {
+  if (ready) return launchyFilters(firstId);
+  if (boundary === null) return [];
+  // The seed window still verifies ordinary events below the handoff. New
+  // selectors only count after the predecessor's last committed block.
+  return launchyFilters(firstId).map((filter) => ({
+    ...filter,
+    fromBlock: boundary + 1,
+  }));
+}
+
 export async function createStarknetEntrypoint(
   chainId: bigint,
 ): Promise<NetworkEntrypoint<StarknetStreamBlock>> {
@@ -90,7 +106,9 @@ export async function createStarknetEntrypoint(
   const launchyEnabled =
     chainId === LAUNCHY_CHAIN &&
     filters.some((f) => BigInt(f.fromAddress!) === BigInt(CORE));
-  if (launchyEnabled) filters.push(...launchyFilters(processors.length + 1));
+  let launchyReady = false;
+  let captureBoundary: number | null = null;
+  let captureHealthy = false;
 
   const positiveInt = (name: string, fallbackValue: number): number => {
     const raw = process.env[name];
@@ -102,11 +120,61 @@ export async function createStarknetEntrypoint(
     return parsed;
   };
 
+  async function captureBeforeDecode({
+    previousCursor,
+    block,
+    dao,
+  }: Parameters<NetworkEntrypoint<StarknetStreamBlock>["processBlock"]>[0]) {
+    if (captureBoundary === null || launchyReady || !previousCursor) return;
+    try {
+      captureHealthy =
+        captureHealthy &&
+        (await dao.captureLaunchyBlock(
+          previousCursor,
+          block,
+          processors.length,
+        ));
+    } catch {
+      captureHealthy = false;
+    }
+    if (!captureHealthy) {
+      // A successful join removes the journal and publishes coverage atomically.
+      launchyReady = await dao.hasReadyLaunchyCoverageAtCommit(BigInt(CORE));
+      if (!launchyReady)
+        logger.warn({
+          message:
+            "Launchy capture stopped; ordinary indexing continues without readiness",
+        });
+    }
+  }
+
   return {
+    async prepareStartup(dao, cursor) {
+      if (!launchyEnabled) return;
+      launchyReady = await prepareLaunchyWriter(dao, cursor);
+      if (!launchyReady && process.env.LAUNCHY_SPLIT_CAPTURE === "1") {
+        try {
+          captureBoundary = await dao.openLaunchyCapture(cursor);
+          captureHealthy = captureBoundary !== null;
+        } catch {
+          logger.warn({
+            message:
+              "Launchy capture unavailable; continuing ordinary indexing",
+          });
+        }
+      }
+    },
     createStream(streamOptions: StreamOptions) {
       return createStarknetEventStream({
         rpc,
-        filters,
+        filters: [
+          ...filters,
+          ...activeLaunchyFilters(
+            processors.length + 1,
+            launchyReady,
+            captureBoundary,
+          ),
+        ],
         startingCursor: streamOptions.startingCursor,
         loadPreviousCursor: streamOptions.loadPreviousCursor,
         loadStoredBlocks: streamOptions.loadStoredBlocks,
@@ -155,7 +223,8 @@ export async function createStarknetEntrypoint(
         );
       }
 
-      if (launchyEnabled && blockNumber >= LAUNCHY_START) {
+      await captureBeforeDecode({ previousCursor, block, blockNumber, dao });
+      if (launchyReady && blockNumber >= LAUNCHY_START) {
         if (
           block.logs.some((event) =>
             event.filterIds.some((id) => id > processors.length),

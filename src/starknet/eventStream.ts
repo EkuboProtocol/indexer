@@ -20,6 +20,7 @@ import {
 
 export interface StarknetStreamFilter {
   id: number;
+  fromBlock?: number;
   fromAddress?: Hex;
   keys: Hex[];
 }
@@ -94,9 +95,15 @@ export function eventMatchesFilter(
 export function matchingFilterIds(
   event: Pick<StarknetStreamEvent, "address" | "keys">,
   filters: StarknetStreamFilter[],
+  number?: number,
 ): number[] {
   const ids: number[] = [];
   for (const filter of filters) {
+    if (
+      filter.fromBlock !== undefined &&
+      (number === undefined || number < filter.fromBlock)
+    )
+      continue;
     if (eventMatchesFilter(event, filter)) ids.push(filter.id);
   }
   return ids;
@@ -150,6 +157,7 @@ export function groupEventsByBlock(
     const filterIds = matchingFilterIds(
       { address: event.from_address, keys: event.keys },
       filters,
+      event.block_number,
     );
     if (filterIds.length === 0) continue;
 

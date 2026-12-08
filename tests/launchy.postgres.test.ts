@@ -23,6 +23,7 @@ import type {
   StarknetRpc,
   StarknetStreamBlock,
 } from "../src/starknet/eventStream";
+import { captureLaunchyForward } from "../src/starknet/launchyForwardCapture";
 import receipts from "./fixtures/launchy/mainnet.json";
 import otherMarkets from "./fixtures/launchy/other-markets.json";
 
@@ -110,7 +111,65 @@ test("mainnet signed bounds, both token orders, full-width words and legacy clai
   expect(decodeLaunchyFactory({ ...created, address: "0x1" }, [])).toBeNull();
 });
 
+function fixtureCaptureRpc(b: StarknetStreamBlock): StarknetRpc {
+  const headers = [first, b].map(({ header }) => ({
+    block_number: Number(header.blockNumber),
+    block_hash: header.blockHash,
+    timestamp: header.timestamp.getTime() / 1000,
+  }));
+  return {
+    request<T>(method: string, params: unknown): Promise<T> {
+      switch (method) {
+        case "starknet_chainId":
+          return Promise.resolve(toHex(LAUNCHY_CHAIN) as T);
+        case "starknet_getBlockWithTxHashes": {
+          const [id] = params as [{ block_number: number }];
+          return Promise.resolve(
+            headers.find((h) => h.block_number === id.block_number) as T,
+          );
+        }
+        case "starknet_getEvents": {
+          const [range] = params as [
+            {
+              from_block: { block_number: number };
+              to_block: { block_hash: string };
+            },
+          ];
+          expect(range.from_block.block_number).toBe(
+            Number(first.header.blockNumber) + 1,
+          );
+          expect(BigInt(range.to_block.block_hash)).toBe(
+            BigInt(b.header.blockHash),
+          );
+          return Promise.resolve({
+            events: b.logs.map((event) => ({
+              block_number: Number(b.header.blockNumber),
+              block_hash: b.header.blockHash,
+              from_address: event.address,
+              keys: event.keys,
+              data: event.data,
+              transaction_hash: event.transactionHash,
+              transaction_index: event.transactionIndex,
+              event_index: event.eventIndex,
+            })),
+          } as T);
+        }
+        default:
+          return rpc.request<T>(method, params);
+      }
+    },
+  };
+}
+
 const server = process.env.TEST_PG_CONNECTION_STRING;
+async function expectStartupFailure(promise: Promise<void>, message: string) {
+  const error = await promise.then(
+    () => undefined,
+    (cause: unknown) => cause,
+  );
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toContain(message);
+}
 describe.skipIf(!server)(
   "Launchy canonical PostgreSQL writer and consumer reads",
   () => {
@@ -132,6 +191,86 @@ describe.skipIf(!server)(
       await admin?.unsafe(`DROP DATABASE IF EXISTS ${name}`);
       await admin?.end();
     });
+    test("startup pins the fork, rolls back a wrong parent, and seeds the accepted overlap", async () => {
+      const anchor = LAUNCHY_START;
+      const cutoff = anchor + 1;
+      const time = 1_796_756_615;
+      const timestamp = new Date(time * 1000);
+      await sql`INSERT INTO blocks (chain_id,block_number,block_hash,block_time,num_events)
+        VALUES (${chain},${anchor},101,${timestamp},0)`;
+      await sql`UPDATE indexer_cursor SET order_key=${cutoff},unique_key=102,
+        head_block_number=${cutoff},head_block_hash=102,head_block_time=${timestamp},
+        finalized_order_key=${anchor},finalized_unique_key=101 WHERE chain_id=${chain}`;
+      const cursor = { orderKey: BigInt(cutoff), uniqueKey: "0x66" as const };
+      const [state] =
+        await sql`SELECT fork_counter::text AS fork FROM indexer_cursor WHERE chain_id=${chain}`;
+      const row = {
+        block_number: cutoff,
+        transaction_index: 0,
+        event_index: 0,
+        transaction_hash: "1",
+        emitter: "2",
+        factory: "2",
+        factory_class: "3",
+        kind: "template",
+        token: null,
+        token_class: null,
+        fields: {},
+      };
+      const plan = {
+        cutoff: { number: cutoff, hash: "0x66", time },
+        fork: String(state.fork),
+        stagedThrough: anchor,
+        batches: [{ number: cutoff, hash: "0x66", time, rows: [row] }],
+      };
+      try {
+        await expectStartupFailure(
+          dao.seedLaunchyStartup(plan, { ...cursor, orderKey: BigInt(anchor) }),
+          "exact writer cursor",
+        );
+        await expectStartupFailure(
+          dao.seedLaunchyStartup(
+            { ...plan, fork: String(BigInt(plan.fork) + 1n) },
+            cursor,
+          ),
+          "fork or cursor changed",
+        );
+        await expectStartupFailure(
+          dao.seedLaunchyStartup(
+            {
+              ...plan,
+              batches: [
+                ...plan.batches,
+                {
+                  number: anchor,
+                  hash: "0x99",
+                  time,
+                  rows: [{ ...row, block_number: anchor }],
+                },
+              ],
+            },
+            cursor,
+          ),
+          "parent mismatch",
+        );
+        const [absent] =
+          await sql`SELECT count(*)::int AS n FROM starknet_launchy_events WHERE chain_id=${chain}`;
+        expect(absent.n).toBe(0);
+        expect(await dao.hasReadyLaunchyCoverage(BigInt(CORE))).toBe(false);
+        await dao.seedLaunchyStartup(plan, cursor);
+        await dao.seedLaunchyStartup(plan, cursor);
+        expect(await dao.loadCursor()).toEqual(cursor);
+        expect(await dao.hasReadyLaunchyCoverage(BigInt(CORE))).toBe(true);
+        const [stored] =
+          await sql`SELECT count(*)::int AS n FROM starknet_launchy_events WHERE chain_id=${chain}`;
+        expect(stored.n).toBe(1);
+      } finally {
+        await sql`DELETE FROM blocks WHERE chain_id=${chain} AND block_number BETWEEN ${anchor} AND ${cutoff}`;
+        await sql`UPDATE indexer_cursor SET order_key=0,unique_key=NULL,head_block_number=NULL,
+          head_block_hash=NULL,head_block_time=NULL,finalized_order_key=NULL,finalized_unique_key=NULL,
+          fork_counter=0 WHERE chain_id=${chain}`;
+      }
+    });
     async function ingest(b: StarknetStreamBlock, replay = false) {
       await dao.begin(async (tx) => {
         if (!replay)
@@ -145,6 +284,181 @@ describe.skipIf(!server)(
         await processLaunchyBlock(tx, b, Number(b.header.blockNumber), rpc);
       });
     }
+    test("the journal resumes only from a contiguous cursor and leaves ordinary commits intact on failure", async () => {
+      const prev = {
+        orderKey: first.header.blockNumber,
+        uniqueKey: first.header.blockHash,
+      };
+      const end = {
+        orderKey: paid.header.blockNumber,
+        uniqueKey: paid.header.blockHash,
+      };
+      const captured = {
+        ...paid,
+        logs: paid.logs.map((e) => ({ ...e, filterIds: [2] })),
+      };
+      try {
+        await sql`UPDATE indexer_cursor SET order_key=${prev.orderKey},unique_key=${BigInt(prev.uniqueKey)},head_block_number=${prev.orderKey},head_block_hash=${BigInt(prev.uniqueKey)},head_block_time=${first.header.timestamp} WHERE chain_id=${chain}`;
+        expect(await dao.openLaunchyCapture(prev)).toBe(Number(prev.orderKey));
+        await dao.begin(async (tx) => {
+          await tx.insertBlock({
+            number: Number(end.orderKey),
+            hash: BigInt(end.uniqueKey),
+            time: paid.header.timestamp,
+            baseFeePerGas: null,
+            numEvents: 3,
+          });
+          expect(await tx.captureLaunchyBlock(prev, captured, 1)).toBe(true);
+          await tx.writeCursor(end, prev, {
+            number: Number(end.orderKey),
+            hash: BigInt(end.uniqueKey),
+            time: paid.header.timestamp,
+            baseFeePerGas: null,
+          });
+        });
+        const [saved] =
+          await sql`SELECT logs FROM starknet_launchy_capture_blocks WHERE chain_id=${chain} AND block_number=${end.orderKey}`;
+        expect(saved.logs).toEqual(captured.logs);
+        expect(await dao.openLaunchyCapture(end)).toBe(Number(prev.orderKey));
+        await dao.begin(async (tx) => {
+          await expectStartupFailure(
+            tx.captureLaunchyBlock(prev, captured, 1).then(() => {}),
+            "cursor or fork changed",
+          );
+          expect(await tx.loadCursor()).toEqual(end);
+        });
+        expect(await dao.hasReadyLaunchyCoverage(BigInt(CORE))).toBe(false);
+      } finally {
+        await sql`DELETE FROM blocks WHERE chain_id=${chain} AND block_number IN (${prev.orderKey},${end.orderKey})`;
+        await sql`UPDATE indexer_cursor SET order_key=0,unique_key=NULL,head_block_number=NULL,head_block_hash=NULL,finalized_order_key=NULL,finalized_unique_key=NULL,fork_counter=0 WHERE chain_id=${chain}`;
+      }
+    });
+    test("split capture retains the first dependent claim and payout without touching the shared cursor", async () => {
+      const boundary = {
+        number: Number(first.header.blockNumber),
+        hash: first.header.blockHash,
+      };
+      // Compress the quiet span for this fixture, retaining full receipt indices.
+      const next = {
+        ...paid,
+        header: { ...paid.header, blockNumber: first.header.blockNumber + 1n },
+      };
+      const through = {
+        number: Number(next.header.blockNumber),
+        hash: next.header.blockHash,
+      };
+      const captureRpc = fixtureCaptureRpc(next);
+      const readRows = () => sql<
+        Record<string, unknown>[]
+      >`SELECT block_number::int, transaction_index, event_index,
+        transaction_hash::text, emitter::text, factory::text, factory_class::text, kind,
+        token::text, token_class::text, fields FROM starknet_launchy_events WHERE chain_id=${chain} ORDER BY event_id`;
+      const cursor = {
+        orderKey: next.header.blockNumber,
+        uniqueKey: through.hash,
+      };
+      try {
+        // The outgoing worker stores the ordinary block and advances while the
+        // Launchy prefix is unavailable. The independent capture makes no DB writes.
+        await sql`UPDATE indexer_cursor SET order_key=${through.number},unique_key=${BigInt(through.hash)},
+          head_block_number=${through.number},head_block_hash=${BigInt(through.hash)} WHERE chain_id=${chain}`;
+        await sql`INSERT INTO blocks (chain_id,block_number,block_hash,block_time,num_events)
+          VALUES (${chain},${through.number},${BigInt(through.hash)},${next.header.timestamp},3)`;
+        const [state] =
+          await sql`SELECT fork_counter::text AS fork FROM indexer_cursor WHERE chain_id=${chain}`;
+        await expectStartupFailure(
+          captureLaunchyForward(
+            captureRpc,
+            { ...boundary, hash: "0x1" },
+            through,
+          ).then(() => {}),
+          "boundary changed",
+        );
+        const capture = await captureLaunchyForward(
+          captureRpc,
+          boundary,
+          through,
+        );
+        expect(capture.blocks).toHaveLength(1);
+        expect(await readRows()).toHaveLength(0);
+        expect(await dao.loadCursor()).toEqual(cursor);
+        expect(await dao.hasReadyLaunchyCoverage(BigInt(CORE))).toBe(false);
+
+        await ingest(first);
+        await ingest(capture.blocks[0], true);
+        const rows = await readRows();
+        const suffix = rows.filter((r) => r.block_number === through.number);
+        expect(suffix.map((r) => [r.kind, r.event_index, r.fields])).toEqual(
+          [launchySelectors.claim, launchySelectors.payout].map((selector) => {
+            const event = paid.logs.find((e) => e.keys[0] === selector)!;
+            const record =
+              selector === launchySelectors.payout
+                ? decodeLaunchyPayout(event)
+                : decodeLaunchyFactory(event, [])!;
+            return [record.kind, event.eventIndex, record.fields];
+          }),
+        );
+        const plan = {
+          cutoff: capture.through,
+          stagedThrough: through.number,
+          fork: String(state.fork),
+          batches: [
+            {
+              ...boundary,
+              time: first.header.timestamp.getTime() / 1000,
+              rows: rows.filter((r) => r.block_number === boundary.number),
+            },
+            { ...capture.through, rows: suffix },
+          ],
+        };
+        await expectStartupFailure(
+          dao.seedLaunchyStartup(
+            { ...plan, batches: plan.batches.slice(0, 1) },
+            cursor,
+          ),
+          "rows differ",
+        );
+        expect(await dao.hasReadyLaunchyCoverage(BigInt(CORE))).toBe(false);
+        await sql`DELETE FROM starknet_launchy_events WHERE chain_id=${chain} AND block_number=${through.number} AND kind='payout'`;
+        await expectStartupFailure(
+          dao.seedLaunchyStartup(plan, cursor),
+          "rows differ",
+        );
+        expect(await dao.hasReadyLaunchyCoverage(BigInt(CORE))).toBe(false);
+        await expectStartupFailure(
+          dao.stageLaunchyBatch(
+            plan.batches[1],
+            String(BigInt(plan.fork) + 1n),
+          ),
+          "cursor or fork changed",
+        );
+        await dao.stageLaunchyBatch(plan.batches[1], plan.fork);
+        await dao.stageLaunchyBatch(plan.batches[1], plan.fork);
+        expect(await readRows()).toEqual(rows);
+        await expectStartupFailure(
+          dao.joinLaunchyCapture(plan),
+          "Capture no longer covers",
+        );
+        expect(await dao.openLaunchyCapture(cursor)).toBe(through.number);
+        await expectStartupFailure(
+          dao.joinLaunchyCapture({
+            ...plan,
+            fork: String(BigInt(plan.fork) + 1n),
+          }),
+          "Capture no longer covers",
+        );
+        await dao.joinLaunchyCapture(plan);
+        expect(await dao.hasReadyLaunchyCoverage(BigInt(CORE))).toBe(true);
+        expect(await dao.loadCursor()).toEqual(cursor);
+        const [ordinary] =
+          await sql`SELECT num_events FROM blocks WHERE chain_id=${chain} AND block_number=${through.number}`;
+        expect(ordinary.num_events).toBe(3);
+      } finally {
+        await sql`DELETE FROM blocks WHERE chain_id=${chain} AND block_number IN (${boundary.number},${through.number})`;
+        await sql`UPDATE indexer_cursor SET order_key=0,unique_key=NULL,head_block_number=NULL,head_block_hash=NULL,
+          finalized_order_key=NULL,finalized_unique_key=NULL,fork_counter=0 WHERE chain_id=${chain}`;
+      }
+    });
     test("overlap, separate transactions, unknown classes, canonical cascade and readiness", async () => {
       // Synthesized early creation and a later launch tx with exactly the canonical Core evidence.
       const early = {

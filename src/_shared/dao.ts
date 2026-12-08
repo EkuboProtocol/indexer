@@ -1,4 +1,12 @@
 import type { Sql, TransactionSql } from "postgres";
+import {
+  seedLaunchyStartup,
+  joinLaunchyCapture,
+  stageLaunchyBatch,
+  type LaunchyStartupPlan,
+} from "../starknet/launchyStartup";
+import { openCapture, journalBlock } from "../starknet/launchyCaptureJournal";
+import type { StarknetStreamBlock } from "../starknet/eventStream";
 import { type EventKey } from "./eventKey";
 import postgres from "postgres";
 import { pollForAdvisoryLock } from "./advisoryLockPoll";
@@ -1242,6 +1250,63 @@ export class DAO {
       ${this.numeric(key.transactionHash)},
       ${this.numeric(key.emitter)}
     `;
+  }
+
+  public async openLaunchyCapture(cursor: IndexerCursor) {
+    if (!("end" in this.sql))
+      throw new Error("Capture startup requires the writer connection");
+    return this.sql.begin((tx) => openCapture(tx, cursor));
+  }
+
+  public async captureLaunchyBlock(
+    previous: IndexerCursor,
+    block: StarknetStreamBlock,
+    ordinaryFilters: number,
+  ) {
+    if ("end" in this.sql)
+      throw new Error("Capture requires the block transaction");
+    // A capture failure rolls back its own work, not the ordinary block.
+    return this.sql.savepoint((tx) =>
+      journalBlock(tx, previous, block, ordinaryFilters),
+    );
+  }
+
+  public async hasReadyLaunchyCoverageAtCommit(core: bigint) {
+    // Serialize with a concurrent split join before deciding whether this
+    // block must decode Launchy. The join cannot publish behind this commit.
+    await this.sql`SELECT 1 FROM indexer_cursor WHERE chain_id=${this.chainId} FOR UPDATE`;
+    return this.hasReadyLaunchyCoverage(core);
+  }
+
+  public async hasReadyLaunchyCoverage(core: bigint) {
+    const [row] = await this.sql<{ ready: boolean }[]>`
+      SELECT ready FROM starknet_launchy_coverage_v1 WHERE chain_id=${this.chainId} AND core_address=${this.numeric(core)}
+    `;
+    return row?.ready === true;
+  }
+
+  public async stageLaunchyBatch(
+    batch: LaunchyStartupPlan["batches"][number],
+    fork: string,
+  ) {
+    if (!("end" in this.sql))
+      throw new Error("Import requires a separate connection");
+    await this.sql.begin((tx) => stageLaunchyBatch(tx, batch, fork));
+  }
+
+  public async joinLaunchyCapture(plan: LaunchyStartupPlan) {
+    if (!("end" in this.sql))
+      throw new Error("Join requires a separate connection");
+    await this.sql.begin((tx) => joinLaunchyCapture(tx, plan));
+  }
+
+  public async seedLaunchyStartup(
+    plan: LaunchyStartupPlan,
+    cursor: IndexerCursor,
+  ) {
+    if (!("end" in this.sql))
+      throw new Error("Launchy startup requires the writer connection");
+    await this.sql.begin((tx) => seedLaunchyStartup(tx, plan, cursor));
   }
 
   public async advanceLaunchyCoverage(

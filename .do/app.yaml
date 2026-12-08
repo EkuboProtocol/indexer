@@ -77,6 +77,9 @@ workers:
       - key: NETWORK
         scope: RUN_TIME
         value: mainnet
+      - key: LAUNCHY_SPLIT_CAPTURE
+        scope: RUN_TIME
+        value: "1"
     run_command: scripts/restart.sh bun src/starknet.ts
   # Every EVM worker points at exactly one endpoint.
   #
