@@ -160,8 +160,25 @@ describe.skipIf(!server)(
         ...first,
         logs: first.logs.filter((e) => e !== created),
       };
+      const curatedAddress = BigInt(
+        otherMarkets[0].events.find(
+          (e) => e.keys[0] === launchySelectors.created,
+        )!.data[5],
+      ).toString();
+      const hiddenAddress = BigInt(
+        otherMarkets[1].events.find(
+          (e) => e.keys[0] === launchySelectors.created,
+        )!.data[5],
+      ).toString();
+      await sql`INSERT INTO erc20_tokens (chain_id, token_address, token_symbol, token_name, token_decimals, visibility_priority, sort_order)
+        VALUES (${chain}, ${curatedAddress}, 'CURATED', 'Curated', 18, 2, 0),
+               (${chain}, ${hiddenAddress}, 'HIDDEN', 'Hidden', 18, -2, 0)`;
+      const readTokenMetadata = () =>
+        sql`SELECT * FROM erc20_tokens WHERE chain_id=${chain} ORDER BY token_address`;
+      const originalMetadata = await readTokenMetadata();
       await ingest(early);
       await ingest(separated);
+      expect(await readTokenMetadata()).toEqual(originalMetadata);
       await ingest(separated, true);
       const origin =
         await sql`SELECT * FROM starknet_launchy_origin_v1 WHERE chain_id=${chain} AND token_address=${token}`;
@@ -223,7 +240,11 @@ describe.skipIf(!server)(
       ).toHaveLength(0);
       await dao.deleteOldBlockNumbers(Number(first.header.blockNumber));
       await ingest(first);
-      for (const r of otherMarkets) await ingest(block(r));
+      for (const r of otherMarkets) {
+        await ingest(block(r));
+        await ingest(block(r), true);
+      }
+      expect(await readTokenMetadata()).toEqual(originalMetadata);
       expect(await sql`SELECT * FROM starknet_launchy_origin_v1`).toHaveLength(
         4,
       );
