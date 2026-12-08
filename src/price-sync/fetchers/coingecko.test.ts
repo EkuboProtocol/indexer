@@ -17,6 +17,11 @@ import type { PriceFetcher, PriceUpdate } from "./types";
 const realFetch = globalThis.fetch;
 
 const apiKey = "test-key";
+const TEST_START_MS = 1_000_000_000;
+const tokenPrice = (usd: number) => ({
+  usd,
+  last_updated_at: TEST_START_MS / 1_000,
+});
 
 afterEach(() => {
   globalThis.fetch = realFetch;
@@ -58,7 +63,7 @@ function stubSql(
 async function collect(fetch: PriceFetcher, atMs = 0): Promise<PriceUpdate[]> {
   const batches = await Effect.runPromise(
     Effect.gen(function* () {
-      yield* TestClock.adjust(Duration.millis(atMs));
+      yield* TestClock.adjust(Duration.millis(TEST_START_MS + atMs));
       return yield* Stream.runCollect(fetch);
     }).pipe(Effect.provide(TestClock.layer())),
   );
@@ -118,7 +123,7 @@ test("the native fetcher skips chains CoinGecko did not price", async () => {
   expect(await collect(job.fetch)).toEqual([]);
 });
 
-const TOKENS = [
+const TOKENS: `0x${string}`[] = [
   "0x1111111111111111111111111111111111111111",
   "0x2222222222222222222222222222222222222222",
   "0x3333333333333333333333333333333333333333",
@@ -132,7 +137,7 @@ function requestedAddresses(requested: string[]): string[][] {
 }
 
 test("the token fetcher sweeps every address on its first cycle", async () => {
-  const requested = stubCoinGecko(() => ({ [TOKENS[0]]: { usd: 1 } }));
+  const requested = stubCoinGecko(() => ({ [TOKENS[0]]: tokenPrice(1) }));
   const job = coingeckoPriceFetcher({
     sql: stubSql(() => TOKENS),
     chainId: 8453n,
@@ -146,10 +151,52 @@ test("the token fetcher sweeps every address on its first cycle", async () => {
   expect(requestedAddresses(requested)).toEqual([TOKENS]);
 });
 
+test("contract prices retain CoinGecko's timestamp and never outlive 24 hours", async () => {
+  const ageMs = 24 * 60 * 60 * 1_000;
+  const observation = TEST_START_MS - ageMs + 1_000;
+  const requested = stubCoinGecko(() => ({
+    [TOKENS[0]]: { usd: 0.52, last_updated_at: observation / 1_000 },
+    [TOKENS[1]]: { usd: 1 },
+    [TOKENS[2]]: { usd: 2, last_updated_at: TEST_START_MS / 1_000 + 60 },
+    [TOKENS[3]]: tokenPrice(3),
+  }));
+  const job = coingeckoPriceFetcher({
+    sql: stubSql(() => TOKENS),
+    chainId: 4663n,
+    intervalMs: 1_000,
+    platform: "robinhood",
+    apiKey,
+  });
+
+  const updates = await collect(job.fetch);
+  expect(
+    new URL(requested[0]).searchParams.get("include_last_updated_at"),
+  ).toBe("true");
+  expect(updates).toEqual([
+    {
+      chainId: 4663n,
+      tokenAddress: TOKENS[0],
+      usdPrice: 0.52,
+      timestamp: new Date(observation),
+      validUntil: new Date(TEST_START_MS + 1_000),
+    },
+    {
+      chainId: 4663n,
+      tokenAddress: TOKENS[3],
+      usdPrice: 3,
+      timestamp: new Date(TEST_START_MS),
+      validUntil: new Date(TEST_START_MS + 60_000),
+    },
+  ]);
+
+  const next = await collect(job.fetch, 1_000);
+  expect(next.map((update) => update.tokenAddress)).not.toContain(TOKENS[0]);
+});
+
 test("the token fetcher drops addresses CoinGecko does not price from later cycles", async () => {
   const requested = stubCoinGecko(() => ({
-    [TOKENS[0]]: { usd: 1 },
-    [TOKENS[1]]: { usd: 2 },
+    [TOKENS[0]]: tokenPrice(1),
+    [TOKENS[1]]: tokenPrice(2),
   }));
   const job = coingeckoPriceFetcher({
     sql: stubSql(() => TOKENS),
@@ -193,7 +240,7 @@ test("the token fetcher re-probes unpriced addresses on rotation", async () => {
 test("the token fetcher picks up a token that CoinGecko lists later", async () => {
   let listed = false;
   const requested = stubCoinGecko(() =>
-    listed ? { [TOKENS[1]]: { usd: 5 } } : {},
+    listed ? { [TOKENS[1]]: tokenPrice(5) } : {},
   );
   const job = coingeckoPriceFetcher({
     sql: stubSql(() => TOKENS),
@@ -214,7 +261,7 @@ test("the token fetcher picks up a token that CoinGecko lists later", async () =
 });
 
 test("the token fetcher forgets addresses that leave erc20_tokens", async () => {
-  const requested = stubCoinGecko(() => ({ [TOKENS[0]]: { usd: 1 } }));
+  const requested = stubCoinGecko(() => ({ [TOKENS[0]]: tokenPrice(1) }));
   let addresses = TOKENS;
   const job = coingeckoPriceFetcher({
     sql: stubSql(() => addresses),
@@ -234,7 +281,7 @@ test("the token fetcher forgets addresses that leave erc20_tokens", async () => 
 });
 
 test("a restart seeds the rotation from retained cg1 prices instead of sweeping", async () => {
-  const requested = stubCoinGecko(() => ({ [TOKENS[2]]: { usd: 3 } }));
+  const requested = stubCoinGecko(() => ({ [TOKENS[2]]: tokenPrice(3) }));
   let addresses: readonly string[] = TOKENS;
   const job = coingeckoPriceFetcher({
     sql: stubSql(() => addresses, [TOKENS[2]]),
@@ -318,7 +365,7 @@ test("the token fetcher pads Starknet addresses to 64 hex digits", async () => {
   const other =
     "0x049d36570d4e46f48e99674bd3fcc84644ddd6b96f7c741b1562b82f9e004dc7";
   const requested = stubCoinGecko(() => ({
-    [`0x${short.slice(2).toUpperCase()}`]: { usd: 60_000 },
+    [`0x${short.slice(2).toUpperCase()}`]: tokenPrice(60_000),
   }));
   const job = coingeckoPriceFetcher({
     sql: stubSql(() => [other, short]),
@@ -372,7 +419,7 @@ test("a monthly quota refusal pauses every CoinGecko job sharing the gate", asyn
     (url) =>
       url.pathname.endsWith("/simple/price")
         ? { ethereum: { usd: 3_000 } }
-        : { [TOKENS[0]]: { usd: 1 } },
+        : { [TOKENS[0]]: tokenPrice(1) },
   );
   const quotaGate = makeCoinGeckoQuotaGate();
   const tokens = coingeckoPriceFetcher({
