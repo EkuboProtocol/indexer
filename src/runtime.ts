@@ -128,6 +128,7 @@ export async function runIndexer<TBlock>({
       });
     }
 
+    await entrypoint.prepareStartup?.(dao, currentCursor);
     resetNoBlocksTimer();
 
     // Retry loop: if the stored cursor is no longer canonical (e.g. due to an
@@ -306,6 +307,7 @@ export async function runIndexer<TBlock>({
                   });
 
                   eventsProcessed = await entrypoint.processBlock({
+                    previousCursor: expectedCursor,
                     block: parsedBlock.block,
                     blockNumber,
                     dao,

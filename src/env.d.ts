@@ -72,6 +72,9 @@ interface EvmConfig extends CommonConfiguration {
 }
 
 interface StarknetConfig extends CommonConfiguration {
+  LAUNCHY_SPLIT_CAPTURE?: "1";
+  LAUNCHY_STARTUP_PLAN?: string;
+  LAUNCHY_STARTUP_SHA256?: string;
   STARKNET_RPC_URL: string;
 
   CORE_ADDRESS: `0x${string}`;

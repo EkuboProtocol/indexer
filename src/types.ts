@@ -29,9 +29,11 @@ export interface StreamOptions {
 }
 
 export interface NetworkEntrypoint<TBlock> {
+  prepareStartup?(dao: DAO, cursor: IndexerCursor): Promise<void>;
   createStream(streamOptions: StreamOptions): AsyncIterable<any>;
   getPlannedEvents(block: TBlock): number;
   processBlock(params: {
+    previousCursor?: IndexerCursor;
     block: TBlock;
     blockNumber: number;
     dao: DAO;

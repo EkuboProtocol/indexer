@@ -147,6 +147,34 @@ describe("selectorPrefilter", () => {
 });
 
 describe("groupEventsByBlock", () => {
+  it("keeps ordinary seed checks and adds a new selector only beyond the capture boundary", () => {
+    const extra = {
+      ...coreFilter,
+      id: 2,
+      fromAddress: OTHER_CONTRACT,
+      fromBlock: BLOCK_NUMBER + 1,
+    };
+    const blocks = groupEventsByBlock(
+      [
+        emitted({
+          block_number: BLOCK_NUMBER - 1,
+          from_address: OTHER_CONTRACT,
+        }),
+        emitted(),
+        emitted({
+          block_number: BLOCK_NUMBER + 1,
+          from_address: OTHER_CONTRACT,
+        }),
+      ],
+      [coreFilter, extra],
+    );
+    expect(
+      blocks.map((b) => [Number(b.header.blockNumber), b.logs[0].filterIds]),
+    ).toEqual([
+      [BLOCK_NUMBER, [1]],
+      [BLOCK_NUMBER + 1, [2]],
+    ]);
+  });
   it("keeps only matched events and sorts blocks ascending", () => {
     const blocks = groupEventsByBlock(
       [

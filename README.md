@@ -456,6 +456,20 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-08: Starknet Launchy records and forward capture (00147 and 00148, additive candidate)
+
+Adds SN_MAIN event, coverage, address-origin and Holder Rewards pool reads. Old
+binaries and existing routing views remain compatible. Do not merge to the
+auto-deploying branch until the historical import and forward handoff have been
+rehearsed. The pre-deploy migration creates empty objects only; the separate
+backend-owned cutover installs proven coverage, and does not rewind the shared
+cursor. On SN_MAIN the successor checks readiness after acquiring the writer lock.
+The Starknet deployment journals forward candidates after that boundary when
+no verified history is ready. Stage and verify the historical prefix separately,
+then join it under the guarded capture checkpoint. Older binaries ignore both
+new tables; a rollback must not be used to advance Launchy coverage. Never point the quoter at an unverified handoff. See [read contract,
+deployment pins, locks and rollout order](docs/starknet-launchy.md).
+
 ### 2026-12-07: daily token-price closes (00146, additive)
 
 `00146_daily_token_price_closes` adds a UTC daily projection of hourly token
