@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
-import { runMigrations } from "../helpers/db";
+import { createMigrationDatabase, runMigrations } from "../helpers/db";
 
 const parity = `
 WITH source AS (
@@ -82,7 +82,7 @@ test("overview rollups preserve exact UTC amounts and row presence through seedi
 });
 
 test("the overview migration applies after the complete indexer schema", async () => {
-  const db = new PGlite();
+  const db = createMigrationDatabase();
   try {
     await runMigrations(db);
     expect(
