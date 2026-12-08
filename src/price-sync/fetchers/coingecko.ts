@@ -6,8 +6,13 @@ import {
   makeCoinGeckoQuotaGate,
   type CoinGeckoQuotaGate,
 } from "./coingeckoQuota";
-import type { PriceSyncJob, PriceSyncJobOptions, PriceUpdate } from "./types";
-import { toPriceUpdates } from "./utils";
+import {
+  defaultPriceValidityMs,
+  type PriceSyncJob,
+  type PriceSyncJobOptions,
+  type PriceUpdate,
+} from "./types";
+import { toHexTokenAddress, toPriceUpdates } from "./utils";
 
 export const COINGECKO_API_BASE_URL = "https://pro-api.coingecko.com/api/v3";
 const COINGECKO_MAX_CONTRACT_ADDRESSES = 100;
@@ -16,7 +21,10 @@ const UNPRICED_REPROBE_INTERVAL_MS = 24 * 60 * 60 * 1_000;
 const TOKEN_SOURCE = "cg1";
 const NATIVE_SOURCE = "cgn";
 
-type CoinGeckoTokenPriceResponse = Record<string, { usd?: number }>;
+const MAX_TOKEN_PRICE_AGE_MS = 24 * 60 * 60 * 1_000;
+
+type CoinGeckoPrice = { usd?: number; last_updated_at?: number | null };
+type CoinGeckoTokenPriceResponse = Record<string, CoinGeckoPrice>;
 type TokenAddressRow = { token_address: string };
 
 interface CoinGeckoPriceFetcherOptions extends PriceSyncJobOptions {
@@ -147,6 +155,33 @@ function fetchPricedTokenAddresses(
 
 function usablePrice(value: number | undefined): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function toFreshTokenPriceUpdate(
+  chainId: bigint,
+  address: string,
+  { usd, last_updated_at }: CoinGeckoPrice,
+  now: number,
+  validityMs: number,
+): PriceUpdate | undefined {
+  if (!usablePrice(usd)) return;
+  if (
+    typeof last_updated_at !== "number" ||
+    !Number.isSafeInteger(last_updated_at)
+  )
+    return;
+
+  const observedAt = last_updated_at * 1_000;
+  const expiresAt = observedAt + MAX_TOKEN_PRICE_AGE_MS;
+  if (observedAt <= 0 || observedAt > now || expiresAt <= now) return;
+
+  return {
+    chainId,
+    tokenAddress: toHexTokenAddress(address),
+    timestamp: new Date(observedAt),
+    usdPrice: usd,
+    validUntil: new Date(Math.min(expiresAt, now + validityMs)),
+  };
 }
 
 export function coingeckoNativePriceFetcher({
@@ -338,6 +373,7 @@ export function coingeckoPriceFetcher({
       contract_addresses: batch.join(","),
       vs_currencies: "usd",
       precision: "full",
+      include_last_updated_at: "true",
     });
     // `undefined` when the quota gate is closed: the batch was not asked, so
     // its outcome must not be recorded as "CoinGecko does not price these".
@@ -357,18 +393,27 @@ export function coingeckoPriceFetcher({
       return [];
     }
 
-    const prices: [tokenAddress: string, usdPrice: number][] = [];
+    const now = yield* Clock.currentTimeMillis;
+    const validityMs = defaultPriceValidityMs(intervalMs);
+    const updates: PriceUpdate[] = [];
     const pricedInBatch = new Set<string>();
-    for (const [address, { usd }] of Object.entries(result)) {
-      if (usablePrice(usd)) {
-        prices.push([address, usd]);
+    for (const [address, price] of Object.entries(result)) {
+      const update = toFreshTokenPriceUpdate(
+        chainId,
+        address,
+        price,
+        now,
+        validityMs,
+      );
+      if (update) {
+        updates.push(update);
         pricedInBatch.add(toPaddedAddress(address, addressHexDigits));
       }
     }
 
     yield* recordOutcome(batch, pricedInBatch);
 
-    return toPriceUpdates(chainId, prices);
+    return updates;
   });
 
   const plan = Effect.fn("coingecko.plan")(function* () {
