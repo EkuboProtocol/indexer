@@ -152,7 +152,7 @@ export async function createStarknetEntrypoint(
     async prepareStartup(dao, cursor) {
       if (!launchyEnabled) return;
       launchyReady = await prepareLaunchyWriter(dao, cursor);
-      if (!launchyReady && process.env.LAUNCHY_SPLIT_CAPTURE === "1") {
+      if (!launchyReady) {
         try {
           captureBoundary = await dao.openLaunchyCapture(cursor);
           captureHealthy = captureBoundary !== null;
