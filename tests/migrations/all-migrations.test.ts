@@ -27,6 +27,6 @@ test("all migrations apply successfully", async () => {
   // the hourly OHLC backfill progress table; 00144 adds the hourly per-pool
   // summary and its backfill progress table; 00145 adds the overview rollup,
   // pending pool and coverage tables; 00146 adds daily token-price closes
-  // and their backfill/prune state table.
-  expect(result).toBe(115);
+  // and their backfill/prune state table; 00147 adds two Launchy tables and three views.
+  expect(result).toBe(120);
 });

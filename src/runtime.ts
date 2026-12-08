@@ -306,6 +306,7 @@ export async function runIndexer<TBlock>({
                   });
 
                   eventsProcessed = await entrypoint.processBlock({
+                    previousCursor: expectedCursor,
                     block: parsedBlock.block,
                     blockNumber,
                     dao,

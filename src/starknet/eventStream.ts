@@ -20,7 +20,7 @@ import {
 
 export interface StarknetStreamFilter {
   id: number;
-  fromAddress: Hex;
+  fromAddress?: Hex;
   keys: Hex[];
 }
 
@@ -79,7 +79,8 @@ export function eventMatchesFilter(
   event: Pick<StarknetStreamEvent, "address" | "keys">,
   filter: StarknetStreamFilter,
 ): boolean {
-  if (!feltEquals(event.address, filter.fromAddress)) return false;
+  if (filter.fromAddress && !feltEquals(event.address, filter.fromAddress))
+    return false;
   if (event.keys.length < filter.keys.length) return false;
   for (let i = 0; i < filter.keys.length; i++) {
     const expected = filter.keys[i];

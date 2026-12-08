@@ -539,6 +539,7 @@ type UnwrapPromiseArray<T> = T extends readonly any[]
 const LOCK_WAIT_LOG_INTERVAL_MS = 30_000;
 
 export class DAO {
+  private closing = false;
   private readonly chainId: bigint;
   private readonly sql:
     | Sql<{ numeric: bigint; bigint: bigint }>
@@ -569,11 +570,13 @@ export class DAO {
         numeric: NumericIntegerType,
       },
       onclose(connId) {
+        if (dao.closing) return;
         console.error("Connection closed unexpectedly: ", connId);
         process.exit(1);
       },
     });
-    return new DAO(sql, chainId);
+    const dao = new DAO(sql, chainId);
+    return dao;
   }
 
   public async acquireLock(): Promise<void> {
@@ -624,6 +627,7 @@ export class DAO {
   public async end() {
     if (!("end" in this.sql))
       throw new Error("Cannot end the connection from inside a transaction");
+    this.closing = true;
     await this.sql.end({ timeout: 5 });
   }
 
@@ -1237,6 +1241,91 @@ export class DAO {
       ${key.eventIndex},
       ${this.numeric(key.transactionHash)},
       ${this.numeric(key.emitter)}
+    `;
+  }
+
+  public async advanceLaunchyCoverage(
+    previous: IndexerCursor,
+    number: number,
+    hash: bigint,
+  ) {
+    await this.sql`
+      UPDATE starknet_launchy_coverage SET through_block = ${number}, through_hash = ${this.numeric(hash)}
+      WHERE chain_id = ${this.chainId} AND through_block = ${previous.orderKey}
+        AND through_hash IS NOT DISTINCT FROM ${this.numeric(previous.uniqueKey ?? null)}
+        AND through_block < ${number}
+    `;
+  }
+
+  public async launchyRewardFactory(
+    key: EventKey,
+    tokenClass: bigint,
+  ): Promise<bigint | null> {
+    const [row] = await this.sql<{ factory: bigint }[]>`
+      SELECT factory FROM starknet_launchy_events
+      WHERE chain_id = ${this.chainId} AND token = ${this.numeric(key.emitter)}
+        AND token_class = ${this.numeric(tokenClass)}
+        AND kind = 'created' AND (fields->>'deployed_class')::numeric = token_class
+        AND event_id < compute_event_id(${key.blockNumber}, ${key.transactionIndex}, ${key.eventIndex})
+    `;
+    return row?.factory ?? null;
+  }
+
+  public async insertLaunchyEvent(
+    key: EventKey,
+    event: {
+      kind: string;
+      token: bigint | null;
+      fields: Record<string, string>;
+    },
+    pin: {
+      factory: bigint;
+      factoryClass: bigint;
+      tokenClass: bigint;
+      core: bigint;
+      positions: bigint;
+    },
+  ) {
+    // Resolve configuration at the event, not at the end of the block. A
+    // template change affects future deployments, not existing token classes.
+    const id = this.sql`compute_event_id(${key.blockNumber}, ${key.transactionIndex}, ${key.eventIndex})`;
+    const latest = (
+      kind: string,
+      field: string,
+      fallback: bigint,
+    ) => this.sql`COALESCE((
+      SELECT (e.fields->>${field}::text)::numeric FROM starknet_launchy_events e
+      WHERE e.chain_id = ${this.chainId} AND e.factory = ${this.numeric(pin.factory)}
+        AND e.token IS NULL AND e.kind = ${kind} AND e.event_id < ${id}
+      ORDER BY e.event_id DESC LIMIT 1), ${this.numeric(fallback)})`;
+    await this.sql`
+      INSERT INTO starknet_launchy_events (chain_id, block_number, transaction_index,
+        event_index, transaction_hash, emitter, factory, factory_class, kind, token, token_class, fields)
+      SELECT ${this.eventKeyValues(key)}, ${this.numeric(pin.factory)}, ${this.numeric(pin.factoryClass)},
+        ${event.kind}, ${this.numeric(event.token)},
+        CASE ${event.kind} WHEN 'created' THEN ${latest("template", "class_hash", pin.tokenClass)} ELSE parent.token_class END,
+        ${this.sql.json(event.fields)} || CASE WHEN ${event.kind} = 'launched' AND NOT (
+            ${latest("core", "core", pin.core)} = ${this.numeric(pin.core)} AND
+            ${latest("positions", "positions", pin.positions)} = ${event.fields.locker ?? "0"}::numeric
+          ) THEN '{"route_model":"0"}'::jsonb ELSE '{}'::jsonb END
+      FROM (SELECT 1) seed
+      LEFT JOIN LATERAL (
+        SELECT e.token_class, e.fields FROM starknet_launchy_events e
+        WHERE e.chain_id = ${this.chainId} AND e.factory = ${this.numeric(pin.factory)}
+          AND e.token = ${this.numeric(event.token)} AND e.event_id < ${id}
+          AND e.kind = CASE ${event.kind} WHEN 'claim' THEN 'launched' ELSE 'created' END
+          AND e.kind IN ('created', 'launched')
+      ) parent ON ${event.token !== null && event.kind !== "created"}
+      WHERE CASE ${event.kind}
+        WHEN 'launched' THEN parent.token_class = ${this.numeric(pin.tokenClass)}
+          AND (parent.fields->>'deployed_class')::numeric = parent.token_class
+        WHEN 'claim' THEN parent.token_class = ${this.numeric(pin.tokenClass)}
+          AND parent.fields->>'token0' = ${event.fields.token0 ?? null}
+          AND parent.fields->>'token1' = ${event.fields.token1 ?? null}
+        WHEN 'payout' THEN parent.token_class = ${this.numeric(pin.tokenClass)}
+          AND (parent.fields->>'deployed_class')::numeric = parent.token_class
+        ELSE true END
+      ON CONFLICT (chain_id, event_id) DO NOTHING
     `;
   }
 

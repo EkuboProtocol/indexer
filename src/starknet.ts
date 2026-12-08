@@ -12,6 +12,12 @@ import {
   type StarknetStreamFilter,
 } from "./starknet/eventStream";
 import type { NetworkEntrypoint, StreamOptions } from "./types";
+import {
+  CORE,
+  LAUNCHY_CHAIN,
+  LAUNCHY_START,
+} from "./starknet/launchyDeployments";
+import { launchyFilters, processLaunchyBlock } from "./starknet/launchy";
 
 export function parseStarknetBlockHeader(
   block: unknown,
@@ -81,6 +87,11 @@ export async function createStarknetEntrypoint(
     keys: processor.filter.keys,
   }));
 
+  const launchyEnabled =
+    chainId === LAUNCHY_CHAIN &&
+    filters.some((f) => BigInt(f.fromAddress!) === BigInt(CORE));
+  if (launchyEnabled) filters.push(...launchyFilters(processors.length + 1));
+
   const positiveInt = (name: string, fallbackValue: number): number => {
     const raw = process.env[name];
     if (raw === undefined || raw === "") return fallbackValue;
@@ -121,7 +132,7 @@ export async function createStarknetEntrypoint(
         0,
       );
     },
-    async processBlock({ block, blockNumber, dao }) {
+    async processBlock({ block, blockNumber, dao, previousCursor }) {
       let eventsProcessed = 0;
 
       for (const event of block.logs) {
@@ -136,6 +147,7 @@ export async function createStarknetEntrypoint(
         await Promise.all(
           event.filterIds.map(async (matchingFilterId: number) => {
             eventsProcessed++;
+            if (matchingFilterId > processors.length) return;
             const processor = processors[matchingFilterId - 1]!;
             const { value: parsed } = processor.parser(event.data, 0);
             await processor.handle(dao, { key: eventKey, parsed });
@@ -143,6 +155,21 @@ export async function createStarknetEntrypoint(
         );
       }
 
+      if (launchyEnabled && blockNumber >= LAUNCHY_START) {
+        if (
+          block.logs.some((event) =>
+            event.filterIds.some((id) => id > processors.length),
+          )
+        ) {
+          await processLaunchyBlock(dao, block, blockNumber, rpc);
+        }
+        if (previousCursor)
+          await dao.advanceLaunchyCoverage(
+            previousCursor,
+            blockNumber,
+            BigInt(block.header.blockHash),
+          );
+      }
       return eventsProcessed;
     },
   };

@@ -32,6 +32,7 @@ export interface NetworkEntrypoint<TBlock> {
   createStream(streamOptions: StreamOptions): AsyncIterable<any>;
   getPlannedEvents(block: TBlock): number;
   processBlock(params: {
+    previousCursor?: IndexerCursor;
     block: TBlock;
     blockNumber: number;
     dao: DAO;
