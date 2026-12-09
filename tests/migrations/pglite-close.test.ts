@@ -1,13 +1,12 @@
 import { expect, test } from "bun:test";
-import { PGlite } from "@electric-sql/pglite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runMigrations } from "../helpers/db";
+import { createMigrationDatabase, runMigrations } from "../helpers/db";
 
 test("close drains pending cursor writes and preserves the migrated database", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pglite-close-"));
-  let client = new PGlite(directory);
+  let client = createMigrationDatabase(directory);
   try {
     await runMigrations(client);
     const write = client.query(`
@@ -22,7 +21,7 @@ test("close drains pending cursor writes and preserves the migrated database", a
     // No await between issuing the operations and closing the database.
     await Promise.all([write, transaction, client.close()]);
 
-    client = new PGlite(directory);
+    client = createMigrationDatabase(directory);
     const { rows } = await client.query<{ order_key: string }>(
       "SELECT order_key::text FROM indexer_cursor WHERE chain_id = 1",
     );

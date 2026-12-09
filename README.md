@@ -456,6 +456,13 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-08: Starknet Launchy symbol lookup (00149, additive)
+
+Adds an address-keyed candidate view for opt-in Starknet symbol search. Does not
+change token metadata, readiness, or the trading rollout. Before releasing the
+API reader, verify `pg_trgm` support and reader access, and check the writer-lock
+budget on the target database. See [preflight and rollback](docs/starknet-launchy-symbol-lookup.md).
+
 ### 2026-12-08: Starknet Launchy records and forward capture (00147 and 00148, additive candidate)
 
 Adds SN_MAIN event, coverage, address-origin and Holder Rewards pool reads. Old

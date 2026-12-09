@@ -1,6 +1,7 @@
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 
 const MIGRATIONS_DIR = path.resolve(process.cwd(), "migrations");
 
@@ -105,8 +106,12 @@ export async function runMigrations(
   }
 }
 
+export function createMigrationDatabase(dataDir = "memory://temp") {
+  return new PGlite(dataDir, { extensions: { pg_trgm } });
+}
+
 export async function createClient(options: { files?: string[] } = {}) {
-  const client = new PGlite("memory://temp");
+  const client = createMigrationDatabase();
   try {
     await runMigrations(client, options);
   } catch (e) {
