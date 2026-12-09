@@ -193,13 +193,67 @@ test("a creation imported after its launch makes the pool routable", async () =>
   expect(row.supply).toBe("9");
 });
 
-test("the recompute function reproduces the trigger-maintained rows", async () => {
+test("launches inserted together in one statement each get their state", async () => {
+  const a = await pool("2030", guard);
+  const b = await pool("2031", guard);
+  await client.query(
+    `INSERT INTO starknet_launchy_events (chain_id, block_number, transaction_index,
+        event_index, transaction_hash, emitter, factory, factory_class, kind, token,
+        token_class, fields)
+     SELECT $1, 5, 1, i, 9, 70, 70, 71, kind, token, 72, fields::jsonb
+     FROM (VALUES
+       (30, 'created', 4030, '{"initial_supply": "11"}'),
+       (31, 'launched', 4030, $2),
+       (32, 'created', 4031, '{"initial_supply": "12"}'),
+       (33, 'launched', 4031, $3)
+     ) AS v(i, kind, token, fields)`,
+    [chain, JSON.stringify(launched("2030")), JSON.stringify(launched("2031"))],
+  );
+  expect((await launch(a)).supply).toBe("11");
+  expect((await launch(b)).supply).toBe("12");
+  expect((await launch(b)).starknet_launchy_routable).toBe(true);
+});
+
+test("a bulk statement (set-based path) matches the per-token path", async () => {
+  const ids: bigint[] = [];
+  for (let i = 0; i < 12; i++) ids.push(await pool(String(2100 + i), guard));
+  await client.query(
+    `INSERT INTO starknet_launchy_events (chain_id, block_number, transaction_index,
+        event_index, transaction_hash, emitter, factory, factory_class, kind, token,
+        token_class, fields)
+     SELECT $1, 5, 2, 2 * i + k, 9, 70, 70, 71,
+            CASE k WHEN 0 THEN 'created' ELSE 'launched' END, 4100 + i, 72,
+            CASE k WHEN 0 THEN jsonb_build_object('initial_supply', (100 + i)::text)
+                 ELSE $2::jsonb || jsonb_build_object('pool_id', (2100 + i)::text) END
+     FROM generate_series(0, 11) i CROSS JOIN generate_series(0, 1) k`,
+    [chain, JSON.stringify(launched("0"))],
+  );
+  const state = () =>
+    client.query(
+      `SELECT * FROM starknet_launchy_pool_states WHERE token BETWEEN 4100 AND 4111
+       ORDER BY pool_key_id`,
+    );
+  const { rows: bulk } = await state();
+  expect(bulk).toHaveLength(12);
+  await client.query(
+    `DELETE FROM starknet_launchy_pool_states WHERE token BETWEEN 4100 AND 4111`,
+  );
+  await client.query(
+    `SELECT refresh_starknet_launchy_pool_state($1, t) FROM generate_series(4100, 4111) t`,
+    [chain],
+  );
+  const { rows: single } = await state();
+  expect(single).toEqual(bulk);
+  expect((await launch(ids[11])).supply).toBe("111");
+});
+
+test("the refresh function reproduces the trigger-maintained rows", async () => {
   const { rows: before } = await client.query(
     `SELECT * FROM starknet_launchy_pool_states ORDER BY pool_key_id`,
   );
   await client.query(`DELETE FROM starknet_launchy_pool_states`);
   await client.query(
-    `SELECT recompute_starknet_launchy_pool_state(chain_id, token)
+    `SELECT refresh_starknet_launchy_pool_states(array_agg(chain_id), array_agg(token))
      FROM starknet_launchy_events WHERE kind = 'launched'`,
   );
   const { rows: after } = await client.query(

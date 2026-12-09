@@ -73,10 +73,106 @@ CREATE TABLE starknet_launchy_pool_states
 
 CREATE INDEX ON starknet_launchy_pool_states (chain_id, token);
 
--- Exact state for one launched token, from its 'launched' and 'created' rows.
--- Also the repair tool: SELECT recompute_starknet_launchy_pool_state(chain_id,
--- token) FROM starknet_launchy_events WHERE kind = 'launched'.
-CREATE FUNCTION recompute_starknet_launchy_pool_state(p_chain_id int8, p_token NUMERIC)
+-- The state of a set of launched tokens, from their 'launched' and 'created'
+-- rows. A plain SQL function, so it inlines into the set-based refresh below.
+CREATE FUNCTION starknet_launchy_pool_states_of(p_chain_ids int8[], p_tokens NUMERIC[])
+    RETURNS TABLE
+            (
+                pool_key_id       int8,
+                chain_id          int8,
+                token             NUMERIC,
+                last_event_id     int8,
+                quote             NUMERIC,
+                initial_supply    NUMERIC,
+                launch_start      int8,
+                protection_expiry int8,
+                factory           NUMERIC,
+                factory_class     NUMERIC,
+                token_class       NUMERIC,
+                guard_class       NUMERIC,
+                positions         NUMERIC,
+                position_id       NUMERIC,
+                routable          bool
+            )
+    LANGUAGE sql
+    STABLE AS
+$$
+SELECT pk.pool_key_id,
+       l.chain_id,
+       l.token,
+       l.event_id,
+       (l.fields ->> 'quote')::NUMERIC,
+       (c.fields ->> 'initial_supply')::NUMERIC,
+       EXTRACT(EPOCH FROM b.block_time)::int8,
+       EXTRACT(EPOCH FROM b.block_time)::int8 + (l.fields ->> 'duration')::int8,
+       l.factory,
+       l.factory_class,
+       l.token_class,
+       (l.fields ->> 'guard_class')::NUMERIC,
+       (l.fields ->> 'locker')::NUMERIC,
+       (l.fields ->> 'position')::NUMERIC,
+       COALESCE(l.fields ->> 'route_model' = '1' AND c.event_id IS NOT NULL, FALSE)
+FROM (SELECT DISTINCT u.chain_id, u.token FROM UNNEST(p_chain_ids, p_tokens) AS u(chain_id, token)) k
+         JOIN starknet_launchy_events l ON l.chain_id = k.chain_id AND l.token = k.token AND l.kind = 'launched'
+         JOIN pool_keys pk ON pk.chain_id = l.chain_id
+    AND pk.core_address = (l.fields ->> 'core')::NUMERIC
+    AND pk.pool_id = (l.fields ->> 'pool_id')::NUMERIC
+    AND pk.pool_extension = (l.fields ->> 'guard')::NUMERIC
+         JOIN blocks b ON b.chain_id = l.chain_id AND b.block_number = l.block_number
+         LEFT JOIN starknet_launchy_events c ON c.chain_id = l.chain_id
+    AND c.token = l.token
+    AND c.kind = 'created'
+    AND c.factory = l.factory
+    AND c.token_class = l.token_class
+    AND c.event_id < l.event_id
+$$;
+
+-- Brings the rows of a set of tokens to their exact state, set-based so a
+-- bulk import costs one pass. Also the repair tool:
+--   SELECT refresh_starknet_launchy_pool_states(array_agg(chain_id), array_agg(token))
+--   FROM starknet_launchy_events WHERE kind = 'launched';
+CREATE FUNCTION refresh_starknet_launchy_pool_states(p_chain_ids int8[], p_tokens NUMERIC[])
+    RETURNS VOID
+    LANGUAGE plpgsql AS
+$$
+BEGIN
+    -- last_event_id is only ever set by an insert, so the pool_last_event_id
+    -- trigger (INSERT OR DELETE) sees every change to it.
+    DELETE
+    FROM starknet_launchy_pool_states s
+        USING UNNEST(p_chain_ids, p_tokens) AS k(chain_id, token)
+    WHERE s.chain_id = k.chain_id
+      AND s.token = k.token
+      AND NOT EXISTS (SELECT 1
+                      FROM starknet_launchy_pool_states_of(p_chain_ids, p_tokens) r
+                      WHERE r.pool_key_id = s.pool_key_id
+                        AND r.last_event_id = s.last_event_id);
+
+    INSERT INTO starknet_launchy_pool_states AS s
+    SELECT *
+    FROM starknet_launchy_pool_states_of(p_chain_ids, p_tokens)
+    ON CONFLICT (pool_key_id) DO UPDATE
+        SET chain_id          = EXCLUDED.chain_id,
+            token             = EXCLUDED.token,
+            quote             = EXCLUDED.quote,
+            initial_supply    = EXCLUDED.initial_supply,
+            launch_start      = EXCLUDED.launch_start,
+            protection_expiry = EXCLUDED.protection_expiry,
+            factory           = EXCLUDED.factory,
+            factory_class     = EXCLUDED.factory_class,
+            token_class       = EXCLUDED.token_class,
+            guard_class       = EXCLUDED.guard_class,
+            positions         = EXCLUDED.positions,
+            position_id       = EXCLUDED.position_id,
+            routable          = EXCLUDED.routable
+    WHERE (s.*) IS DISTINCT FROM (EXCLUDED.*);
+END
+$$;
+
+-- The same for one token with scalar parameters: what the live writer hits,
+-- one launch per statement. Its plans stay cached, where the set-based form
+-- is re-planned on every call. The repair test checks that both agree.
+CREATE FUNCTION refresh_starknet_launchy_pool_state(p_chain_id int8, p_token NUMERIC)
     RETURNS VOID
     LANGUAGE plpgsql AS
 $$
@@ -96,7 +192,7 @@ BEGIN
            (l.fields ->> 'guard_class')::NUMERIC                 AS guard_class,
            (l.fields ->> 'locker')::NUMERIC                      AS positions,
            (l.fields ->> 'position')::NUMERIC                    AS position_id,
-           (l.fields ->> 'route_model' = '1' AND c.event_id IS NOT NULL)
+           COALESCE(l.fields ->> 'route_model' = '1' AND c.event_id IS NOT NULL, FALSE)
                                                                  AS routable
     INTO r
     FROM starknet_launchy_events l
@@ -115,25 +211,23 @@ BEGIN
       AND l.token = p_token
       AND l.kind = 'launched';
 
-    IF r.pool_key_id IS NULL THEN
-        DELETE FROM starknet_launchy_pool_states WHERE chain_id = p_chain_id AND token = p_token;
-        RETURN;
-    END IF;
-
-    -- last_event_id is only ever set by an insert, so the pool_last_event_id
-    -- trigger (INSERT OR DELETE) sees every change to it.
+    -- See refresh_starknet_launchy_pool_states on last_event_id.
     DELETE
     FROM starknet_launchy_pool_states
     WHERE chain_id = p_chain_id
       AND token = p_token
-      AND (pool_key_id <> r.pool_key_id OR last_event_id <> r.last_event_id);
+      AND (r.pool_key_id IS NULL OR pool_key_id <> r.pool_key_id OR last_event_id <> r.last_event_id);
+
+    IF r.pool_key_id IS NULL THEN
+        RETURN;
+    END IF;
 
     INSERT INTO starknet_launchy_pool_states AS s
     (pool_key_id, chain_id, token, last_event_id, quote, initial_supply, launch_start, protection_expiry,
      factory, factory_class, token_class, guard_class, positions, position_id, routable)
     VALUES (r.pool_key_id, p_chain_id, p_token, r.last_event_id, r.quote, r.initial_supply, r.launch_start,
             r.protection_expiry, r.factory, r.factory_class, r.token_class, r.guard_class, r.positions,
-            r.position_id, COALESCE(r.routable, FALSE))
+            r.position_id, r.routable)
     ON CONFLICT (pool_key_id) DO UPDATE
         SET chain_id          = EXCLUDED.chain_id,
             token             = EXCLUDED.token,
@@ -152,35 +246,56 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION trg_starknet_launchy_pool_state()
+-- Statement-level with transition tables, so a bulk insert or a reorg
+-- cascade refreshes each affected token once, set-based beyond a handful of
+-- tokens (a per-row trigger made a 20,000-launch insert quadratic on an
+-- unanalyzed table). Only creations and launches feed the state; claims and
+-- payouts do not change what the quoter needs.
+CREATE FUNCTION trg_starknet_launchy_pool_states()
     RETURNS TRIGGER
     LANGUAGE plpgsql AS
 $$
 DECLARE
-    r RECORD;
+    chain_ids int8[];
+    tokens    NUMERIC[];
 BEGIN
-    r := CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
-    PERFORM recompute_starknet_launchy_pool_state(r.chain_id, r.token);
+    IF TG_OP = 'INSERT' THEN
+        SELECT array_agg(chain_id), array_agg(token)
+        INTO chain_ids, tokens
+        FROM (SELECT DISTINCT chain_id, token FROM new_rows WHERE kind IN ('created', 'launched')) t;
+    ELSE
+        SELECT array_agg(chain_id), array_agg(token)
+        INTO chain_ids, tokens
+        FROM (SELECT DISTINCT chain_id, token FROM old_rows WHERE kind IN ('created', 'launched')) t;
+    END IF;
+    IF chain_ids IS NULL THEN
+        RETURN NULL;
+    END IF;
+    IF cardinality(chain_ids) <= 8 THEN
+        FOR i IN 1..cardinality(chain_ids)
+            LOOP
+                PERFORM refresh_starknet_launchy_pool_state(chain_ids[i], tokens[i]);
+            END LOOP;
+    ELSE
+        PERFORM refresh_starknet_launchy_pool_states(chain_ids, tokens);
+    END IF;
     RETURN NULL;
 END
 $$;
 
--- Only creations and launches feed the state; claims and payouts do not
--- change what the quoter needs. (A WHEN cannot name NEW on DELETE or OLD on
--- INSERT, hence two triggers.)
-CREATE TRIGGER starknet_launchy_events_pool_state_ins
+CREATE TRIGGER starknet_launchy_events_pool_states_ins
     AFTER INSERT
     ON starknet_launchy_events
-    FOR EACH ROW
-    WHEN (NEW.kind IN ('created', 'launched'))
-EXECUTE FUNCTION trg_starknet_launchy_pool_state();
+    REFERENCING NEW TABLE AS new_rows
+    FOR EACH STATEMENT
+EXECUTE FUNCTION trg_starknet_launchy_pool_states();
 
-CREATE TRIGGER starknet_launchy_events_pool_state_del
+CREATE TRIGGER starknet_launchy_events_pool_states_del
     AFTER DELETE
     ON starknet_launchy_events
-    FOR EACH ROW
-    WHEN (OLD.kind IN ('created', 'launched'))
-EXECUTE FUNCTION trg_starknet_launchy_pool_state();
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT
+EXECUTE FUNCTION trg_starknet_launchy_pool_states();
 
 -- 00142's function plus the launch event; the launch is immutable, so only
 -- inserts and deletes of the state row move it.
@@ -226,7 +341,7 @@ CREATE TRIGGER starknet_launchy_pool_states_maintain_pool_last_event_id
 EXECUTE FUNCTION trg_pool_last_event_id();
 
 -- Seed through the maintainer so the seed and the triggers cannot disagree.
-SELECT recompute_starknet_launchy_pool_state(chain_id, token)
+SELECT refresh_starknet_launchy_pool_states(array_agg(chain_id), array_agg(token))
 FROM starknet_launchy_events
 WHERE kind = 'launched';
 
