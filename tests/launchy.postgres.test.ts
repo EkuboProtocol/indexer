@@ -487,9 +487,18 @@ describe.skipIf(!server)(
       await sql`INSERT INTO erc20_tokens (chain_id, token_address, token_symbol, token_name, token_decimals, visibility_priority, sort_order)
         VALUES (${chain}, ${curatedAddress}, 'CURATED', 'Curated', 18, 2, 0),
                (${chain}, ${hiddenAddress}, 'HIDDEN', 'Hidden', 18, -2, 0)`;
+      // Origin is stored separately in launchy_origin; metadata must not move.
       const readTokenMetadata = () =>
-        sql`SELECT * FROM erc20_tokens WHERE chain_id=${chain} ORDER BY token_address`;
+        sql`SELECT chain_id, token_address, token_symbol, token_name, token_decimals,
+          visibility_priority, sort_order, logo_url, total_supply, circulating_supply
+          FROM erc20_tokens WHERE chain_id=${chain} ORDER BY token_address`;
+      const taggedTokens = async () =>
+        (
+          await sql`SELECT token_symbol FROM erc20_tokens
+            WHERE chain_id=${chain} AND launchy_origin ORDER BY token_address`
+        ).map((r) => r.token_symbol);
       const originalMetadata = await readTokenMetadata();
+      expect(await taggedTokens()).toEqual([]);
       await ingest(early);
       await ingest(separated);
       expect(await readTokenMetadata()).toEqual(originalMetadata);
@@ -559,6 +568,7 @@ describe.skipIf(!server)(
         await ingest(block(r), true);
       }
       expect(await readTokenMetadata()).toEqual(originalMetadata);
+      expect(await taggedTokens()).toEqual(["CURATED", "HIDDEN"]);
       expect(await sql`SELECT * FROM starknet_launchy_origin_v1`).toHaveLength(
         4,
       );
