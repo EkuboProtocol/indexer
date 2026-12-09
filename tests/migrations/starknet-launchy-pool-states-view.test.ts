@@ -1,0 +1,162 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import type { PGlite } from "@electric-sql/pglite";
+import { createClient } from "../helpers/db.js";
+
+const chain = "23448594291968334";
+const core = "1000";
+const guard = "6000";
+let client: PGlite;
+
+beforeAll(async () => {
+  client = await createClient();
+  await client.query(
+    "INSERT INTO indexer_cursor (chain_id, order_key, last_updated) VALUES ($1, 0, now())",
+    [chain],
+  );
+  await client.query(
+    `INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events)
+     VALUES ($1, 5, 55, to_timestamp(1700000000), 3)`,
+    [chain],
+  );
+});
+
+afterAll(async () => {
+  await client.close();
+});
+
+async function pool(poolId: string, extension: string, chainId = chain) {
+  const {
+    rows: [{ pool_key_id }],
+  } = await client.query<{ pool_key_id: bigint }>(
+    `INSERT INTO pool_keys (chain_id, core_address, pool_id, token0, token1, fee,
+        fee_denominator, tick_spacing, pool_extension)
+     VALUES ($1,$2,$3,'3000','4000','10','1000',60,$4) RETURNING pool_key_id`,
+    [chainId, core, poolId, extension],
+  );
+  await client.query(
+    `INSERT INTO pool_states (pool_key_id, sqrt_ratio, tick, liquidity, last_event_id,
+        last_position_update_event_id) VALUES ($1,'100',5,'200',10,NULL)`,
+    [pool_key_id],
+  );
+  return pool_key_id;
+}
+
+async function event(
+  index: number,
+  kind: string,
+  token: string,
+  fields: Record<string, string>,
+) {
+  await client.query(
+    `INSERT INTO starknet_launchy_events (chain_id, block_number, transaction_index,
+        event_index, transaction_hash, emitter, factory, factory_class, kind, token,
+        token_class, fields)
+     VALUES ($1, 5, 0, $2, 9, 70, 70, 71, $3, $4, 72, $5)`,
+    [chain, index, kind, token, JSON.stringify(fields)],
+  );
+}
+
+const launched = (poolId: string, extra: Record<string, string> = {}) => ({
+  core,
+  pool_id: poolId,
+  guard,
+  guard_class: "73",
+  quote: "3000",
+  locker: "74",
+  position: "75",
+  duration: "900",
+  route_model: "1",
+  ...extra,
+});
+
+async function launch(poolKeyId: bigint) {
+  const { rows } = await client.query<Record<string, string | boolean | null>>(
+    `SELECT is_starknet_launchy_pool, starknet_launchy_routable,
+            starknet_launchy_token::text AS token, starknet_launchy_quote::text AS quote,
+            starknet_launchy_initial_supply::text AS supply,
+            starknet_launchy_launch_start::text AS launch_start,
+            starknet_launchy_protection_expiry::text AS expiry,
+            starknet_launchy_factory::text AS factory,
+            starknet_launchy_factory_class::text AS factory_class,
+            starknet_launchy_token_class::text AS token_class,
+            starknet_launchy_guard_class::text AS guard_class,
+            starknet_launchy_positions::text AS positions,
+            starknet_launchy_position_id::text AS position_id
+     FROM all_pool_states_view WHERE pool_key_id = $1`,
+    [poolKeyId],
+  );
+  expect(rows).toHaveLength(1);
+  return rows[0];
+}
+
+test("a launched Holder Rewards pool carries its launch on the pool row", async () => {
+  const id = await pool("2000", guard);
+  await event(0, "created", "4000", { initial_supply: "123456789" });
+  await event(1, "launched", "4000", launched("2000"));
+
+  expect(await launch(id)).toEqual({
+    is_starknet_launchy_pool: true,
+    starknet_launchy_routable: true,
+    token: "4000",
+    quote: "3000",
+    supply: "123456789",
+    launch_start: "1700000000",
+    expiry: "1700000900",
+    factory: "70",
+    factory_class: "71",
+    token_class: "72",
+    guard_class: "73",
+    positions: "74",
+    position_id: "75",
+  });
+});
+
+test("an unreviewed route model is flagged, not routable", async () => {
+  const id = await pool("2001", guard);
+  await event(2, "created", "4001", { initial_supply: "5" });
+  await event(3, "launched", "4001", launched("2001", { route_model: "0" }));
+
+  const row = await launch(id);
+  expect(row.is_starknet_launchy_pool).toBe(true);
+  expect(row.starknet_launchy_routable).toBe(false);
+});
+
+test("other pools, extensions and chains get no launch", async () => {
+  const empty = {
+    is_starknet_launchy_pool: false,
+    starknet_launchy_routable: false,
+    token: null,
+    quote: null,
+    supply: null,
+    launch_start: null,
+    expiry: null,
+    factory: null,
+    factory_class: null,
+    token_class: null,
+    guard_class: null,
+    positions: null,
+    position_id: null,
+  };
+  // A guard pool whose launch is not indexed.
+  expect(await launch(await pool("2002", guard))).toEqual(empty);
+  // Same Core and pool id, but not the guard the launch names.
+  await event(4, "created", "4003", { initial_supply: "5" });
+  await event(5, "launched", "4003", launched("2003"));
+  expect(await launch(await pool("2003", "0"))).toEqual(empty);
+  // The launched pool id on another chain.
+  expect(await launch(await pool("2000", guard, "1"))).toEqual(empty);
+});
+
+test("rolling back the launch block clears the launch", async () => {
+  const {
+    rows: [{ pool_key_id }],
+  } = await client.query<{ pool_key_id: bigint }>(
+    `SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND pool_id = 2000`,
+    [chain],
+  );
+  await client.query(
+    `DELETE FROM blocks WHERE chain_id = $1 AND block_number = 5`,
+    [chain],
+  );
+  expect((await launch(pool_key_id)).is_starknet_launchy_pool).toBe(false);
+});
