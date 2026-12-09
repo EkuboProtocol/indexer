@@ -456,6 +456,18 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-09: Launchy origin flag on token rows (00150, additive)
+
+Adds `erc20_tokens.launchy_origin`, `false` by default and backfilled from
+`starknet_launchy_origin_v1`. Triggers own it: inserting or rolling back a
+Launchy creation or launch event, or inserting a token row, recomputes it in
+the same transaction, and any write to it by token sync is replaced by the
+live answer. It never changes visibility or other metadata, and Launchy-only
+addresses still have no token row. The token API reads it so default token
+lists do not probe origin per request. Deploy the API reader after this
+migration; roll back the API first. Writers that list their columns, such as
+the token sync, are unaffected.
+
 ### 2026-12-08: Starknet Launchy symbol lookup (00149, additive)
 
 Adds an address-keyed candidate view for opt-in Starknet symbol search. Does not
