@@ -245,18 +245,19 @@ test("each mutable state table has both triggers, and the UPDATE one only fires 
     "twamm_pool_states",
     "ve33_pool_states",
   ];
-  // A launch's contribution is its creation event id, which never changes
-  // while the row exists, so zero_seed_launch_states has no UPDATE trigger.
-  const launch = rows.filter((r) => r.tgrelid === "zero_seed_launch_states");
-  expect(launch.map((r) => r.def)).toEqual([
-    expect.stringMatching(
-      /AFTER INSERT OR DELETE ON public\.zero_seed_launch_states FOR EACH ROW/,
-    ),
-  ]);
+  // A launch's contribution is its creation (zero-seed) or launch (Starknet
+  // Launchy) event id, which never changes while the row exists, so those
+  // state tables have no UPDATE trigger.
+  const immutable = ["starknet_launchy_pool_states", "zero_seed_launch_states"];
+  for (const t of immutable) {
+    expect(rows.filter((r) => r.tgrelid === t).map((r) => r.def)).toEqual([
+      expect.stringMatching(
+        new RegExp(`AFTER INSERT OR DELETE ON public\\.${t} FOR EACH ROW`),
+      ),
+    ]);
+  }
   expect(
-    rows
-      .filter((r) => r.tgrelid !== "zero_seed_launch_states")
-      .map((r) => r.tgrelid),
+    rows.filter((r) => !immutable.includes(r.tgrelid)).map((r) => r.tgrelid),
   ).toEqual(tables.flatMap((t) => [t, t]));
   for (const t of tables) {
     const [rowEvents, upd] = rows.filter((r) => r.tgrelid === t);

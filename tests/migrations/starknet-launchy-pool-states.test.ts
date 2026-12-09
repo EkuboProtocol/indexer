@@ -147,11 +147,72 @@ test("other pools, extensions and chains get no launch", async () => {
   expect(await launch(await pool("2000", guard, "1"))).toEqual(empty);
 });
 
-test("rolling back the launch block clears the launch", async () => {
+test("the launch moves the pool's last_event_id so the incremental poll sees it", async () => {
+  const id = await pool("2010", guard);
+  // A real pool state event, earlier in the launch block (the pool helper's
+  // 10 sorts above every compute_event_id).
+  await client.query(
+    `UPDATE pool_states SET last_event_id = compute_event_id(5, 0, 9) WHERE pool_key_id = $1`,
+    [id],
+  );
+  await event(10, "created", "4010", { initial_supply: "7" });
+  await event(11, "launched", "4010", launched("2010"));
+  const {
+    rows: [row],
+  } = await client.query<{ view: string; launch: string }>(
+    `SELECT v.last_event_id::text AS view, compute_event_id(5, 0, 11)::text AS launch
+     FROM all_pool_states_view v WHERE v.pool_key_id = $1`,
+    [id],
+  );
+  expect(row.view).toBe(row.launch);
+});
+
+test("claims and payouts do not touch the launch state", async () => {
+  const { rows: before } = await client.query(
+    `SELECT * FROM starknet_launchy_pool_states ORDER BY pool_key_id`,
+  );
+  await event(12, "claim", "4010", { token0: "3000", token1: "4010" });
+  await event(13, "payout", "4010", {});
+  const { rows: after } = await client.query(
+    `SELECT * FROM starknet_launchy_pool_states ORDER BY pool_key_id`,
+  );
+  expect(after).toEqual(before);
+});
+
+test("a creation imported after its launch makes the pool routable", async () => {
+  const id = await pool("2020", guard);
+  // Event ids keep chain order; only the insert order is reversed.
+  await event(21, "launched", "4020", launched("2020"));
+  let row = await launch(id);
+  expect(row.is_starknet_launchy_pool).toBe(true);
+  expect(row.starknet_launchy_routable).toBe(false);
+  expect(row.supply).toBeNull();
+  await event(20, "created", "4020", { initial_supply: "9" });
+  row = await launch(id);
+  expect(row.starknet_launchy_routable).toBe(true);
+  expect(row.supply).toBe("9");
+});
+
+test("the recompute function reproduces the trigger-maintained rows", async () => {
+  const { rows: before } = await client.query(
+    `SELECT * FROM starknet_launchy_pool_states ORDER BY pool_key_id`,
+  );
+  await client.query(`DELETE FROM starknet_launchy_pool_states`);
+  await client.query(
+    `SELECT recompute_starknet_launchy_pool_state(chain_id, token)
+     FROM starknet_launchy_events WHERE kind = 'launched'`,
+  );
+  const { rows: after } = await client.query(
+    `SELECT * FROM starknet_launchy_pool_states ORDER BY pool_key_id`,
+  );
+  expect(after).toEqual(before);
+});
+
+test("rolling back the launch block clears the launch and its last_event_id", async () => {
   const {
     rows: [{ pool_key_id }],
   } = await client.query<{ pool_key_id: bigint }>(
-    `SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND pool_id = 2000`,
+    `SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND pool_id = 2010`,
     [chain],
   );
   await client.query(
@@ -159,4 +220,23 @@ test("rolling back the launch block clears the launch", async () => {
     [chain],
   );
   expect((await launch(pool_key_id)).is_starknet_launchy_pool).toBe(false);
+  const {
+    rows: [row],
+  } = await client.query<{ last_event_id: string }>(
+    `SELECT last_event_id::text FROM all_pool_states_view WHERE pool_key_id = $1`,
+    [pool_key_id],
+  );
+  // Back to the pool state's own event.
+  const {
+    rows: [{ own }],
+  } = await client.query<{ own: string }>(
+    `SELECT compute_event_id(5, 0, 9)::text AS own`,
+  );
+  expect(row.last_event_id).toBe(own);
+  const {
+    rows: [{ n }],
+  } = await client.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM starknet_launchy_pool_states`,
+  );
+  expect(n).toBe(0);
 });

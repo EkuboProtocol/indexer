@@ -456,17 +456,21 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
-### 2026-12-09: Launchy launch on `all_pool_states_view` (00151, additive)
+### 2026-12-09: Launchy pool state on `all_pool_states_view` (00151, additive)
 
-Appends `is_starknet_launchy_pool`, `starknet_launchy_routable` and the
-`starknet_launchy_*` launch columns to `all_pool_states_view`, through LEFT
-JOINs on the existing `starknet_launchy_events` indexes. No table, trigger or
-backfill. Every other pool, on every chain, reads `false` and NULLs. The quoter
-reads Holder Rewards pools from its one pool-state query with these columns
-instead of a second query on `starknet_launchy_pools_v1`; readiness stays a
-per-Core read of `starknet_launchy_coverage_v1`. Existing readers and older
-quoter binaries are unaffected. Deploy this before a quoter that selects the
-columns, and roll that quoter back before recreating the view from 00142.
+Adds `starknet_launchy_pool_states`, one row per launched Holder Rewards pool
+keyed by `pool_key_id`, maintained by row triggers on the `created` and
+`launched` rows of `starknet_launchy_events` (the zero-seed launch pattern) and
+seeded from the existing rows. Appends `is_starknet_launchy_pool`,
+`starknet_launchy_routable` and the `starknet_launchy_*` launch columns to
+`all_pool_states_view` through one primary-key LEFT JOIN; every other pool, on
+every chain, reads `false` and NULLs. The launch feeds
+`recompute_pool_last_event_id`, so a pool's `last_event_id` moves to its launch
+and the quoter's incremental poll picks it up in the same block. No new work on
+swaps, other extensions or other chains. Existing readers and older quoter
+binaries are unaffected. Deploy this before a quoter that selects the columns,
+and roll that quoter back before recreating the view and
+`recompute_pool_last_event_id` from 00142.
 
 ### 2026-12-09: Launchy origin flag on token rows (00150, additive)
 
