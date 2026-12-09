@@ -29,6 +29,7 @@ test("all migrations apply successfully", async () => {
   // pending pool and coverage tables; 00146 adds daily token-price closes
   // and their backfill/prune state table; 00147 adds two Launchy tables and three views;
   // 00148 adds the forward capture checkpoint and candidate block journal;
-  // 00149 adds the Launchy symbol candidates view.
-  expect(result).toBe(123);
+  // 00149 adds the Launchy symbol candidates view; 00151 adds the Launchy
+  // pool state table.
+  expect(result).toBe(124);
 });
