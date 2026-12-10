@@ -33,6 +33,15 @@
  * script, since they concern I/O rather than log content.
  */
 
+import {
+  PACE_ALERT_FRACTION,
+  PACE_GRACE_MS,
+  projectMonthEnd,
+} from "../src/price-sync/quotaReport";
+
+// Shared with `token-price-sync`'s own report to the off-host monitor.
+export { PACE_ALERT_FRACTION, PACE_GRACE_MS, projectMonthEnd };
+
 export interface LogLine {
   at: string;
   text: string;
@@ -71,8 +80,6 @@ export const REALERT_MS = 24 * 3_600_000;
 const STALE_REALERT_MS = 6 * 3_600_000;
 const LOW_REALERT_MS = 24 * 3_600_000;
 const PACE_REALERT_MS = 24 * 3_600_000;
-export const PACE_GRACE_MS = 48 * 3_600_000;
-export const PACE_ALERT_FRACTION = 0.95;
 export const DEFAULT_LOW_PCT = 5;
 
 const LINE = /^\S+ (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z) (.*)$/;
@@ -158,20 +165,6 @@ function quotaFinding(
   return {
     kind: "quota_exhausted",
     detail: `${exhausted.at} ${exhausted.text.slice(0, 300)}`,
-  };
-}
-
-export function projectMonthEnd(used: number, atIso: string) {
-  const at = new Date(atIso);
-  const monthStart = Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1);
-  const nextReset = Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1);
-  const elapsedMs = at.getTime() - monthStart;
-  return {
-    elapsedMs,
-    perDay: elapsedMs > 0 ? (used * 86_400_000) / elapsedMs : Infinity,
-    projected:
-      elapsedMs > 0 ? (used * (nextReset - monthStart)) / elapsedMs : Infinity,
-    nextReset: new Date(nextReset).toISOString(),
   };
 }
 

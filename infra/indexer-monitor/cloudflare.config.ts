@@ -1,9 +1,10 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 
 // Off-host receiver for the indexer's production monitor
 // (docs/INDEXER-MONITOR.md). Built and deployed only with `cf` from this
 // directory, never by the indexer's App Platform workflow. `--mode canary`
-// deploys an isolated copy with its own state and token for alert drills.
+// deploys an isolated copy with its own state and token for alert drills; it
+// has no cron, so it never probes the production endpoints.
 export default defineConfig(({ mode }) => {
   if (mode && mode !== "production" && mode !== "canary")
     throw new Error("Unknown indexer monitor deployment mode");
@@ -18,6 +19,11 @@ export default defineConfig(({ mode }) => {
       previewUrls: false,
       observability: { enabled: true, logs: { invocationLogs: false } },
       domains: [`${name}.ekubo.org`],
+      // Public API and quoter probe of every chain (src/endpoints.ts).
+      triggers:
+        mode === "canary"
+          ? []
+          : [triggers.scheduled({ schedule: "* * * * *" })],
       exports: { MonitorState: exports.durableObject({ storage: "sqlite" }) },
       env: {
         STATE: bindings.durableObject({

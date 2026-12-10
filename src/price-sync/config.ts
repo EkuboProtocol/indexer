@@ -16,6 +16,9 @@ export interface PriceSyncConfig {
   readonly coingeckoApiKey: string | undefined;
   readonly quoterBaseUrl: string;
   readonly quoterMinTimeMs: number;
+  /** Off-host monitor for the CoinGecko quota report; unset in local runs. */
+  readonly monitorReportUrl: string | undefined;
+  readonly monitorReportToken: string | undefined;
 }
 
 function invalid(name: string, requirement: string) {
@@ -66,6 +69,12 @@ const raw = Config.all({
   ),
   maxQuoterRequestsPerMinute: Config.Int("MAX_QUOTER_REQUESTS_PER_MINUTE").pipe(
     Config.withDefault(60),
+  ),
+  monitorReportUrl: Config.String("MONITOR_REPORT_URL").pipe(
+    Config.withDefault(""),
+  ),
+  monitorReportToken: Config.String("MONITOR_REPORT_TOKEN").pipe(
+    Config.withDefault(""),
   ),
 });
 
@@ -128,6 +137,8 @@ export const loadPriceSyncConfig = Effect.fn("loadPriceSyncConfig")(
       coingeckoApiKey: values.coingeckoApiKey || undefined,
       quoterBaseUrl: values.quoterUrl.replace(/\/+$/, ""),
       quoterMinTimeMs: Math.ceil(60_000 / requestsPerMinute),
+      monitorReportUrl: values.monitorReportUrl || undefined,
+      monitorReportToken: values.monitorReportToken || undefined,
     };
 
     return config;

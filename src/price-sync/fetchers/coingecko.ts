@@ -2,6 +2,7 @@ import { Clock, Effect, Ref, Stream } from "effect";
 import type { Sql } from "postgres";
 import { PriceSyncError, tryPriceSync } from "../errors";
 import { fetchJson } from "../http";
+import type { CreditReading } from "../quotaReport";
 import {
   makeCoinGeckoQuotaGate,
   type CoinGeckoQuotaGate,
@@ -525,5 +526,8 @@ export const checkCoinGeckoCredits = Effect.fn("coingecko.checkCredits")(
     ) {
       yield* quotaGate.reopen(`credits available: remaining=${remaining}`);
     }
+
+    const reading: CreditReading = { limit, used, remaining };
+    return reading;
   },
 );

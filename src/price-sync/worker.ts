@@ -10,6 +10,7 @@ import {
   CREDITS_MARKER,
 } from "./fetchers/coingecko";
 import {
+  isMonthlyQuotaError,
   makeCoinGeckoQuotaGate,
   type CoinGeckoQuotaGate,
 } from "./fetchers/coingeckoQuota";
@@ -17,6 +18,7 @@ import { defaultPriceValidityMs, type PriceSyncJob } from "./fetchers/types";
 import { createPriceSyncJobs } from "./jobs";
 import { makeLaunchSpacer } from "./launchSpacer";
 import { persistPriceUpdates } from "./persistPriceUpdates";
+import { makeQuotaReporter, type QuotaReporter } from "./quotaReport";
 import { runPriceSyncJob } from "./runPriceSyncJob";
 import { priceSyncJobId, validatePriceSyncJobs } from "./validatePriceSyncJobs";
 
@@ -179,17 +181,41 @@ export function expirationLoop(sql: PriceSyncSql) {
   );
 }
 
-export function coingeckoCreditsLoop(
+/**
+ * One credit check and its report to the off-host monitor. A check CoinGecko
+ * refuses with 10006 reports exhaustion (credits are spent, so `/key` is
+ * refused too); any other failure reports nothing and goes stale there.
+ */
+export function coingeckoCreditsCheck(
   apiKey: string,
   quotaGate: CoinGeckoQuotaGate,
+  reporter: QuotaReporter,
 ) {
   return checkCoinGeckoCredits({ apiKey, quotaGate }).pipe(
+    Effect.flatMap((reading) =>
+      Effect.flatMap(quotaGate.isOpen, (open) =>
+        reporter.credits(reading, open),
+      ),
+    ),
     Effect.catch((error) =>
-      Effect.logError(`${CREDITS_MARKER}_CHECK_FAILED ${error.message}`),
+      Effect.logError(`${CREDITS_MARKER}_CHECK_FAILED ${error.message}`).pipe(
+        Effect.andThen(
+          isMonthlyQuotaError(error) ? reporter.exhausted : Effect.void,
+        ),
+      ),
     ),
     Effect.catchDefect((defect) =>
       Effect.logError(`${CREDITS_MARKER}_CHECK_FAILED ${String(defect)}`),
     ),
+  );
+}
+
+export function coingeckoCreditsLoop(
+  apiKey: string,
+  quotaGate: CoinGeckoQuotaGate,
+  reporter: QuotaReporter,
+) {
+  return coingeckoCreditsCheck(apiKey, quotaGate, reporter).pipe(
     Effect.repeat(
       Schedule.spaced(Duration.millis(COINGECKO_CREDITS_CHECK_INTERVAL_MS)),
     ),
@@ -218,7 +244,14 @@ export const main = Effect.gen(function* () {
   const config = yield* loadPriceSyncConfig();
   const sql = yield* acquireSql(config.pgConnectionString);
   const quoterSpacer = yield* makeLaunchSpacer(config.quoterMinTimeMs);
-  const coingeckoQuotaGate = makeCoinGeckoQuotaGate();
+  const quotaReporter = makeQuotaReporter({
+    url: config.monitorReportUrl,
+    token: config.monitorReportToken,
+  });
+  const coingeckoQuotaGate = makeCoinGeckoQuotaGate(
+    undefined,
+    quotaReporter.exhausted,
+  );
 
   const jobs = createPriceSyncJobs({
     sql,
@@ -255,8 +288,21 @@ export const main = Effect.gen(function* () {
   const creditsLoop =
     config.coingeckoApiKey !== undefined &&
     (config.coingeckoIntervalMs > 0 || config.coingeckoNativeIntervalMs > 0)
-      ? [coingeckoCreditsLoop(config.coingeckoApiKey, coingeckoQuotaGate)]
+      ? [
+          coingeckoCreditsLoop(
+            config.coingeckoApiKey,
+            coingeckoQuotaGate,
+            quotaReporter,
+          ),
+        ]
       : [];
+  if (
+    creditsLoop.length > 0 &&
+    (!config.monitorReportUrl || !config.monitorReportToken)
+  )
+    yield* Effect.logWarning(
+      "MONITOR_REPORT_URL or MONITOR_REPORT_TOKEN is not set: CoinGecko quota is not reported to the off-host monitor",
+    );
 
   yield* Effect.forEach(
     [

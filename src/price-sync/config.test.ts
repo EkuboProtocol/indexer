@@ -38,6 +38,8 @@ test("an empty environment gets the documented defaults", async () => {
     coingeckoApiKey: undefined,
     quoterBaseUrl: "https://prod-api-quoter.ekubo.org",
     quoterMinTimeMs: 1_000,
+    monitorReportUrl: undefined,
+    monitorReportToken: undefined,
   });
 });
 
