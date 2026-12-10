@@ -456,6 +456,20 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-10: Public endpoint and CoinGecko quota checks move to `indexer-monitor` (all networks, no schema change)
+
+`token-price-sync` now reads `MONITOR_REPORT_URL` and `MONITOR_REPORT_TOKEN`
+(the `indexer-monitor` worker's values, already a deploy secret) and posts a
+boolean CoinGecko quota verdict to `indexer-monitor.ekubo.org`. The Worker in
+`infra/indexer-monitor` gains a one-minute cron that probes every chain's
+public API and quoter, a `coingecko-quota` report kind and `GET /summary`. It
+is not deployed by this repository's workflow: deploy it with `cf` (under the
+production gate) before merging, or the receiver answers `400` to the new
+reports. Both checks are armed only by their first sweep or report, so the
+order of the two deploys cannot raise a false alarm. Once the routes have been
+verified healthy, retire the workstation `public-endpoint-monitor.timer` and
+`coingecko-quota-monitor.timer`. Details in `docs/INDEXER-MONITOR.md`.
+
 ### 2026-12-09: Launchy pool state on `all_pool_states_view` (00151, additive)
 
 Adds `starknet_launchy_pool_states`, one row per launched Holder Rewards pool

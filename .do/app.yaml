@@ -350,6 +350,15 @@ workers:
         scope: RUN_TIME
         type: SECRET
         value: ${COINGECKO_API_KEY}
+      # Quota verdicts for the off-host monitor (docs/INDEXER-MONITOR.md): the
+      # same receiver and token as indexer-monitor above.
+      - key: MONITOR_REPORT_URL
+        scope: RUN_TIME
+        value: https://indexer-monitor.ekubo.org/report
+      - key: MONITOR_REPORT_TOKEN
+        scope: RUN_TIME
+        type: SECRET
+        value: ${MONITOR_REPORT_TOKEN}
       # The Ekubo quoter and Sushi fetchers cover liquid tokens every minute;
       # CoinGecko is the fallback for the illiquid tail, where hourly is plenty
       # (prices stay valid for three intervals). Each cg1 cycle re-requests the

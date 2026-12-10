@@ -22,6 +22,8 @@ export interface CoinGeckoQuotaGate {
 
 export function makeCoinGeckoQuotaGate(
   pauseMs: number = COINGECKO_QUOTA_PAUSE_MS,
+  /** Runs once per trip, after the marker is logged; must not fail. */
+  onTrip: Effect.Effect<void> = Effect.void,
 ): CoinGeckoQuotaGate {
   const pausedUntil = Ref.makeUnsafe(0);
 
@@ -43,6 +45,7 @@ export function makeCoinGeckoQuotaGate(
     yield* Effect.logError(
       `${QUOTA_EXHAUSTED_MARKER} monthly credit limit reached (error_code 10006) by ${error.source} ${error.operation}; pausing every CoinGecko job paused_until=${new Date(until).toISOString()}`,
     );
+    yield* onTrip;
   });
 
   const guard = <A>(
