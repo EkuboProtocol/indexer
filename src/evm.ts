@@ -181,6 +181,7 @@ function createEvmIndexing() {
     evmV2AddressConfig?.mevCaptureAddress,
     evmV3AddressConfig,
   );
+  const evmV3LimitOrdersConfig = limitOrdersConfig(evmV3AddressConfig);
 
   logIndexedContracts({
     evmV2AddressConfig,
@@ -205,6 +206,7 @@ function createEvmIndexing() {
             "RECOMPILED_ORDERS_V3_ADDRESS",
           ]),
           ...evmV3Ve33AddressConfig,
+          ...evmV3LimitOrdersConfig,
           zeroSeedLaunchPins: zeroSeedLaunchPin ? [zeroSeedLaunchPin] : [],
           positionsContracts: positionsV3ProtocolFeeConfigs ?? [],
         })
@@ -236,6 +238,33 @@ export function mevCaptureV21Config(
   }
   logger.info("Indexing MEVCapture v2.1", { extension });
   return { extension, coreAddress: evmV3AddressConfig.coreAddress };
+}
+
+/**
+ * LimitOrders and LimitOrdersManager are optional and V3-only. Unset leaves
+ * filters and RPC requests untouched on chains without the book deployed.
+ */
+export function limitOrdersConfig(
+  evmV3AddressConfig: { coreAddress: HexAddress } | null | undefined,
+): {
+  limitOrdersAddress?: HexAddress;
+  limitOrdersManagerAddress?: HexAddress;
+} {
+  const limitOrdersAddress = loadOptionalHexAddress("LIMIT_ORDERS_V3_ADDRESS");
+  const limitOrdersManagerAddress = loadOptionalHexAddress(
+    "LIMIT_ORDERS_MANAGER_V3_ADDRESS",
+  );
+  if (!limitOrdersAddress && !limitOrdersManagerAddress) return {};
+  if (!evmV3AddressConfig) {
+    throw new Error(
+      "LIMIT_ORDERS_V3_ADDRESS and LIMIT_ORDERS_MANAGER_V3_ADDRESS need the V3 contracts to be configured",
+    );
+  }
+  logger.info("Indexing V3 LimitOrders", {
+    limitOrdersAddress,
+    limitOrdersManagerAddress,
+  });
+  return { limitOrdersAddress, limitOrdersManagerAddress };
 }
 
 function positiveInt(name: string, fallbackValue: number): number {
