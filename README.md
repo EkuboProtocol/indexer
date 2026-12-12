@@ -456,6 +456,23 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-11: EVM limit order book events and resting depth (00152, additive)
+
+Adds `limit_order_takes`, `limit_order_set_batches`,
+`limit_order_set_operations`, `limit_order_level_deltas`, `limit_order_books`
+and `limit_order_levels` for the `LimitOrders` contract
+(`EkuboProtocol/evm-contracts#410`), while `LimitOrdersManager` ERC-721
+`Transfer` events reuse `nonfungible_token_transfers` and
+`nonfungible_token_owners` (`token_id = uint256(salt)`). Indexing is opt-in per
+EVM network via `LIMIT_ORDERS_V3_ADDRESS` and
+`LIMIT_ORDERS_MANAGER_V3_ADDRESS` (configured for Ethereum Sepolia via
+`.env.evm.sepolia` / `bun run eth:sepolia`). All mainnet `.env.evm.*` files
+leave both unset, adding zero extra filters or RPC overhead. Existing views,
+per-swap triggers, API readers and quoter binaries are unaffected. Apply
+`00152_evm_limit_orders` before enabling `LIMIT_ORDERS_V3_ADDRESS` on any worker
+or deploying an `evm-quoter-service` reader that queries `limit_order_books` and
+`limit_order_levels`.
+
 ### 2026-12-10: Public endpoint and CoinGecko quota checks move to `indexer-monitor` (all networks, no schema change)
 
 `token-price-sync` now reads `MONITOR_REPORT_URL` and `MONITOR_REPORT_TOKEN`
