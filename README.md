@@ -456,6 +456,14 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-15: Source-list origin tags on token rows (00152, additive)
+
+Adds `erc20_tokens.list_tags text[]`, empty by default, for origin tags from
+the `default-tokens` export (today only `qubyt`, for Starknet tokens launched
+through Qubyt's launchers). The token sync owns it; a check rejects `launchy`,
+which stays trigger-owned in `launchy_origin`. Apply this before deploying the
+token sync or API readers that use the column; roll those back first.
+
 ### 2026-12-10: Public endpoint and CoinGecko quota checks move to `indexer-monitor` (all networks, no schema change)
 
 `token-price-sync` now reads `MONITOR_REPORT_URL` and `MONITOR_REPORT_TOKEN`
