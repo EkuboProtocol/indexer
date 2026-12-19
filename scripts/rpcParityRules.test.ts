@@ -1,9 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import {
   ALCHEMY_PAYG_MAX_LOG_RANGE,
+  assertAlchemyLogRange,
   classifyHeadSample,
   diffLogs,
   evaluateDrift,
+  isAlchemyRpcUrl,
   isEmptyDiff,
   recommendSuspectLogCount,
   splitLogRange,
@@ -174,10 +176,18 @@ describe("recommendSuspectLogCount", () => {
   });
 });
 
-describe("splitLogRange and widenBackwardSearchSpan", () => {
-  it("keeps spans at or below Alchemy's 10,000-block PAYG cap intact", () => {
+describe("splitLogRange, widenBackwardSearchSpan and Alchemy range guard", () => {
+  it("handles empty intervals, single blocks and exact 10,000-block spans", () => {
+    expect(splitLogRange(500, 499, ALCHEMY_PAYG_MAX_LOG_RANGE)).toEqual([]);
+    expect(splitLogRange(500, 500, ALCHEMY_PAYG_MAX_LOG_RANGE)).toEqual([
+      [500, 500],
+    ]);
     expect(splitLogRange(101, 10_100, ALCHEMY_PAYG_MAX_LOG_RANGE)).toEqual([
       [101, 10_100],
+    ]);
+    expect(splitLogRange(101, 10_101, ALCHEMY_PAYG_MAX_LOG_RANGE)).toEqual([
+      [101, 10_100],
+      [10_101, 10_101],
     ]);
   });
 
@@ -201,7 +211,7 @@ describe("splitLogRange and widenBackwardSearchSpan", () => {
     expect(() => splitLogRange(1, 10, 0)).toThrow(/positive integer/);
   });
 
-  it("caps 4x backward search growth at maxSpan so probes never exceed 10K blocks", () => {
+  it("caps 4x backward search growth at maxSpan and clamps oversized initial spans", () => {
     let span = 1_000;
     const seen: number[] = [];
     for (let i = 0; i < 6; i++) {
@@ -209,6 +219,35 @@ describe("splitLogRange and widenBackwardSearchSpan", () => {
       seen.push(span);
     }
     expect(seen).toEqual([4_000, 10_000, 10_000, 10_000, 10_000, 10_000]);
+    expect(widenBackwardSearchSpan(25_000, ALCHEMY_PAYG_MAX_LOG_RANGE)).toBe(
+      ALCHEMY_PAYG_MAX_LOG_RANGE,
+    );
+  });
+
+  it("identifies Alchemy endpoints and rejects >10,000-block settings only against Alchemy", () => {
+    expect(isAlchemyRpcUrl("https://eth-mainnet.g.alchemy.com/v2/demo")).toBe(
+      true,
+    );
+    expect(isAlchemyRpcUrl("https://eth-mainnet.alchemyapi.io/v2/demo")).toBe(
+      true,
+    );
+    expect(isAlchemyRpcUrl("https://lb.drpc.org/ogrpc?network=ethereum")).toBe(
+      false,
+    );
+    expect(() =>
+      assertAlchemyLogRange(
+        ["https://lb.drpc.org/ogrpc?network=ethereum"],
+        50_000,
+        "AUDIT_MAX_RANGE",
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertAlchemyLogRange(
+        ["https://arb-mainnet.g.alchemy.com/v2/demo"],
+        10_001,
+        "GET_LOGS_RANGE_SIZE",
+      ),
+    ).toThrow(/exceeds Alchemy's 10000-block eth_getLogs limit/);
   });
 });
 

@@ -124,8 +124,11 @@ export interface CapProbe {
   candidate: number | "error";
 }
 
-/** Alchemy PAYG maximum block span per eth_getLogs request (from 2027-02-01). */
-export const ALCHEMY_PAYG_MAX_LOG_RANGE = 10_000;
+export {
+  ALCHEMY_PAYG_MAX_LOG_RANGE,
+  assertAlchemyLogRange,
+  isAlchemyRpcUrl,
+} from "../src/_shared/streamEndpoints";
 
 /**
  * Splits an inclusive [from, to] block span into contiguous chunks of at most
@@ -150,7 +153,7 @@ export function splitLogRange(
  * Widens an empty backward-search span 4x without exceeding `maxSpan`.
  */
 export function widenBackwardSearchSpan(span: number, maxSpan: number): number {
-  return Math.min(span * 4, Math.max(span, maxSpan));
+  return Math.min(span * 4, maxSpan);
 }
 
 export interface CapRecommendation {

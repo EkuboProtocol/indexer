@@ -27,8 +27,12 @@
  * 4. `latest` on both, read together, drifts by at most PARITY_MAX_DRIFT_BLOCKS
  *    or PARITY_MAX_DRIFT_SECONDS at p95.
  * 5. The candidate's real `eth_getLogs` range and result caps are measured, and
- *    the result cap becomes its SUSPECT_LOG_COUNT entry. Silent truncation
- *    fails the chain: admitting one with a measured cap is a review decision.
+ *    the result cap becomes its SUSPECT_LOG_COUNT entry. Primary reference
+ *    reads stay within PARITY_PRIMARY_MAX_RANGE (default 10,000 blocks for
+ *    Alchemy PAYG) by capping backward search and chunking cap-probe counts,
+ *    while candidate probes remain unchunked (so PARITY_CANDIDATE_URL must not
+ *    be an Alchemy PAYG endpoint). Silent truncation fails the chain: admitting
+ *    one with a measured cap is a review decision.
  *
  * Prints JSON lines and a final `summary` line with the verdict and the
  * SUSPECT_LOG_COUNT to use; appends a table to $GITHUB_STEP_SUMMARY when set.
@@ -48,9 +52,11 @@ import { loadConfig } from "../src/config";
 import { createEvmProcessors } from "../src/evm";
 import {
   ALCHEMY_PAYG_MAX_LOG_RANGE,
+  assertAlchemyLogRange,
   classifyHeadSample,
   diffLogs,
   evaluateDrift,
+  isAlchemyRpcUrl,
   isEmptyDiff,
   recommendSuspectLogCount,
   splitLogRange,
@@ -70,11 +76,27 @@ const CANDIDATE_URL = required("PARITY_CANDIDATE_URL");
 const secrets = { EVM_RPC_URL: `${PRIMARY_URL},${CANDIDATE_URL}` };
 process.env.EVM_RPC_URL = secrets.EVM_RPC_URL;
 const CHAIN_ID = BigInt(required("CHAIN_ID"));
-const RANGE = int("GET_LOGS_RANGE_SIZE", 1_000);
-const PRIMARY_MAX_RANGE = Math.max(
-  RANGE,
-  int("PARITY_PRIMARY_MAX_RANGE", ALCHEMY_PAYG_MAX_LOG_RANGE),
+const RANGE = positiveInt("GET_LOGS_RANGE_SIZE", 1_000);
+const PRIMARY_MAX_RANGE = positiveInt(
+  "PARITY_PRIMARY_MAX_RANGE",
+  ALCHEMY_PAYG_MAX_LOG_RANGE,
 );
+assertAlchemyLogRange([PRIMARY_URL], RANGE, "GET_LOGS_RANGE_SIZE");
+assertAlchemyLogRange(
+  [PRIMARY_URL],
+  PRIMARY_MAX_RANGE,
+  "PARITY_PRIMARY_MAX_RANGE",
+);
+if (PRIMARY_MAX_RANGE < RANGE) {
+  throw new Error(
+    `PARITY_PRIMARY_MAX_RANGE (${PRIMARY_MAX_RANGE}) must be >= GET_LOGS_RANGE_SIZE (${RANGE})`,
+  );
+}
+if (isAlchemyRpcUrl(CANDIDATE_URL)) {
+  throw new Error(
+    "PARITY_CANDIDATE_URL must not point at Alchemy because candidate probes test eth_getLogs spans up to 1,000,000 blocks",
+  );
+}
 const START = int("STARTING_CURSOR_BLOCK_NUMBER", 0) + 1;
 const WINDOWS = int("PARITY_WINDOWS", 24);
 const HEAD_READS = int("PARITY_HEAD_READS", 300);
@@ -110,6 +132,12 @@ function int(name: string, fallback: number): number {
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < 0)
     throw new Error(`${name} must be a non-negative integer`);
+  return value;
+}
+
+function positiveInt(name: string, fallback: number): number {
+  const value = int(name, fallback);
+  if (value <= 0) throw new Error(`${name} must be a positive integer`);
   return value;
 }
 
