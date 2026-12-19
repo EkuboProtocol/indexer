@@ -107,6 +107,7 @@ CREATE TABLE limit_order_set_operations (
 
 CREATE INDEX ON limit_order_set_operations (chain_id, block_number);
 CREATE INDEX ON limit_order_set_operations (chain_id, emitter, owner, salt, event_id DESC, op_index DESC);
+CREATE INDEX ON limit_order_set_operations (chain_id, owner, salt, event_id DESC, op_index DESC);
 
 CREATE TRIGGER no_updates_limit_order_set_operations
     BEFORE UPDATE ON limit_order_set_operations
