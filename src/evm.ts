@@ -9,7 +9,10 @@ import {
 } from "./_shared/loadHexAddresses";
 import { withNullBlockRetry } from "./_shared/nullBlockRetry";
 import { BLOCK_STREAM_DEFAULTS } from "./_shared/blockStream";
-import { requireEvmRpcUrls } from "./_shared/streamEndpoints";
+import {
+  assertAlchemyLogRange,
+  requireEvmRpcUrls,
+} from "./_shared/streamEndpoints";
 import { createLogStream, type StreamBlock as EvmBlock } from "./evm/logStream";
 import { createLogProcessorsV2 } from "./evm/logProcessorsV2";
 import { StickyRpc } from "./evm/stickyRpc";
@@ -298,6 +301,10 @@ export async function createEvmEntrypoint(
   );
   let mevCaptureV21PoolsRegistered = false;
 
+  const rpcUrls = requireEvmRpcUrls(process.env.EVM_RPC_URL);
+  const maxLogRangeBlocks = positiveInt("GET_LOGS_RANGE_SIZE", 1_000);
+  assertAlchemyLogRange(rpcUrls, maxLogRangeBlocks, "GET_LOGS_RANGE_SIZE");
+
   const rpc = createStickyRpc(chainId);
   await rpc.startWithin(
     BLOCK_STREAM_DEFAULTS.providerOutageBudgetMs,
@@ -324,7 +331,7 @@ export async function createEvmEntrypoint(
             "QUIET_POLLS_BEFORE_BACKOFF",
             30,
           ),
-          maxLogRangeBlocks: positiveInt("GET_LOGS_RANGE_SIZE", 1_000),
+          maxLogRangeBlocks,
           reorgWindowSeconds: positiveInt("REORG_WINDOW_SECONDS", 120),
           suspectLogCount: () => rpc.current.suspectLogCount,
           heartbeatIntervalMs: Number(

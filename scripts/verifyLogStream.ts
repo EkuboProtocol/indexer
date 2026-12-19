@@ -19,11 +19,16 @@
  * Exits non-zero on any mismatch, so it can gate a deploy if wanted.
  */
 import { createPublicClient, http, numberToHex } from "viem";
+import { assertAlchemyLogRange } from "../src/_shared/streamEndpoints";
 import { createLogStream, type LogStreamFilter } from "../src/evm/logStream";
 
 const [url, name, spanRaw, chunkRaw, addrsRaw] = process.argv.slice(2);
 const SPAN = Number(spanRaw ?? 2000);
 const CHUNK = Number(chunkRaw ?? 1000);
+if (!Number.isSafeInteger(CHUNK) || CHUNK <= 0) {
+  throw new Error(`chunk must be a positive integer, got ${chunkRaw}`);
+}
+if (url) assertAlchemyLogRange([url], CHUNK, "chunk");
 const ADDRS = (
   addrsRaw
     ? addrsRaw.split(",")

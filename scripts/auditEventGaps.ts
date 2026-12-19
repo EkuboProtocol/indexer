@@ -2,6 +2,10 @@ import postgres from "postgres";
 import { createPublicClient, http } from "viem";
 import type { ChainAdapter } from "../src/_shared/blockStream";
 import { postgresTls } from "../src/_shared/pgTls";
+import {
+  ALCHEMY_PAYG_MAX_LOG_RANGE,
+  assertAlchemyLogRange,
+} from "../src/_shared/streamEndpoints";
 import { loadConfig } from "../src/config";
 import { createEvmProcessors } from "../src/evm";
 import { DAO } from "../src/_shared/dao";
@@ -134,12 +138,22 @@ const totals = {
 const report = (line: Record<string, unknown>) =>
   console.log(JSON.stringify(line));
 
-let span = Number(process.env.AUDIT_RANGE ?? 2000);
 const maxSpan = Number(
-  process.env.AUDIT_MAX_RANGE ?? (networkType === "starknet" ? 5_000 : 100_000),
+  process.env.AUDIT_MAX_RANGE ??
+    (networkType === "starknet" ? 5_000 : ALCHEMY_PAYG_MAX_LOG_RANGE),
 );
 if (!Number.isSafeInteger(maxSpan) || maxSpan <= 0)
   throw new Error(`Bad AUDIT_MAX_RANGE ${process.env.AUDIT_MAX_RANGE}`);
+if (networkType === "evm") {
+  assertAlchemyLogRange(
+    rpcUrl.split(",").map((entry) => entry.trim()),
+    maxSpan,
+    "AUDIT_MAX_RANGE",
+  );
+}
+let span = Math.min(Number(process.env.AUDIT_RANGE ?? 2000), maxSpan);
+if (!Number.isSafeInteger(span) || span <= 0)
+  throw new Error(`Bad AUDIT_RANGE ${process.env.AUDIT_RANGE}`);
 let failures = 0;
 let lastProgress = Date.now();
 const delayMs = Number(process.env.AUDIT_DELAY_MS ?? 0);
