@@ -1,11 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import {
+  ALCHEMY_PAYG_MAX_LOG_RANGE,
+  assertAlchemyLogRange,
   classifyHeadSample,
   diffLogs,
   evaluateDrift,
+  isAlchemyRpcUrl,
   isEmptyDiff,
   recommendSuspectLogCount,
+  splitLogRange,
   verdict,
+  widenBackwardSearchSpan,
   type ParityReport,
   type RawLog,
 } from "./rpcParityRules";
@@ -168,6 +173,81 @@ describe("recommendSuspectLogCount", () => {
       suspectLogCount: 10_000,
       silentTruncation: "plateau",
     });
+  });
+});
+
+describe("splitLogRange, widenBackwardSearchSpan and Alchemy range guard", () => {
+  it("handles empty intervals, single blocks and exact 10,000-block spans", () => {
+    expect(splitLogRange(500, 499, ALCHEMY_PAYG_MAX_LOG_RANGE)).toEqual([]);
+    expect(splitLogRange(500, 500, ALCHEMY_PAYG_MAX_LOG_RANGE)).toEqual([
+      [500, 500],
+    ]);
+    expect(splitLogRange(101, 10_100, ALCHEMY_PAYG_MAX_LOG_RANGE)).toEqual([
+      [101, 10_100],
+    ]);
+    expect(splitLogRange(101, 10_101, ALCHEMY_PAYG_MAX_LOG_RANGE)).toEqual([
+      [101, 10_100],
+      [10_101, 10_101],
+    ]);
+  });
+
+  it("splits wide spans into contiguous chunks of at most maxRange blocks", () => {
+    const chunks = splitLogRange(1_000, 66_535, ALCHEMY_PAYG_MAX_LOG_RANGE);
+    expect(chunks).toEqual([
+      [1_000, 10_999],
+      [11_000, 20_999],
+      [21_000, 30_999],
+      [31_000, 40_999],
+      [41_000, 50_999],
+      [51_000, 60_999],
+      [61_000, 66_535],
+    ]);
+    for (const [lo, hi] of chunks) {
+      expect(hi - lo + 1).toBeLessThanOrEqual(ALCHEMY_PAYG_MAX_LOG_RANGE);
+    }
+  });
+
+  it("rejects non-positive maxRange", () => {
+    expect(() => splitLogRange(1, 10, 0)).toThrow(/positive integer/);
+  });
+
+  it("caps 4x backward search growth at maxSpan and clamps oversized initial spans", () => {
+    let span = 1_000;
+    const seen: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      span = widenBackwardSearchSpan(span, ALCHEMY_PAYG_MAX_LOG_RANGE);
+      seen.push(span);
+    }
+    expect(seen).toEqual([4_000, 10_000, 10_000, 10_000, 10_000, 10_000]);
+    expect(widenBackwardSearchSpan(25_000, ALCHEMY_PAYG_MAX_LOG_RANGE)).toBe(
+      ALCHEMY_PAYG_MAX_LOG_RANGE,
+    );
+  });
+
+  it("identifies Alchemy endpoints and rejects >10,000-block settings only against Alchemy", () => {
+    expect(isAlchemyRpcUrl("https://eth-mainnet.g.alchemy.com/v2/demo")).toBe(
+      true,
+    );
+    expect(isAlchemyRpcUrl("https://eth-mainnet.alchemyapi.io/v2/demo")).toBe(
+      true,
+    );
+    expect(isAlchemyRpcUrl("https://lb.drpc.org/ogrpc?network=ethereum")).toBe(
+      false,
+    );
+    expect(() =>
+      assertAlchemyLogRange(
+        ["https://lb.drpc.org/ogrpc?network=ethereum"],
+        50_000,
+        "AUDIT_MAX_RANGE",
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertAlchemyLogRange(
+        ["https://arb-mainnet.g.alchemy.com/v2/demo"],
+        10_001,
+        "GET_LOGS_RANGE_SIZE",
+      ),
+    ).toThrow(/exceeds Alchemy's 10000-block eth_getLogs limit/);
   });
 });
 

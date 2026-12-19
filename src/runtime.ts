@@ -99,6 +99,7 @@ export async function runIndexer<TBlock>({
     const entrypoint = await createEntrypoint(chainId);
 
     let currentCursor: IndexerCursor;
+    let initializedFreshCursor = false;
     {
       const initializeTimer = logger.startTimer();
       const expectedCursor = { orderKey: 0n };
@@ -109,6 +110,7 @@ export async function runIndexer<TBlock>({
         if (databaseStartingCursor) {
           return databaseStartingCursor;
         } else {
+          initializedFreshCursor = true;
           initializedCursor = await dao.writeCursor(
             {
               orderKey: BigInt(process.env.STARTING_CURSOR_BLOCK_NUMBER!),
@@ -128,7 +130,9 @@ export async function runIndexer<TBlock>({
       });
     }
 
-    await entrypoint.prepareStartup?.(dao, currentCursor);
+    await entrypoint.prepareStartup?.(dao, currentCursor, {
+      initializedFreshCursor,
+    });
     resetNoBlocksTimer();
 
     // Retry loop: if the stored cursor is no longer canonical (e.g. due to an

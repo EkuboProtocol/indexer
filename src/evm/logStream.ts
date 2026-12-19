@@ -423,7 +423,7 @@ async function fetchBlockByTag(
   };
 }
 
-async function fetchBlockByNumber(
+export async function fetchBlockByNumber(
   rpc: RpcLike,
   blockNumber: number,
 ): Promise<ChainHead | null> {
@@ -497,7 +497,7 @@ export interface CreateLogStreamArgs {
 /** Addresses per eth_getLogs request; a longer list is read in chunks. */
 export const MAX_ADDRESSES_PER_GET_LOGS = 1_000;
 
-async function fetchLogsForAddresses(
+export async function fetchLogsForAddresses(
   rpc: RpcLike,
   args: {
     fromBlock: number;

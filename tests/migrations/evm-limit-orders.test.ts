@@ -19,7 +19,7 @@ const MIGRATION_FILES = [
   "00001_chain_tables",
   "00002_core_tables",
   "00003_nonfungible_tokens",
-  "00152_evm_limit_orders",
+  "00153_evm_limit_orders",
 ] as const;
 
 const LIMIT_ORDERS = "0x4595274Bb18Aaa81FEFCF9e4dbCB018dd0D4b05A";
@@ -183,7 +183,7 @@ async function queryQuoterBooks(
   return rows;
 }
 
-describe("00152_evm_limit_orders end-to-end indexing and schema contract", () => {
+describe("00153_evm_limit_orders end-to-end indexing and schema contract", () => {
   test("indexes multi-op setBatch lifecycle transitions (join, in-place reduce, queue, move, collect re-queue, cancel, exhausted settle)", async () => {
     const chainId = 101;
 

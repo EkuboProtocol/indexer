@@ -425,3 +425,27 @@ BEGIN
     );
 END;
 $$;
+
+CREATE TABLE limit_order_sync_state (
+    chain_id int8 NOT NULL,
+    emitter numeric NOT NULL,
+    synced_block_number int8 NOT NULL,
+    PRIMARY KEY (chain_id, emitter)
+);
+
+CREATE FUNCTION rewind_limit_order_sync_state()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE limit_order_sync_state
+    SET synced_block_number = NEW.order_key
+    WHERE chain_id = NEW.chain_id
+      AND synced_block_number > NEW.order_key;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER rewind_limit_order_sync_state
+    AFTER UPDATE ON indexer_cursor
+    FOR EACH ROW
+    WHEN (NEW.order_key < OLD.order_key)
+    EXECUTE FUNCTION rewind_limit_order_sync_state();

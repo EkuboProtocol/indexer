@@ -1,5 +1,20 @@
 import { createPublicClient, http } from "viem";
-import type { EventKey } from "./_shared/eventKey";
+import type { DAO } from "./_shared/dao";
+import {
+  advanceLimitOrdersSyncState,
+  catchUpLimitOrdersOnStartup,
+  configuredLimitOrdersEmitters,
+} from "./evm/limitOrdersCatchUp";
+import {
+  logStreamFilters,
+  processEvmBlock,
+  type EvmLogProcessor,
+} from "./evm/logProcessorsShared";
+import type { NetworkEntrypoint, StreamOptions } from "./types";
+
+import { runIndexer, type ParsedRuntimeBlock } from "./runtime";
+
+export { processEvmBlock };
 import { logger } from "./_shared/logger";
 import { parseCommonBlockHeader } from "./_shared/parseBlockHeader";
 import {
@@ -9,7 +24,10 @@ import {
 } from "./_shared/loadHexAddresses";
 import { withNullBlockRetry } from "./_shared/nullBlockRetry";
 import { BLOCK_STREAM_DEFAULTS } from "./_shared/blockStream";
-import { requireEvmRpcUrls } from "./_shared/streamEndpoints";
+import {
+  assertAlchemyLogRange,
+  requireEvmRpcUrls,
+} from "./_shared/streamEndpoints";
 import { createLogStream, type StreamBlock as EvmBlock } from "./evm/logStream";
 import { createLogProcessorsV2 } from "./evm/logProcessorsV2";
 import { StickyRpc } from "./evm/stickyRpc";
@@ -26,13 +44,6 @@ import {
   loadUiMultiplierRefresherConfig,
   startUiMultiplierRefresher,
 } from "./evm/uiMultiplier";
-import { runIndexer, type ParsedRuntimeBlock } from "./runtime";
-import type { DAO } from "./_shared/dao";
-import {
-  logStreamFilters,
-  type EvmLogProcessor,
-} from "./evm/logProcessorsShared";
-import type { NetworkEntrypoint, StreamOptions } from "./types";
 
 function requireAtLeastOneAddress(
   label: string,
@@ -212,7 +223,12 @@ function createEvmIndexing() {
         })
       : []),
   ];
-  return { processors, mevCaptureV21, zeroSeedLaunchPin };
+  return {
+    processors,
+    mevCaptureV21,
+    zeroSeedLaunchPin,
+    evmV3LimitOrdersConfig,
+  };
 }
 
 /**
@@ -277,6 +293,16 @@ function positiveInt(name: string, fallbackValue: number): number {
   return parsed;
 }
 
+function nonNegativeInt(name: string, fallbackValue: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallbackValue;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative integer, got ${raw}`);
+  }
+  return parsed;
+}
+
 function suspectLogCounts(endpoints: number): number[] {
   const raw = process.env.SUSPECT_LOG_COUNT ?? "";
   const values =
@@ -321,11 +347,23 @@ function createStickyRpc(chainId: bigint): StickyRpc {
 export async function createEvmEntrypoint(
   chainId: bigint,
 ): Promise<NetworkEntrypoint<EvmBlock>> {
-  const { processors, mevCaptureV21, zeroSeedLaunchPin } = createEvmIndexing();
+  const {
+    processors,
+    mevCaptureV21,
+    zeroSeedLaunchPin,
+    evmV3LimitOrdersConfig,
+  } = createEvmIndexing();
+  const limitOrdersEmitters = configuredLimitOrdersEmitters(
+    evmV3LimitOrdersConfig,
+  );
   const launchCatchUp = zeroSeedLaunchCatchUpGuard(
     zeroSeedLaunchPin ? [zeroSeedLaunchPin] : [],
   );
   let mevCaptureV21PoolsRegistered = false;
+
+  const rpcUrls = requireEvmRpcUrls(process.env.EVM_RPC_URL);
+  const maxLogRangeBlocks = positiveInt("GET_LOGS_RANGE_SIZE", 1_000);
+  assertAlchemyLogRange(rpcUrls, maxLogRangeBlocks, "GET_LOGS_RANGE_SIZE");
 
   const rpc = createStickyRpc(chainId);
   await rpc.startWithin(
@@ -337,6 +375,23 @@ export async function createEvmEntrypoint(
   const filters = logStreamFilters(processors);
 
   return {
+    async prepareStartup(dao, cursor, options) {
+      await catchUpLimitOrdersOnStartup({
+        chainId,
+        dao,
+        rpc,
+        cursor,
+        initializedFreshCursor: options?.initializedFreshCursor,
+        ...evmV3LimitOrdersConfig,
+        getLogsRangeSize: maxLogRangeBlocks,
+        suspectLogCount: () => rpc.current.suspectLogCount,
+        startingCursorBlockNumber: nonNegativeInt(
+          "STARTING_CURSOR_BLOCK_NUMBER",
+          Number(cursor.orderKey),
+        ),
+        deployBlockOverride: process.env.LIMIT_ORDERS_DEPLOY_BLOCK,
+      });
+    },
     createStream(streamOptions: StreamOptions) {
       return createLogStream({
         rpc,
@@ -353,7 +408,7 @@ export async function createEvmEntrypoint(
             "QUIET_POLLS_BEFORE_BACKOFF",
             30,
           ),
-          maxLogRangeBlocks: positiveInt("GET_LOGS_RANGE_SIZE", 1_000),
+          maxLogRangeBlocks,
           reorgWindowSeconds: positiveInt("REORG_WINDOW_SECONDS", 120),
           suspectLogCount: () => rpc.current.suspectLogCount,
           heartbeatIntervalMs: Number(
@@ -387,6 +442,7 @@ export async function createEvmEntrypoint(
         blockNumber,
         dao,
       );
+      await advanceLimitOrdersSyncState(dao, limitOrdersEmitters, blockNumber);
       // After the block's Core and gate events are written, in the same
       // transaction. A gate failure on a no-op swap has no Core log.
       if (
@@ -414,49 +470,6 @@ export async function createEvmEntrypoint(
 function hasLogFrom(block: EvmBlock, addresses: HexAddress[]): boolean {
   const wanted = new Set(addresses.map((address) => BigInt(address)));
   return block.logs.some((log) => wanted.has(BigInt(log.address)));
-}
-
-/**
- * Runs a block's logs through the processors their filters matched, in log
- * order. Exported so tests replay recorded chain logs through the same code.
- * Logs must stay sequential: a zero-seed LaunchCreated reads the Core
- * PositionUpdated written for an earlier log of its transaction.
- */
-export async function processEvmBlock(
-  processors: EvmLogProcessor[],
-  block: EvmBlock,
-  blockNumber: number,
-  dao: DAO,
-): Promise<number> {
-  let eventsProcessed = 0;
-
-  for (const log of block.logs) {
-    const eventKey: EventKey = {
-      blockNumber,
-      transactionIndex: log.transactionIndex,
-      // The block-wide log index, which is what `event_id` has always been
-      // packed from on EVM. This used to read
-      // `logIndexInTransaction ?? logIndex ?? i`, but the first was a field
-      // of the apibara block type that no stream ever populated and the
-      // last could not be reached, so both fell through to this every time.
-      eventIndex: log.logIndex,
-      emitter: log.address,
-      transactionHash: log.transactionHash,
-    };
-
-    await Promise.all(
-      log.filterIds.map(async (matchingFilterId: number) => {
-        eventsProcessed++;
-
-        await processors[matchingFilterId - 1]!.handler(dao, eventKey, {
-          topics: log.topics,
-          data: log.data,
-        });
-      }),
-    );
-  }
-
-  return eventsProcessed;
 }
 
 /**

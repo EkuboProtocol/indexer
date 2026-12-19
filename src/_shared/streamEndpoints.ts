@@ -39,3 +39,35 @@ export function requireEvmRpcUrls(value: string | undefined): string[] {
 export function requireStarknetRpcUrl(value: string | undefined): string {
   return requireRpcUrl(value, "STARKNET_RPC_URL");
 }
+
+/** Alchemy PAYG maximum block span per eth_getLogs request (from 2027-02-01). */
+export const ALCHEMY_PAYG_MAX_LOG_RANGE = 10_000;
+
+export function isAlchemyRpcUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return (
+      host === "alchemy.com" ||
+      host.endsWith(".alchemy.com") ||
+      host === "alchemyapi.io" ||
+      host.endsWith(".alchemyapi.io")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function assertAlchemyLogRange(
+  urls: readonly string[],
+  rangeBlocks: number,
+  settingName: string,
+): void {
+  if (
+    rangeBlocks > ALCHEMY_PAYG_MAX_LOG_RANGE &&
+    urls.some((url) => isAlchemyRpcUrl(url))
+  ) {
+    throw new Error(
+      `${settingName} (${rangeBlocks}) exceeds Alchemy's ${ALCHEMY_PAYG_MAX_LOG_RANGE}-block eth_getLogs limit`,
+    );
+  }
+}

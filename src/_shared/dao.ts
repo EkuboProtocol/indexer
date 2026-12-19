@@ -978,6 +978,30 @@ export class DAO {
     `;
   }
 
+  public async insertBlockIfAbsent({
+    number,
+    hash,
+    time,
+    numEvents,
+  }: {
+    number: number;
+    hash: bigint;
+    time: Date;
+    numEvents: number;
+  }): Promise<void> {
+    if (numEvents === 0) {
+      return;
+    }
+
+    await this.sql`
+      INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events)
+      VALUES (${this.chainId}, ${number}, ${this.numeric(
+        hash,
+      )}, ${time}, ${numEvents})
+      ON CONFLICT (chain_id, block_number) DO NOTHING;
+    `;
+  }
+
   public async insertNonfungibleTokenTransferEvent(
     transfer: NonfungibleTokenTransfer,
     key: EventKey,
@@ -3590,5 +3614,43 @@ export class DAO {
       event.token1,
       event.levelDeltas,
     );
+  }
+
+  public async loadLimitOrderSyncedBlock(
+    emitter: AddressValue,
+  ): Promise<number | null> {
+    const [row] = await this.sql<{ synced_block_number: bigint | string }[]>`
+      SELECT synced_block_number
+      FROM limit_order_sync_state
+      WHERE chain_id = ${this.chainId}
+        AND emitter = ${this.numeric(emitter)};
+    `;
+    return row ? Number(row.synced_block_number) : null;
+  }
+
+  public async upsertLimitOrderSyncedBlock(
+    emitter: AddressValue,
+    syncedBlockNumber: number,
+  ): Promise<void> {
+    await this.sql`
+      INSERT INTO limit_order_sync_state (chain_id, emitter, synced_block_number)
+      VALUES (${this.chainId}, ${this.numeric(emitter)}, ${syncedBlockNumber})
+      ON CONFLICT (chain_id, emitter)
+      DO UPDATE SET synced_block_number = EXCLUDED.synced_block_number
+      WHERE EXCLUDED.synced_block_number > limit_order_sync_state.synced_block_number;
+    `;
+  }
+
+  public async advanceLimitOrderSyncedBlock(
+    emitter: AddressValue,
+    syncedBlockNumber: number,
+  ): Promise<void> {
+    await this.sql`
+      UPDATE limit_order_sync_state
+      SET synced_block_number = ${syncedBlockNumber}
+      WHERE chain_id = ${this.chainId}
+        AND emitter = ${this.numeric(emitter)}
+        AND synced_block_number < ${syncedBlockNumber};
+    `;
   }
 }

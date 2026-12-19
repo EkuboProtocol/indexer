@@ -456,22 +456,34 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
-### 2026-12-11: EVM limit order book events and resting depth (00152, additive)
+### 2026-12-19: EVM limit order book events, resting depth, and startup catch-up (00153, additive)
 
 Adds `limit_order_takes`, `limit_order_set_batches`,
-`limit_order_set_operations`, `limit_order_level_deltas`, `limit_order_books`
-and `limit_order_levels` for the `LimitOrders` contract
+`limit_order_set_operations`, `limit_order_level_deltas`, `limit_order_books`,
+`limit_order_levels` and `limit_order_sync_state` for the `LimitOrders` contract
 (`EkuboProtocol/evm-contracts#410`), while `LimitOrdersManager` ERC-721
 `Transfer` events reuse `nonfungible_token_transfers` and
-`nonfungible_token_owners` (`token_id = uint256(salt)`). Indexing is opt-in per
-EVM network via `LIMIT_ORDERS_V3_ADDRESS` and
-`LIMIT_ORDERS_MANAGER_V3_ADDRESS` (configured for Ethereum Sepolia via
-`.env.evm.sepolia` / `bun run eth:sepolia`). All mainnet `.env.evm.*` files
-leave both unset, adding zero extra filters or RPC overhead. Existing views,
-per-swap triggers, API readers and quoter binaries are unaffected. Apply
-`00152_evm_limit_orders` before enabling `LIMIT_ORDERS_V3_ADDRESS` on any worker
-or deploying an `evm-quoter-service` reader that queries `limit_order_books` and
-`limit_order_levels`.
+`nonfungible_token_owners` (`token_id = uint256(salt)`). Enabled across all EVM
+networks via `.env.evm` (`LIMIT_ORDERS_V3_ADDRESS="0x4595274Bb18Aaa81FEFCF9e4dbCB018dd0D4b05A"`
+and `LIMIT_ORDERS_MANAGER_V3_ADDRESS="0xDd44796a7334Fac01130da54EB436f840f40Ec25"`;
+on BNB Smart Chain `56`, `LimitOrdersManager` is not yet deployed and safely
+matches zero logs until deployed). On startup, when a chain's `indexer_cursor`
+has already advanced past its pinned `LimitOrders` deployment block
+(overridable via `LIMIT_ORDERS_DEPLOY_BLOCK`), the worker automatically
+backfills `[deployBlock, indexer_cursor]` in `<= 10,000`-block chunks and
+persists progress in `limit_order_sync_state` before live indexing resumes.
+Existing views, per-swap triggers, API readers and quoter binaries are
+unaffected. Apply `00153_evm_limit_orders` before deploying workers with
+`LIMIT_ORDERS_V3_ADDRESS` enabled or an `evm-quoter-service` reader that queries
+`limit_order_books` and `limit_order_levels`.
+
+### 2026-12-15: Source-list origin tags on token rows (00152, additive)
+
+Adds `erc20_tokens.list_tags text[]`, empty by default, for origin tags from
+the `default-tokens` export (today only `qubyt`, for Starknet tokens launched
+through Qubyt's launchers). The token sync owns it; a check rejects `launchy`,
+which stays trigger-owned in `launchy_origin`. Apply this before deploying the
+token sync or API readers that use the column; roll those back first.
 
 ### 2026-12-10: Public endpoint and CoinGecko quota checks move to `indexer-monitor` (all networks, no schema change)
 

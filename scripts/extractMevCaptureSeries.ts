@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { decodeEventLog, type Hex } from "viem";
+import {
+  ALCHEMY_PAYG_MAX_LOG_RANGE,
+  assertAlchemyLogRange,
+} from "../src/_shared/streamEndpoints";
 import { CORE_ABI } from "../src/evm/abis_v3";
 import {
   parseSwapEventV3,
@@ -27,7 +31,15 @@ const CHAIN_ID = Number(process.env.CHAIN_ID ?? "1");
 const RPC_URLS = (process.env.RPC_URLS ?? "").split(",").filter(Boolean);
 const OUT_DIR = process.env.OUT_DIR ?? "./mev-capture-extract";
 const POOLS_JSON = process.env.POOLS_JSON ?? "";
-const CHUNK = Number(process.env.GET_LOGS_RANGE ?? "10000");
+const CHUNK = Number(
+  process.env.GET_LOGS_RANGE ?? String(ALCHEMY_PAYG_MAX_LOG_RANGE),
+);
+if (!Number.isSafeInteger(CHUNK) || CHUNK <= 0) {
+  throw new Error(
+    `GET_LOGS_RANGE must be a positive integer, got ${process.env.GET_LOGS_RANGE}`,
+  );
+}
+assertAlchemyLogRange(RPC_URLS, CHUNK, "GET_LOGS_RANGE");
 const TAIL_BLOCKS = Number(process.env.TAIL_BLOCKS ?? "7200");
 const WINDOWS = [
   { name: "quiet", from: "2026-08-08T00:00:00Z", to: "2026-08-16T00:00:00Z" },
