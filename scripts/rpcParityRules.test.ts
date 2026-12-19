@@ -1,11 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import {
+  ALCHEMY_PAYG_MAX_LOG_RANGE,
   classifyHeadSample,
   diffLogs,
   evaluateDrift,
   isEmptyDiff,
   recommendSuspectLogCount,
+  splitLogRange,
   verdict,
+  widenBackwardSearchSpan,
   type ParityReport,
   type RawLog,
 } from "./rpcParityRules";
@@ -168,6 +171,44 @@ describe("recommendSuspectLogCount", () => {
       suspectLogCount: 10_000,
       silentTruncation: "plateau",
     });
+  });
+});
+
+describe("splitLogRange and widenBackwardSearchSpan", () => {
+  it("keeps spans at or below Alchemy's 10,000-block PAYG cap intact", () => {
+    expect(splitLogRange(101, 10_100, ALCHEMY_PAYG_MAX_LOG_RANGE)).toEqual([
+      [101, 10_100],
+    ]);
+  });
+
+  it("splits wide spans into contiguous chunks of at most maxRange blocks", () => {
+    const chunks = splitLogRange(1_000, 66_535, ALCHEMY_PAYG_MAX_LOG_RANGE);
+    expect(chunks).toEqual([
+      [1_000, 10_999],
+      [11_000, 20_999],
+      [21_000, 30_999],
+      [31_000, 40_999],
+      [41_000, 50_999],
+      [51_000, 60_999],
+      [61_000, 66_535],
+    ]);
+    for (const [lo, hi] of chunks) {
+      expect(hi - lo + 1).toBeLessThanOrEqual(ALCHEMY_PAYG_MAX_LOG_RANGE);
+    }
+  });
+
+  it("rejects non-positive maxRange", () => {
+    expect(() => splitLogRange(1, 10, 0)).toThrow(/positive integer/);
+  });
+
+  it("caps 4x backward search growth at maxSpan so probes never exceed 10K blocks", () => {
+    let span = 1_000;
+    const seen: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      span = widenBackwardSearchSpan(span, ALCHEMY_PAYG_MAX_LOG_RANGE);
+      seen.push(span);
+    }
+    expect(seen).toEqual([4_000, 10_000, 10_000, 10_000, 10_000, 10_000]);
   });
 });
 

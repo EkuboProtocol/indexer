@@ -134,12 +134,14 @@ const totals = {
 const report = (line: Record<string, unknown>) =>
   console.log(JSON.stringify(line));
 
-let span = Number(process.env.AUDIT_RANGE ?? 2000);
 const maxSpan = Number(
-  process.env.AUDIT_MAX_RANGE ?? (networkType === "starknet" ? 5_000 : 100_000),
+  process.env.AUDIT_MAX_RANGE ?? (networkType === "starknet" ? 5_000 : 10_000),
 );
 if (!Number.isSafeInteger(maxSpan) || maxSpan <= 0)
   throw new Error(`Bad AUDIT_MAX_RANGE ${process.env.AUDIT_MAX_RANGE}`);
+let span = Math.min(Number(process.env.AUDIT_RANGE ?? 2000), maxSpan);
+if (!Number.isSafeInteger(span) || span <= 0)
+  throw new Error(`Bad AUDIT_RANGE ${process.env.AUDIT_RANGE}`);
 let failures = 0;
 let lastProgress = Date.now();
 const delayMs = Number(process.env.AUDIT_DELAY_MS ?? 0);

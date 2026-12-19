@@ -124,6 +124,35 @@ export interface CapProbe {
   candidate: number | "error";
 }
 
+/** Alchemy PAYG maximum block span per eth_getLogs request (from 2027-02-01). */
+export const ALCHEMY_PAYG_MAX_LOG_RANGE = 10_000;
+
+/**
+ * Splits an inclusive [from, to] block span into contiguous chunks of at most
+ * `maxRange` blocks each (`hi - lo + 1 <= maxRange`).
+ */
+export function splitLogRange(
+  from: number,
+  to: number,
+  maxRange: number,
+): [from: number, to: number][] {
+  if (!Number.isSafeInteger(maxRange) || maxRange < 1) {
+    throw new Error(`maxRange must be a positive integer, got ${maxRange}`);
+  }
+  const chunks: [number, number][] = [];
+  for (let lo = from; lo <= to; lo += maxRange) {
+    chunks.push([lo, Math.min(to, lo + maxRange - 1)]);
+  }
+  return chunks;
+}
+
+/**
+ * Widens an empty backward-search span 4x without exceeding `maxSpan`.
+ */
+export function widenBackwardSearchSpan(span: number, maxSpan: number): number {
+  return Math.min(span * 4, Math.max(span, maxSpan));
+}
+
 export interface CapRecommendation {
   suspectLogCount: number;
   silentTruncation: "shortfall" | "plateau" | null;

@@ -47,12 +47,15 @@ import { redactSecrets } from "../src/_shared/redactSecrets";
 import { loadConfig } from "../src/config";
 import { createEvmProcessors } from "../src/evm";
 import {
+  ALCHEMY_PAYG_MAX_LOG_RANGE,
   classifyHeadSample,
   diffLogs,
   evaluateDrift,
   isEmptyDiff,
   recommendSuspectLogCount,
+  splitLogRange,
   verdict,
+  widenBackwardSearchSpan,
   type CapProbe,
   type DriftSample,
   type HeadSample,
@@ -68,6 +71,10 @@ const secrets = { EVM_RPC_URL: `${PRIMARY_URL},${CANDIDATE_URL}` };
 process.env.EVM_RPC_URL = secrets.EVM_RPC_URL;
 const CHAIN_ID = BigInt(required("CHAIN_ID"));
 const RANGE = int("GET_LOGS_RANGE_SIZE", 1_000);
+const PRIMARY_MAX_RANGE = Math.max(
+  RANGE,
+  int("PARITY_PRIMARY_MAX_RANGE", ALCHEMY_PAYG_MAX_LOG_RANGE),
+);
 const START = int("STARTING_CURSOR_BLOCK_NUMBER", 0) + 1;
 const WINDOWS = int("PARITY_WINDOWS", 24);
 const HEAD_READS = int("PARITY_HEAD_READS", 300);
@@ -228,7 +235,7 @@ async function latestEventIn(lo: number, hi: number): Promise<number | null> {
     if (logs.length)
       return Math.max(...logs.map((log) => Number(BigInt(log.blockNumber))));
     hi = from - 1;
-    span *= 4;
+    span = widenBackwardSearchSpan(span, PRIMARY_MAX_RANGE);
   }
   return null;
 }
@@ -308,16 +315,34 @@ for (const blocks of [
 }
 emit({ kind: "range_cap", largestRangeOk, firstFailure: rangeError });
 
+async function countLogsInChunks(
+  rpc: PublicClient,
+  from: number,
+  to: number,
+  maxRange: number,
+): Promise<number | "error"> {
+  let total = 0;
+  for (const [lo, hi] of splitLogRange(from, to, maxRange)) {
+    try {
+      const logs = await getLogs(rpc, lo, hi, { topics: [TRANSFER_TOPIC] });
+      total += logs.length;
+    } catch {
+      return "error";
+    }
+  }
+  return total;
+}
+
 const capProbes: CapProbe[] = [];
 for (let blocks = 1; blocks <= 100_000; blocks *= 2) {
-  const count = (rpc: PublicClient) =>
-    getLogs(rpc, settled - blocks + 1, settled, {
-      topics: [TRANSFER_TOPIC],
-    }).then(
+  const from = settled - blocks + 1;
+  const [ours, theirs] = await Promise.all([
+    countLogsInChunks(primary, from, settled, PRIMARY_MAX_RANGE),
+    getLogs(candidate, from, settled, { topics: [TRANSFER_TOPIC] }).then(
       (logs) => logs.length,
       () => "error" as const,
-    );
-  const [ours, theirs] = await Promise.all([count(primary), count(candidate)]);
+    ),
+  ]);
   capProbes.push({ blocks, primary: ours, candidate: theirs });
   emit({ kind: "result_cap_probe", blocks, primary: ours, candidate: theirs });
   const previous = capProbes.at(-2)?.candidate;
