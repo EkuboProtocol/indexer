@@ -1,7 +1,7 @@
 import type { DAO, DiscoveredAddressSource } from "../_shared/dao";
 import type { EventKey } from "../_shared/eventKey";
 import { logger } from "../_shared/logger";
-import type { LogStreamFilter } from "./logStream";
+import type { LogStreamFilter, StreamBlock } from "./logStream";
 import type {
   Abi,
   AbiParameterToPrimitiveType,
@@ -62,6 +62,42 @@ export function logStreamFilters(
     strict: processor.filter.strict,
     ...(processor.discoveredBy ? { discoveredBy: processor.discoveredBy } : {}),
   }));
+}
+
+/**
+ * Runs a block's logs through the processors their filters matched, in log
+ * order. Logs stay sequential so intra-block dependencies see prior writes.
+ */
+export async function processEvmBlock(
+  processors: EvmLogProcessor[],
+  block: StreamBlock,
+  blockNumber: number,
+  dao: DAO,
+): Promise<number> {
+  let eventsProcessed = 0;
+
+  for (const log of block.logs) {
+    const eventKey: EventKey = {
+      blockNumber,
+      transactionIndex: log.transactionIndex,
+      eventIndex: log.logIndex,
+      emitter: log.address,
+      transactionHash: log.transactionHash,
+    };
+
+    await Promise.all(
+      log.filterIds.map(async (matchingFilterId: number) => {
+        eventsProcessed++;
+
+        await processors[matchingFilterId - 1].handler(dao, eventKey, {
+          topics: log.topics,
+          data: log.data,
+        });
+      }),
+    );
+  }
+
+  return eventsProcessed;
 }
 
 export type HandlerMap<T extends Abi> = {

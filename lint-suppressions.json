@@ -77,7 +77,7 @@
   },
   "src/evm.ts": {
     "typescript(no-unnecessary-type-assertion)": {
-      "count": 2
+      "count": 1
     }
   },
   "src/evm/logProcessorsShared.ts": {

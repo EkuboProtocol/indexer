@@ -507,6 +507,75 @@ export interface LimitOrderClosedInsert {
   amount1: NumericValue;
 }
 
+export interface EvmLimitOrderLevelDeltaInsert {
+  isToken1: boolean;
+  level: number;
+  depthDelta: bigint;
+}
+
+export interface EvmLimitOrderTakeInsert {
+  token0: AddressValue;
+  token1: AddressValue;
+  amount: bigint;
+  consumeAll: boolean;
+  isToken1: boolean;
+  startLevel: number;
+  limitLevel: number;
+  bookSideIsToken1: boolean;
+  filledTotal: bigint;
+  delta0: bigint;
+  delta1: bigint;
+}
+
+export interface EvmLimitOrderSetOperationInsert {
+  opIndex: number;
+  salt: NumericValue;
+  isToken1: boolean;
+  level: number;
+  size: NumericValue;
+  placed: boolean;
+  previousLevel: number;
+  removed: NumericValue;
+  filled: NumericValue;
+}
+
+export interface EvmLimitOrderSetBatchInsert {
+  owner: AddressValue;
+  token0: AddressValue;
+  token1: AddressValue;
+  operations: readonly EvmLimitOrderSetOperationInsert[];
+  levelDeltas: readonly EvmLimitOrderLevelDeltaInsert[];
+  delta0: bigint;
+  delta1: bigint;
+}
+
+function drainLimitOrderLevels(
+  levels: readonly { level: number; depth: bigint }[],
+  bookSideIsToken1: boolean,
+  filledTotal: bigint,
+  startLevel: number,
+  limitLevel: number,
+): EvmLimitOrderLevelDeltaInsert[] {
+  const deltas: EvmLimitOrderLevelDeltaInsert[] = [];
+  let remaining = filledTotal;
+  for (const row of levels) {
+    if (remaining === 0n) break;
+    const consumed = row.depth < remaining ? row.depth : remaining;
+    remaining -= consumed;
+    deltas.push({
+      isToken1: bookSideIsToken1,
+      level: row.level,
+      depthDelta: -consumed,
+    });
+  }
+  if (remaining !== 0n) {
+    throw new Error(
+      `LimitOrders take drained ${filledTotal - remaining} of ${filledTotal} across [${startLevel}, ${limitLevel}] (bookSideIsToken1=${bookSideIsToken1})`,
+    );
+  }
+  return deltas;
+}
+
 export interface LiquidityUpdatedInsert {
   poolId: `0x${string}`;
   sender: AddressValue;
@@ -909,6 +978,30 @@ export class DAO {
     `;
   }
 
+  public async insertBlockIfAbsent({
+    number,
+    hash,
+    time,
+    numEvents,
+  }: {
+    number: number;
+    hash: bigint;
+    time: Date;
+    numEvents: number;
+  }): Promise<void> {
+    if (numEvents === 0) {
+      return;
+    }
+
+    await this.sql`
+      INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events)
+      VALUES (${this.chainId}, ${number}, ${this.numeric(
+        hash,
+      )}, ${time}, ${numEvents})
+      ON CONFLICT (chain_id, block_number) DO NOTHING;
+    `;
+  }
+
   public async insertNonfungibleTokenTransferEvent(
     transfer: NonfungibleTokenTransfer,
     key: EventKey,
@@ -926,7 +1019,8 @@ export class DAO {
         ${this.numeric(transfer.id)},
         ${this.numeric(transfer.from)},
         ${this.numeric(transfer.to)}
-      );
+      )
+      ON CONFLICT (chain_id, event_id) DO NOTHING;
     `;
   }
 
@@ -3288,6 +3382,275 @@ export class DAO {
         ${upper},
         ${this.numeric(parsed.amount)}
       );
+    `;
+  }
+
+  private async insertLimitOrderLevelDeltas(
+    key: EventKey,
+    eventId: bigint,
+    token0: AddressValue,
+    token1: AddressValue,
+    deltas: readonly EvmLimitOrderLevelDeltaInsert[],
+  ): Promise<void> {
+    for (const [deltaIndex, delta] of deltas.entries()) {
+      await this.sql`
+        INSERT INTO limit_order_level_deltas (
+          chain_id,
+          block_number,
+          event_id,
+          delta_index,
+          emitter,
+          token0,
+          token1,
+          is_token1,
+          level,
+          depth_delta
+        ) VALUES (
+          ${this.chainId},
+          ${key.blockNumber},
+          ${eventId},
+          ${deltaIndex},
+          ${this.numeric(key.emitter)},
+          ${this.numeric(token0)},
+          ${this.numeric(token1)},
+          ${delta.isToken1},
+          ${delta.level},
+          ${this.numeric(delta.depthDelta)}
+        );
+      `;
+    }
+  }
+
+  private async loadLiveLimitOrderLevelsInWindow(
+    emitter: AddressValue,
+    token0: AddressValue,
+    token1: AddressValue,
+    bookSideIsToken1: boolean,
+    startLevel: number,
+    limitLevel: number,
+  ): Promise<{ level: number; depth: bigint }[]> {
+    const rows = bookSideIsToken1
+      ? await this.sql<{ level: number | string; depth: bigint | string }[]>`
+          SELECT level, depth
+          FROM limit_order_levels
+          WHERE chain_id = ${this.chainId}
+            AND emitter = ${this.numeric(emitter)}
+            AND token0 = ${this.numeric(token0)}
+            AND token1 = ${this.numeric(token1)}
+            AND is_token1 = true
+            AND level BETWEEN ${limitLevel} AND ${startLevel}
+            AND depth > 0
+          ORDER BY level DESC;
+        `
+      : await this.sql<{ level: number | string; depth: bigint | string }[]>`
+          SELECT level, depth
+          FROM limit_order_levels
+          WHERE chain_id = ${this.chainId}
+            AND emitter = ${this.numeric(emitter)}
+            AND token0 = ${this.numeric(token0)}
+            AND token1 = ${this.numeric(token1)}
+            AND is_token1 = false
+            AND level BETWEEN ${startLevel} AND ${limitLevel}
+            AND depth > 0
+          ORDER BY level ASC;
+        `;
+    return rows.map((row) => ({
+      level: Number(row.level),
+      depth: BigInt(row.depth),
+    }));
+  }
+
+  public async insertLimitOrderTakeEvent(
+    event: EvmLimitOrderTakeInsert,
+    key: EventKey,
+  ): Promise<void> {
+    const [inserted] = await this.sql<{ event_id: bigint | string }[]>`
+      INSERT INTO limit_order_takes (
+        chain_id,
+        block_number,
+        transaction_index,
+        event_index,
+        transaction_hash,
+        emitter,
+        token0,
+        token1,
+        amount,
+        consume_all,
+        is_token1,
+        start_level,
+        limit_level,
+        book_side_is_token1,
+        delta0,
+        delta1
+      ) VALUES (
+        ${this.chainId},
+        ${key.blockNumber},
+        ${key.transactionIndex},
+        ${key.eventIndex},
+        ${this.numeric(key.transactionHash)},
+        ${this.numeric(key.emitter)},
+        ${this.numeric(event.token0)},
+        ${this.numeric(event.token1)},
+        ${this.numeric(event.amount)},
+        ${event.consumeAll},
+        ${event.isToken1},
+        ${event.startLevel},
+        ${event.limitLevel},
+        ${event.bookSideIsToken1},
+        ${this.numeric(event.delta0)},
+        ${this.numeric(event.delta1)}
+      )
+      ON CONFLICT (chain_id, event_id) DO NOTHING
+      RETURNING event_id;
+    `;
+    if (!inserted || event.filledTotal === 0n) return;
+
+    const levels = await this.loadLiveLimitOrderLevelsInWindow(
+      key.emitter,
+      event.token0,
+      event.token1,
+      event.bookSideIsToken1,
+      event.startLevel,
+      event.limitLevel,
+    );
+    const deltas = drainLimitOrderLevels(
+      levels,
+      event.bookSideIsToken1,
+      event.filledTotal,
+      event.startLevel,
+      event.limitLevel,
+    );
+    await this.insertLimitOrderLevelDeltas(
+      key,
+      BigInt(inserted.event_id),
+      event.token0,
+      event.token1,
+      deltas,
+    );
+  }
+
+  public async insertLimitOrderSetBatchEvent(
+    event: EvmLimitOrderSetBatchInsert,
+    key: EventKey,
+  ): Promise<void> {
+    const [inserted] = await this.sql<{ event_id: bigint | string }[]>`
+      INSERT INTO limit_order_set_batches (
+        chain_id,
+        block_number,
+        transaction_index,
+        event_index,
+        transaction_hash,
+        emitter,
+        owner,
+        token0,
+        token1,
+        operations_count,
+        delta0,
+        delta1
+      ) VALUES (
+        ${this.chainId},
+        ${key.blockNumber},
+        ${key.transactionIndex},
+        ${key.eventIndex},
+        ${this.numeric(key.transactionHash)},
+        ${this.numeric(key.emitter)},
+        ${this.numeric(event.owner)},
+        ${this.numeric(event.token0)},
+        ${this.numeric(event.token1)},
+        ${event.operations.length},
+        ${this.numeric(event.delta0)},
+        ${this.numeric(event.delta1)}
+      )
+      ON CONFLICT (chain_id, event_id) DO NOTHING
+      RETURNING event_id;
+    `;
+    if (!inserted) return;
+    const eventId = BigInt(inserted.event_id);
+
+    for (const op of event.operations) {
+      await this.sql`
+        INSERT INTO limit_order_set_operations (
+          chain_id,
+          block_number,
+          event_id,
+          op_index,
+          emitter,
+          owner,
+          token0,
+          token1,
+          salt,
+          is_token1,
+          level,
+          size,
+          placed,
+          previous_level,
+          removed,
+          filled
+        ) VALUES (
+          ${this.chainId},
+          ${key.blockNumber},
+          ${eventId},
+          ${op.opIndex},
+          ${this.numeric(key.emitter)},
+          ${this.numeric(event.owner)},
+          ${this.numeric(event.token0)},
+          ${this.numeric(event.token1)},
+          ${this.numeric(op.salt)},
+          ${op.isToken1},
+          ${op.level},
+          ${this.numeric(op.size)},
+          ${op.placed},
+          ${op.previousLevel},
+          ${this.numeric(op.removed)},
+          ${this.numeric(op.filled)}
+        );
+      `;
+    }
+
+    await this.insertLimitOrderLevelDeltas(
+      key,
+      eventId,
+      event.token0,
+      event.token1,
+      event.levelDeltas,
+    );
+  }
+
+  public async loadLimitOrderSyncedBlock(
+    emitter: AddressValue,
+  ): Promise<number | null> {
+    const [row] = await this.sql<{ synced_block_number: bigint | string }[]>`
+      SELECT synced_block_number
+      FROM limit_order_sync_state
+      WHERE chain_id = ${this.chainId}
+        AND emitter = ${this.numeric(emitter)};
+    `;
+    return row ? Number(row.synced_block_number) : null;
+  }
+
+  public async upsertLimitOrderSyncedBlock(
+    emitter: AddressValue,
+    syncedBlockNumber: number,
+  ): Promise<void> {
+    await this.sql`
+      INSERT INTO limit_order_sync_state (chain_id, emitter, synced_block_number)
+      VALUES (${this.chainId}, ${this.numeric(emitter)}, ${syncedBlockNumber})
+      ON CONFLICT (chain_id, emitter)
+      DO UPDATE SET synced_block_number = EXCLUDED.synced_block_number
+      WHERE EXCLUDED.synced_block_number > limit_order_sync_state.synced_block_number;
+    `;
+  }
+
+  public async advanceLimitOrderSyncedBlock(
+    emitter: AddressValue,
+    syncedBlockNumber: number,
+  ): Promise<void> {
+    await this.sql`
+      UPDATE limit_order_sync_state
+      SET synced_block_number = ${syncedBlockNumber}
+      WHERE chain_id = ${this.chainId}
+        AND emitter = ${this.numeric(emitter)}
+        AND synced_block_number < ${syncedBlockNumber};
     `;
   }
 }

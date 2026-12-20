@@ -69,6 +69,9 @@ interface EvmConfig extends CommonConfiguration {
   // Both must match a pin in src/evm/zeroSeedLaunchConfig.ts; see there.
   ZERO_SEED_LAUNCH_ADDRESS?: `0x${string}`;
   ZERO_SEED_LAUNCH_RUNTIME_CODEHASH?: `0x${string}`;
+  LIMIT_ORDERS_V3_ADDRESS?: `0x${string}`;
+  LIMIT_ORDERS_MANAGER_V3_ADDRESS?: `0x${string}`;
+  LIMIT_ORDERS_DEPLOY_BLOCK?: string; // Optional override for the chain's pinned LimitOrders deployment block during startup catch-up
 }
 
 interface StarknetConfig extends CommonConfiguration {

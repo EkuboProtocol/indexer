@@ -1,5 +1,20 @@
 import { createPublicClient, http } from "viem";
-import type { EventKey } from "./_shared/eventKey";
+import type { DAO } from "./_shared/dao";
+import {
+  advanceLimitOrdersSyncState,
+  catchUpLimitOrdersOnStartup,
+  configuredLimitOrdersEmitters,
+} from "./evm/limitOrdersCatchUp";
+import {
+  logStreamFilters,
+  processEvmBlock,
+  type EvmLogProcessor,
+} from "./evm/logProcessorsShared";
+import type { NetworkEntrypoint, StreamOptions } from "./types";
+
+import { runIndexer, type ParsedRuntimeBlock } from "./runtime";
+
+export { processEvmBlock };
 import { logger } from "./_shared/logger";
 import { parseCommonBlockHeader } from "./_shared/parseBlockHeader";
 import {
@@ -29,13 +44,6 @@ import {
   loadUiMultiplierRefresherConfig,
   startUiMultiplierRefresher,
 } from "./evm/uiMultiplier";
-import { runIndexer, type ParsedRuntimeBlock } from "./runtime";
-import type { DAO } from "./_shared/dao";
-import {
-  logStreamFilters,
-  type EvmLogProcessor,
-} from "./evm/logProcessorsShared";
-import type { NetworkEntrypoint, StreamOptions } from "./types";
 
 function requireAtLeastOneAddress(
   label: string,
@@ -184,6 +192,7 @@ function createEvmIndexing() {
     evmV2AddressConfig?.mevCaptureAddress,
     evmV3AddressConfig,
   );
+  const evmV3LimitOrdersConfig = limitOrdersConfig(evmV3AddressConfig);
 
   logIndexedContracts({
     evmV2AddressConfig,
@@ -208,12 +217,18 @@ function createEvmIndexing() {
             "RECOMPILED_ORDERS_V3_ADDRESS",
           ]),
           ...evmV3Ve33AddressConfig,
+          ...evmV3LimitOrdersConfig,
           zeroSeedLaunchPins: zeroSeedLaunchPin ? [zeroSeedLaunchPin] : [],
           positionsContracts: positionsV3ProtocolFeeConfigs ?? [],
         })
       : []),
   ];
-  return { processors, mevCaptureV21, zeroSeedLaunchPin };
+  return {
+    processors,
+    mevCaptureV21,
+    zeroSeedLaunchPin,
+    evmV3LimitOrdersConfig,
+  };
 }
 
 /**
@@ -241,12 +256,49 @@ export function mevCaptureV21Config(
   return { extension, coreAddress: evmV3AddressConfig.coreAddress };
 }
 
+/**
+ * LimitOrders and LimitOrdersManager are optional and V3-only. Unset leaves
+ * filters and RPC requests untouched on chains without the book deployed.
+ */
+export function limitOrdersConfig(
+  evmV3AddressConfig: { coreAddress: HexAddress } | null | undefined,
+): {
+  limitOrdersAddress?: HexAddress;
+  limitOrdersManagerAddress?: HexAddress;
+} {
+  const limitOrdersAddress = loadOptionalHexAddress("LIMIT_ORDERS_V3_ADDRESS");
+  const limitOrdersManagerAddress = loadOptionalHexAddress(
+    "LIMIT_ORDERS_MANAGER_V3_ADDRESS",
+  );
+  if (!limitOrdersAddress && !limitOrdersManagerAddress) return {};
+  if (!evmV3AddressConfig) {
+    throw new Error(
+      "LIMIT_ORDERS_V3_ADDRESS and LIMIT_ORDERS_MANAGER_V3_ADDRESS need the V3 contracts to be configured",
+    );
+  }
+  logger.info("Indexing V3 LimitOrders", {
+    limitOrdersAddress,
+    limitOrdersManagerAddress,
+  });
+  return { limitOrdersAddress, limitOrdersManagerAddress };
+}
+
 function positiveInt(name: string, fallbackValue: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw === "") return fallbackValue;
   const parsed = Number(raw);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new Error(`${name} must be a positive integer, got ${raw}`);
+  }
+  return parsed;
+}
+
+function nonNegativeInt(name: string, fallbackValue: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallbackValue;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative integer, got ${raw}`);
   }
   return parsed;
 }
@@ -295,7 +347,15 @@ function createStickyRpc(chainId: bigint): StickyRpc {
 export async function createEvmEntrypoint(
   chainId: bigint,
 ): Promise<NetworkEntrypoint<EvmBlock>> {
-  const { processors, mevCaptureV21, zeroSeedLaunchPin } = createEvmIndexing();
+  const {
+    processors,
+    mevCaptureV21,
+    zeroSeedLaunchPin,
+    evmV3LimitOrdersConfig,
+  } = createEvmIndexing();
+  const limitOrdersEmitters = configuredLimitOrdersEmitters(
+    evmV3LimitOrdersConfig,
+  );
   const launchCatchUp = zeroSeedLaunchCatchUpGuard(
     zeroSeedLaunchPin ? [zeroSeedLaunchPin] : [],
   );
@@ -315,6 +375,23 @@ export async function createEvmEntrypoint(
   const filters = logStreamFilters(processors);
 
   return {
+    async prepareStartup(dao, cursor, options) {
+      await catchUpLimitOrdersOnStartup({
+        chainId,
+        dao,
+        rpc,
+        cursor,
+        initializedFreshCursor: options?.initializedFreshCursor,
+        ...evmV3LimitOrdersConfig,
+        getLogsRangeSize: maxLogRangeBlocks,
+        suspectLogCount: () => rpc.current.suspectLogCount,
+        startingCursorBlockNumber: nonNegativeInt(
+          "STARTING_CURSOR_BLOCK_NUMBER",
+          Number(cursor.orderKey),
+        ),
+        deployBlockOverride: process.env.LIMIT_ORDERS_DEPLOY_BLOCK,
+      });
+    },
     createStream(streamOptions: StreamOptions) {
       return createLogStream({
         rpc,
@@ -365,6 +442,7 @@ export async function createEvmEntrypoint(
         blockNumber,
         dao,
       );
+      await advanceLimitOrdersSyncState(dao, limitOrdersEmitters, blockNumber);
       // After the block's Core and gate events are written, in the same
       // transaction. A gate failure on a no-op swap has no Core log.
       if (
@@ -392,49 +470,6 @@ export async function createEvmEntrypoint(
 function hasLogFrom(block: EvmBlock, addresses: HexAddress[]): boolean {
   const wanted = new Set(addresses.map((address) => BigInt(address)));
   return block.logs.some((log) => wanted.has(BigInt(log.address)));
-}
-
-/**
- * Runs a block's logs through the processors their filters matched, in log
- * order. Exported so tests replay recorded chain logs through the same code.
- * Logs must stay sequential: a zero-seed LaunchCreated reads the Core
- * PositionUpdated written for an earlier log of its transaction.
- */
-export async function processEvmBlock(
-  processors: EvmLogProcessor[],
-  block: EvmBlock,
-  blockNumber: number,
-  dao: DAO,
-): Promise<number> {
-  let eventsProcessed = 0;
-
-  for (const log of block.logs) {
-    const eventKey: EventKey = {
-      blockNumber,
-      transactionIndex: log.transactionIndex,
-      // The block-wide log index, which is what `event_id` has always been
-      // packed from on EVM. This used to read
-      // `logIndexInTransaction ?? logIndex ?? i`, but the first was a field
-      // of the apibara block type that no stream ever populated and the
-      // last could not be reached, so both fell through to this every time.
-      eventIndex: log.logIndex,
-      emitter: log.address,
-      transactionHash: log.transactionHash,
-    };
-
-    await Promise.all(
-      log.filterIds.map(async (matchingFilterId: number) => {
-        eventsProcessed++;
-
-        await processors[matchingFilterId - 1]!.handler(dao, eventKey, {
-          topics: log.topics,
-          data: log.data,
-        });
-      }),
-    );
-  }
-
-  return eventsProcessed;
 }
 
 /**

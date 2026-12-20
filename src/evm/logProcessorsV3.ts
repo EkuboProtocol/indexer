@@ -36,6 +36,7 @@ import {
 import { createZeroSeedLaunchProcessors } from "./zeroSeedLaunchProcessors";
 import type { ZeroSeedLaunchPin } from "./zeroSeedLaunchConfig";
 import { mevCaptureV21Processors } from "./mevCaptureV21";
+import { createLimitOrdersProcessors } from "./limitOrdersProcessors";
 
 export interface LogProcessorConfigV3 {
   mevCaptureAddress: `0x${string}`;
@@ -59,6 +60,8 @@ export interface LogProcessorConfigV3 {
    */
   zeroSeedLaunchPins?: readonly ZeroSeedLaunchPin[];
   positionsContracts: PositionsContractProtocolFeeConfig[];
+  limitOrdersAddress?: `0x${string}`;
+  limitOrdersManagerAddress?: `0x${string}`;
 }
 
 type ProcessorDefinitionsV3 = {
@@ -118,6 +121,8 @@ export function createLogProcessorsV3({
   ve33PositionsAddress,
   zeroSeedLaunchPins,
   positionsContracts,
+  limitOrdersAddress,
+  limitOrdersManagerAddress,
 }: LogProcessorConfigV3): EvmLogProcessor[] {
   const mevCaptureAddressBigInt = BigInt(mevCaptureAddress);
 
@@ -650,5 +655,9 @@ export function createLogProcessorsV3({
     positionsProcessors,
     createZeroSeedLaunchProcessors({ coreAddress, zeroSeedLaunchPins }),
     mevCaptureV21Processors(mevCaptureV21Address, coreAddress),
+    createLimitOrdersProcessors({
+      limitOrdersAddress,
+      limitOrdersManagerAddress,
+    }),
   );
 }

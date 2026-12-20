@@ -1,5 +1,6 @@
 import { describe, expect, it, mock } from "bun:test";
 import { checksumAddress, encodeAbiParameters, encodeEventTopics } from "viem";
+import { limitOrdersConfig } from "../evm";
 import { CORE_ABI, VE33_ABI } from "./abis_v3";
 import {
   createLogProcessorsV3,
@@ -414,5 +415,90 @@ describe("createLogProcessorsV3", () => {
         swapFee: 45n,
       },
     );
+  });
+
+  describe("LimitOrders", () => {
+    const limitOrdersAddress = "0x4595274Bb18Aaa81FEFCF9e4dbCB018dd0D4b05A";
+    const limitOrdersManagerAddress =
+      "0xdd44796A7334fac01130DA54eb436F840f40Ec25";
+
+    it("adds zero extra processors when limit order addresses are unset", () => {
+      const base = createLogProcessorsV3({
+        ...config,
+        twammAddresses: [],
+        ordersAddresses: [],
+      });
+      const explicitUnset = createLogProcessorsV3({
+        ...config,
+        twammAddresses: [],
+        ordersAddresses: [],
+        limitOrdersAddress: undefined,
+        limitOrdersManagerAddress: undefined,
+      });
+      expect(explicitUnset.map((p) => [p.address, p.filter])).toEqual(
+        base.map((p) => [p.address, p.filter]),
+      );
+    });
+
+    it("registers strict topicless LimitOrders and ERC-721 Transfer LimitOrdersManager filters", () => {
+      const base = createLogProcessorsV3({
+        ...config,
+        twammAddresses: [],
+        ordersAddresses: [],
+      });
+      const withLimitOrders = createLogProcessorsV3({
+        ...config,
+        twammAddresses: [],
+        ordersAddresses: [],
+        limitOrdersAddress,
+        limitOrdersManagerAddress,
+      });
+
+      const added = withLimitOrders.slice(base.length);
+      expect(added).toHaveLength(2);
+      expect(added[0].address).toBe(limitOrdersAddress);
+      expect(added[0].filter).toEqual({ topics: [], strict: true });
+      expect(added[1].address).toBe(limitOrdersManagerAddress);
+      expect(added[1].filter.strict).toBe(false);
+      expect(added[1].filter.topics).toHaveLength(1);
+    });
+
+    it("rejects identical LimitOrders and LimitOrdersManager addresses", () => {
+      expect(() =>
+        createLogProcessorsV3({
+          ...config,
+          twammAddresses: [],
+          ordersAddresses: [],
+          limitOrdersAddress,
+          limitOrdersManagerAddress: limitOrdersAddress,
+        }),
+      ).toThrow("cannot share address");
+    });
+
+    it("loads optional env vars cleanly and requires V3 core when configured", () => {
+      const prevLo = process.env.LIMIT_ORDERS_V3_ADDRESS;
+      const prevMgr = process.env.LIMIT_ORDERS_MANAGER_V3_ADDRESS;
+      try {
+        delete process.env.LIMIT_ORDERS_V3_ADDRESS;
+        delete process.env.LIMIT_ORDERS_MANAGER_V3_ADDRESS;
+        expect(limitOrdersConfig(undefined)).toEqual({});
+
+        process.env.LIMIT_ORDERS_V3_ADDRESS = limitOrdersAddress;
+        process.env.LIMIT_ORDERS_MANAGER_V3_ADDRESS = limitOrdersManagerAddress;
+        expect(() => limitOrdersConfig(undefined)).toThrow(
+          "need the V3 contracts to be configured",
+        );
+        expect(limitOrdersConfig({ coreAddress: config.coreAddress })).toEqual({
+          limitOrdersAddress,
+          limitOrdersManagerAddress,
+        });
+      } finally {
+        if (prevLo === undefined) delete process.env.LIMIT_ORDERS_V3_ADDRESS;
+        else process.env.LIMIT_ORDERS_V3_ADDRESS = prevLo;
+        if (prevMgr === undefined)
+          delete process.env.LIMIT_ORDERS_MANAGER_V3_ADDRESS;
+        else process.env.LIMIT_ORDERS_MANAGER_V3_ADDRESS = prevMgr;
+      }
+    });
   });
 });

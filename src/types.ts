@@ -28,8 +28,16 @@ export interface StreamOptions {
   };
 }
 
+export interface PrepareStartupOptions {
+  initializedFreshCursor?: boolean;
+}
+
 export interface NetworkEntrypoint<TBlock> {
-  prepareStartup?(dao: DAO, cursor: IndexerCursor): Promise<void>;
+  prepareStartup?(
+    dao: DAO,
+    cursor: IndexerCursor,
+    options?: PrepareStartupOptions,
+  ): Promise<void>;
   createStream(streamOptions: StreamOptions): AsyncIterable<any>;
   getPlannedEvents(block: TBlock): number;
   processBlock(params: {
