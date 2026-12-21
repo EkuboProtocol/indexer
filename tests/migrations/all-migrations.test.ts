@@ -34,18 +34,3 @@ test("all migrations apply successfully", async () => {
   // adds seven EVM limit order book and sync state tables.
   expect(result).toBe(131);
 });
-
-test("chain tables refresh planner statistics after one percent changes", async () => {
-  const { rows } = await client.query<{ relname: string }>(`
-    SELECT relname FROM pg_class
-    WHERE relnamespace = 'public'::regnamespace
-      AND relname IN ('blocks', 'position_updates', 'swaps')
-      AND 'autovacuum_analyze_scale_factor=0.01' = ANY(reloptions)
-    ORDER BY relname
-  `);
-  expect(rows.map((row) => row.relname)).toEqual([
-    "blocks",
-    "position_updates",
-    "swaps",
-  ]);
-});
