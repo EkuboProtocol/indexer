@@ -456,6 +456,20 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-21 Planner statistics on all chains (00154)
+
+PostgreSQL now schedules analysis of `blocks`, `position_updates` and `swaps`
+after 1% of the estimated rows change plus the base threshold. Existing
+vacuum settings and downstream interfaces are unchanged. No manual step
+is required for this migration.
+
+After onboarding a chain or completing a large backfill, run `ANALYZE`
+on each affected table individually during low load, including the relevant
+NFT transfer, fee and reward tables. A new chain can be large enough to
+affect query plans before it reaches 1% of a shared table. Check
+`pg_stats` for `chain_id` and use `EXPLAIN` to verify the block lookup
+uses both chain ID and block number as index conditions.
+
 ### 2026-12-19: EVM limit order book events, resting depth, and startup catch-up (00153, additive)
 
 Adds `limit_order_takes`, `limit_order_set_batches`,
