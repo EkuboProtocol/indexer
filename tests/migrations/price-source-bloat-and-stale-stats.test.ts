@@ -21,7 +21,7 @@ test("the price-source table gets HOT headroom for after its repack", async () =
   expect(options).toContain("autovacuum_vacuum_scale_factor=0.01");
 });
 
-test("shared chain tables re-analyze at 1% churn", async () => {
+test("large tables re-analyze at 1% churn", async () => {
   const client = await createClient();
   for (const table of [
     "nonfungible_token_transfers",
@@ -31,6 +31,13 @@ test("shared chain tables re-analyze at 1% churn", async () => {
     "blocks",
     "position_updates",
     "swaps",
+    "pool_balance_change",
+    "computed_rewards",
+    "oracle_snapshots",
+    "twamm_virtual_order_executions",
+    "position_current_liquidity",
+    "twamm_hourly_volume_by_token",
+    "ve33_pool_fees_accounted",
   ]) {
     expect(await reloptions(client, table)).toContain(
       "autovacuum_analyze_scale_factor=0.01",

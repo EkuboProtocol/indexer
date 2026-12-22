@@ -456,6 +456,16 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 ## Breaking changelog (tracking as of 2025-11-17)
 
+### 2026-12-22 Planner statistics on remaining large tables (00155)
+
+Refreshes planner statistics and applies the same 1% analyze threshold as
+00154 to `pool_balance_change`, `incentives.computed_rewards`,
+`oracle_snapshots`, `twamm_virtual_order_executions`,
+`position_current_liquidity`, `twamm_hourly_volume_by_token` and
+`ve33_pool_fees_accounted`. The migration runs `ANALYZE` itself. Reads and
+writes continue normally, downstream interfaces are unchanged and no manual
+step is required.
+
 ### 2026-12-21 Planner statistics on all chains (00154)
 
 PostgreSQL now schedules analysis of `blocks`, `position_updates` and `swaps`
