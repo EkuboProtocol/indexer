@@ -36,7 +36,7 @@ workers:
       registry: ghcr.io
       repository: ekuboprotocol/indexer
       tag: ${IMAGE_TAG}
-    instance_size_slug: apps-s-1vcpu-1gb
+    instance_size_slug: apps-s-1vcpu-0.5gb
     instance_count: 1
     alerts: &worker-alerts
       - rule: CPU_UTILIZATION
