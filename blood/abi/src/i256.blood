@@ -1,0 +1,331 @@
+/// Signed 256-bit two's-complement integer (`I256`), arbitrary bit-width sign extension
+/// (`to_signed_i256`, `to_signed_i128`, `to_signed_i64`), `compute_event_id` matching
+/// `migrations/00001_chain_tables/index.sql`, and hex slice parsing helpers.
+namespace abi
+
+pub const I256_SIGN_BIT: uint.U256 = uint.U256.from_limbs([
+    0u64,
+    0u64,
+    0u64,
+    0x8000000000000000u64,
+])
+
+pub const I256_MAX_RAW: uint.U256 = uint.U256.from_limbs([
+    0xffffffffffffffffu64,
+    0xffffffffffffffffu64,
+    0xffffffffffffffffu64,
+    0x7fffffffffffffffu64,
+])
+
+/// Two's-complement signed 256-bit integer matching Solidity `int256` and signed PostgreSQL `NUMERIC`.
+@derive(Copy, Eq, Hash, Default)
+pub struct I256 {
+    pub raw: uint.U256 = uint.U256.ZERO
+}
+
+pub const I256.ZERO: I256 = I256 { raw: uint.U256.ZERO }
+pub const I256.ONE: I256 = I256 { raw: uint.U256.ONE }
+pub const I256.MIN: I256 = I256 { raw: I256_SIGN_BIT }
+pub const I256.MAX: I256 = I256 { raw: I256_MAX_RAW }
+
+@inline(always)
+pub fn I256.from_twos(raw: uint.U256) -> I256 {
+    I256 { raw }
+}
+
+@inline(always)
+pub fn I256.from_u64(v: u64) -> I256 {
+    I256 { raw: uint.U256.from_u64(v) }
+}
+
+@inline(always)
+pub fn I256.from_u128(v: uint.U128) -> I256 {
+    I256 { raw: uint.U256.from_u128(v) }
+}
+
+@inline
+pub fn I256.from_i64(v: i64) -> I256 {
+    if v >= 0i64 {
+        I256 { raw: uint.U256.from_u64(v.to_u64()) }
+    } else if v == std.i64.MIN {
+        let mag = uint.U256.from_u64(0x8000000000000000u64)
+        I256 { raw: uint.U256.ZERO.wrapping_sub(mag) }
+    } else {
+        let mag = uint.U256.from_u64((-v).to_u64())
+        I256 { raw: uint.U256.ZERO.wrapping_sub(mag) }
+    }
+}
+
+@inline
+pub fn I256.from_i128(v: I128) -> I256 {
+    if v.is_negative() {
+        let mag = uint.U256.from_u128(v.unsigned_abs())
+        I256 { raw: uint.U256.ZERO.wrapping_sub(mag) }
+    } else {
+        I256 { raw: uint.U256.from_u128(v.raw) }
+    }
+}
+
+@inline
+pub fn I256.try_from_u256(v: uint.U256) -> I256 fails { MathError } {
+    if v.limbs[3u64] >= 0x8000000000000000u64 {
+        fail MathError.SignedIntegerOverflow
+    }
+    I256 { raw: v }
+}
+
+@inline
+pub fn I256.from_sign_mag(negative: bool, mag: uint.U256) -> I256 fails { MathError } {
+    if !negative {
+        return I256.try_from_u256(mag)?
+    }
+    if mag.is_zero() {
+        return I256.ZERO
+    }
+    if mag.gt(I256_SIGN_BIT) {
+        fail MathError.SignedIntegerOverflow
+    }
+    I256 { raw: uint.U256.ZERO.wrapping_sub(mag) }
+}
+
+@inline(always)
+pub fn I256.is_zero(x: I256) -> bool {
+    x.raw.is_zero()
+}
+
+@inline(always)
+pub fn I256.is_negative(x: I256) -> bool {
+    x.raw.limbs[3u64] >= 0x8000000000000000u64
+}
+
+@inline(always)
+pub fn I256.is_positive(x: I256) -> bool {
+    !x.raw.is_zero() && x.raw.limbs[3u64] < 0x8000000000000000u64
+}
+
+@inline(always)
+pub fn I256.signum(x: I256) -> i64 {
+    if x.raw.is_zero() {
+        0i64
+    } else if x.is_negative() {
+        -1i64
+    } else {
+        1i64
+    }
+}
+
+@inline(always)
+pub fn I256.unsigned_abs(x: I256) -> uint.U256 {
+    if x.is_negative() {
+        uint.U256.ZERO.wrapping_sub(x.raw)
+    } else {
+        x.raw
+    }
+}
+
+@inline(always)
+pub fn I256.wrapping_neg(x: I256) -> I256 {
+    I256 { raw: uint.U256.ZERO.wrapping_sub(x.raw) }
+}
+
+@inline
+pub fn I256.checked_neg(x: I256) -> I256 fails { MathError } {
+    if x.raw == I256_SIGN_BIT {
+        fail MathError.SignedIntegerOverflow
+    }
+    I256 { raw: uint.U256.ZERO.wrapping_sub(x.raw) }
+}
+
+@inline(always)
+pub fn I256.wrapping_add(a: I256, rhs: I256) -> I256 {
+    I256 { raw: a.raw.wrapping_add(rhs.raw) }
+}
+
+@inline(always)
+pub fn I256.wrapping_sub(a: I256, rhs: I256) -> I256 {
+    I256 { raw: a.raw.wrapping_sub(rhs.raw) }
+}
+
+@inline
+pub fn I256.checked_add(a: I256, rhs: I256) -> I256 fails { MathError } {
+    let sum = a.raw.wrapping_add(rhs.raw)
+    let a_neg = a.is_negative()
+    let b_neg = rhs.is_negative()
+    let res_neg = sum.limbs[3u64] >= 0x8000000000000000u64
+    if a_neg == b_neg && res_neg != a_neg {
+        fail MathError.SignedIntegerOverflow
+    }
+    I256 { raw: sum }
+}
+
+@inline
+pub fn I256.checked_sub(a: I256, rhs: I256) -> I256 fails { MathError } {
+    let diff = a.raw.wrapping_sub(rhs.raw)
+    let a_neg = a.is_negative()
+    let b_neg = rhs.is_negative()
+    let res_neg = diff.limbs[3u64] >= 0x8000000000000000u64
+    if a_neg != b_neg && res_neg != a_neg {
+        fail MathError.SignedIntegerOverflow
+    }
+    I256 { raw: diff }
+}
+
+@inline(always)
+pub fn I256.cmp(a: I256, rhs: I256) -> Ordering {
+    let a_flipped = a.raw.bit_xor(I256_SIGN_BIT)
+    let b_flipped = rhs.raw.bit_xor(I256_SIGN_BIT)
+    a_flipped.cmp(b_flipped)
+}
+
+@inline(always)
+pub fn I256.lt(a: I256, rhs: I256) -> bool { a.cmp(rhs) == .Less }
+@inline(always)
+pub fn I256.le(a: I256, rhs: I256) -> bool { a.cmp(rhs) != .Greater }
+@inline(always)
+pub fn I256.gt(a: I256, rhs: I256) -> bool { a.cmp(rhs) == .Greater }
+@inline(always)
+pub fn I256.ge(a: I256, rhs: I256) -> bool { a.cmp(rhs) != .Less }
+
+pub fn I256.parse_dec(s: str) -> I256 fails { std.Malformed, std.Overflow } {
+    if s.is_empty() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let neg = s.byte(0u64) == '-'
+    let start: u64 = if neg || s.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if start >= s.len() {
+        fail std.Malformed { at: 0u64 }
+    }
+    let sub: view str = s[start..s.len()]
+    let mag = uint.U256.parse_dec("$sub")?
+    if !neg {
+        if mag.ge(I256_SIGN_BIT) {
+            fail std.Overflow {}
+        }
+        I256 { raw: mag }
+    } else {
+        if mag.gt(I256_SIGN_BIT) {
+            fail std.Overflow {}
+        }
+        if mag.is_zero() {
+            I256.ZERO
+        } else {
+            I256 { raw: uint.U256.ZERO.wrapping_sub(mag) }
+        }
+    }
+}
+
+pub fn I256.to_dec_str(a: I256) -> str {
+    let mag = a.unsigned_abs()
+    let dec = std.text.show(mag)
+    if a.is_negative() {
+        "-$dec"
+    } else {
+        dec
+    }
+}
+
+impl std.Ord for I256 {
+    @inline(always)
+    fn cmp(a: Self, b: Self) -> Ordering {
+        I256.cmp(a, b)
+    }
+
+    @inline(always)
+    fn unordered(_x: Self) -> bool { false }
+}
+
+impl std.Show for I256 {
+    fn show(x: Self, mut out: str) {
+        out.push(x.to_dec_str())
+    }
+}
+
+/// Sign-extends the low `bits` (`1..=256`) of `val` into `I256`, matching TypeScript `toSigned(val, bits)`.
+pub fn to_signed_i256(val: uint.U256, bits: u32) -> I256 {
+    if bits == 0u32 {
+        return I256.ZERO
+    }
+    if bits >= 256u32 {
+        return I256.from_twos(val)
+    }
+    let bits_u64: u64 = bits.to_u64()
+    let shift: u64 = 256u64 - bits_u64
+    let mask = uint.U256.MAX.shr(shift)
+    let masked = val.bit_and(mask)
+    let sign_bit = uint.U256.ONE.shl(bits_u64 - 1u64)
+    if masked.bit_and(sign_bit).is_zero() {
+        I256 { raw: masked }
+    } else {
+        let two_pow = uint.U256.ONE.shl(bits_u64)
+        let mag = two_pow.wrapping_sub(masked)
+        I256 { raw: uint.U256.ZERO.wrapping_sub(mag) }
+    }
+}
+
+/// Sign-extends the low `bits` (`1..=64`) of `val` into `i64`.
+@overflow(wrap)
+pub fn to_signed_i64(val: u64, bits: u32) -> i64 {
+    if bits == 0u32 {
+        return 0i64
+    }
+    if bits >= 64u32 {
+        return val.to_i64()
+    }
+    let mask: u64 = (1u64 << bits.to_u64()) - 1u64
+    let masked: u64 = val & mask
+    let sign_bit: u64 = 1u64 << (bits.to_u64() - 1u64)
+    if (masked & sign_bit) == 0u64 {
+        masked.to_i64()
+    } else {
+        let inv_mask: u64 = mask ^ 0xffffffffffffffffu64
+        let ext: u64 = masked | inv_mask
+        ext.to_i64()
+    }
+}
+
+pub const EVENT_ID_BLOCK_LIMIT: i64 = 4_294_967_296i64
+pub const EVENT_ID_INDEX_LIMIT: i64 = 65_536i64
+pub const EVENT_ID_BASE: i64 = -9_223_372_036_854_775_807i64
+
+/// Exact parity with PostgreSQL `compute_event_id(p_block_number int8, p_transaction_index int4, p_event_index int4)`
+/// from `migrations/00001_chain_tables/index.sql` (note PostgreSQL `block_big * 2^32::int8` also requires `block_big < 2^31`).
+pub fn compute_event_id(block_number: i64, transaction_index: i32, event_index: i32) -> i64 fails { MathError } {
+    let tx_big: i64 = transaction_index.to_i64()
+    let ev_big: i64 = event_index.to_i64()
+    if block_number < 0i64 || block_number >= 2_147_483_648i64 {
+        fail MathError.Overflow
+    }
+    if tx_big < 0i64 || tx_big >= EVENT_ID_INDEX_LIMIT {
+        fail MathError.Overflow
+    }
+    if ev_big < 0i64 || ev_big >= EVENT_ID_INDEX_LIMIT {
+        fail MathError.Overflow
+    }
+    let prod: i64 = (block_number * EVENT_ID_BLOCK_LIMIT)
+        + (tx_big * EVENT_ID_INDEX_LIMIT)
+        + ev_big
+    EVENT_ID_BASE + prod
+}
+
+/// Decodes an optional `0x`/`0X`-prefixed even-length hex string into raw bytes.
+pub fn decode_hex_bytes(s: str) -> Vec<u8> fails { std.Malformed } {
+    let has_prefix = s.len() >= 2u64 && s.byte(0u64) == '0' && (s.byte(1u64) == 'x' || s.byte(1u64) == 'X')
+    let start: u64 = if has_prefix { 2u64 } else { 0u64 }
+    let hex_len: u64 = s.len() - start
+    if hex_len == 0u64 {
+        return []
+    }
+    if (hex_len & 1u64) != 0u64 {
+        fail std.Malformed { at: start }
+    }
+    try { std.enc.hex_decode_vec(s[start..s.len()])? } catch {
+        std.Malformed { at } => fail std.Malformed { at: start + at },
+    }
+}
+
+/// Encodes raw bytes as `0x`-prefixed lowercase hex.
+pub fn encode_hex_prefixed(data: [u8]) -> str {
+    let out: str = "0x"
+    std.enc.push_hex(mut out, data, data.len())
+    out
+}

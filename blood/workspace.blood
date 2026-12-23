@@ -1,0 +1,16 @@
+Workspace {
+    members: [
+        "abi"
+        "pg"
+        "pkg_types"
+        "pkg_db_stream"
+        "pkg_evm_core"
+        "pkg_evm_addons"
+        "pkg_starknet"
+        "pkg_price_monitor"
+        "ekubo_indexer"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

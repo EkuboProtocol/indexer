@@ -1,0 +1,917 @@
+/// Comprehensive unit tests for `pkg_evm_core` ported from Ekubo Indexer TypeScript tests:
+/// `swapEvent.test.ts`, `oracleEvent.test.ts`, `twammEvent.test.ts`, `poolKey.test.ts`,
+/// `tests/evm/protocolFees.test.ts`, `tests/evm/positionsProtocolFeeConfig.test.ts`,
+/// `logProcessorsV2.test.ts`, `logProcessorsV3.test.ts`, `logStream.test.ts`,
+/// `logStreamDiscovery.test.ts`, and `stickyRpc.test.ts`.
+namespace pkg_evm_core
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    abi.decode_hex_bytes(s) ?? []
+}
+
+priv fn hex_word32(s: str) -> [u8; 32] {
+    parse_fixed_32_hex(s) ?? [0u8; 32]
+}
+
+priv fn hex_u256(s: str) -> uint.U256 {
+    uint.U256.parse_hex(s) ?? uint.U256.ZERO
+}
+
+priv fn hex_addr(s: str) -> abi.Address20 {
+    parse_address_20_hex(s) ?? abi.Address20.ZERO
+}
+
+priv fn make_raw_log(
+    block: i64,
+    log_index: i64,
+    address: abi.Address20,
+    topics: Vec<uint.U256>,
+    block_hash: uint.U256,
+) -> RawEvmLog {
+    let topics_copy: Vec<uint.U256> = Vec.with_capacity(topics.len())
+    for i in 0u64..topics.len() {
+        topics_copy.push(topics[i])
+    }
+    RawEvmLog {
+        address,
+        topics: move topics_copy,
+        data: [],
+        block_hash_hex: abi.format_fixed_hex_32(block_hash.to_be_bytes()),
+        block_hash,
+        block_number: block,
+        block_timestamp_sec: .Some(1_700_000_000i64 + block),
+        transaction_hash: uint.U256.from_u64((block * 100i64 + 1i64).to_u64()),
+        transaction_index: 0i64,
+        log_index,
+        removed: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Verify EVERY single Solidity event topic0 hash against std.crypto.keccak256
+// ---------------------------------------------------------------------------
+
+test "all V2 and V3 topic0 constants match std crypto keccak256" {
+    assert abi.format_fixed_hex_32(topic0_of(SIG_POOL_INITIALIZED).to_be_bytes()) == TOPIC_POOL_INITIALIZED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_V2_POSITION_UPDATED).to_be_bytes()) == TOPIC_V2_POSITION_UPDATED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_V2_POSITION_FEES_COLLECTED).to_be_bytes()) == TOPIC_V2_POSITION_FEES_COLLECTED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_PROTOCOL_FEES_WITHDRAWN).to_be_bytes()) == TOPIC_PROTOCOL_FEES_WITHDRAWN_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_FEES_ACCUMULATED).to_be_bytes()) == TOPIC_FEES_ACCUMULATED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_EXTENSION_REGISTERED).to_be_bytes()) == TOPIC_EXTENSION_REGISTERED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_ERC721_TRANSFER).to_be_bytes()) == TOPIC_ERC721_TRANSFER_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_V2_ORDER_UPDATED).to_be_bytes()) == TOPIC_V2_ORDER_UPDATED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_V2_ORDER_PROCEEDS_WITHDRAWN).to_be_bytes()) == TOPIC_V2_ORDER_PROCEEDS_WITHDRAWN_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_INCENTIVES_FUNDED).to_be_bytes()) == TOPIC_INCENTIVES_FUNDED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_INCENTIVES_REFUNDED).to_be_bytes()) == TOPIC_INCENTIVES_REFUNDED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_TOKEN_WRAPPER_DEPLOYED).to_be_bytes()) == TOPIC_TOKEN_WRAPPER_DEPLOYED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_V3_POSITION_UPDATED).to_be_bytes()) == TOPIC_V3_POSITION_UPDATED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_V3_POSITION_FEES_COLLECTED).to_be_bytes()) == TOPIC_V3_POSITION_FEES_COLLECTED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_POOL_BOOSTED).to_be_bytes()) == TOPIC_POOL_BOOSTED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_AUCTION_COMPLETED).to_be_bytes()) == TOPIC_AUCTION_COMPLETED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_AUCTION_FUNDS_ADDED).to_be_bytes()) == TOPIC_AUCTION_FUNDS_ADDED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_BOOST_STARTED).to_be_bytes()) == TOPIC_BOOST_STARTED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_CREATOR_PROCEEDS_COLLECTED).to_be_bytes()) == TOPIC_CREATOR_PROCEEDS_COLLECTED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_V3_ORDER_UPDATED).to_be_bytes()) == TOPIC_V3_ORDER_UPDATED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_V3_ORDER_PROCEEDS_WITHDRAWN).to_be_bytes()) == TOPIC_V3_ORDER_PROCEEDS_WITHDRAWN_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_VE33_STAKE_CHANGED).to_be_bytes()) == TOPIC_VE33_STAKE_CHANGED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_VE33_VOTE_WEIGHT_APPLIED).to_be_bytes()) == TOPIC_VE33_VOTE_WEIGHT_APPLIED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_VE33_POOL_FEES_ACCOUNTED).to_be_bytes()) == TOPIC_VE33_POOL_FEES_ACCOUNTED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_VE33_POOL_FEES_CLAIMED).to_be_bytes()) == TOPIC_VE33_POOL_FEES_CLAIMED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_VE33_EMISSIONS_SCHEDULED).to_be_bytes()) == TOPIC_VE33_EMISSIONS_SCHEDULED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_VE33_POOL_EMISSIONS_ACCRUED).to_be_bytes()) == TOPIC_VE33_POOL_EMISSIONS_ACCRUED_HEX
+    assert abi.format_fixed_hex_32(topic0_of(SIG_VE33_REWARDS_CLAIMED).to_be_bytes()) == TOPIC_VE33_REWARDS_CLAIMED_HEX
+}
+
+// ---------------------------------------------------------------------------
+// 2. swapEvent.test.ts
+// ---------------------------------------------------------------------------
+
+test "parse swap event v2 matches all three typescript vectors" {
+    let e1 = parse_swap_event_v2(hex_bytes("0x9995855c00494d039ab6792f18e368e530dff93112f9571ed354b82e74b3b03938d2d7d26c61897be74024a7170b8052743de8b9000000000000000000b1a2bc2ec50000fffffffffffffffffffffffff86e62730000000000000000000004114007e32b4000a01a8f32a3986eab505efec98825"))?
+    assert (abi.Address20.from_u256(e1.locker)?).to_checksum() == "0x9995855C00494d039aB6792f18e368e530DFf931"
+    assert abi.format_fixed_hex_32(e1.pool_id.to_be_bytes()) == "0x12f9571ed354b82e74b3b03938d2d7d26c61897be74024a7170b8052743de8b9"
+    assert e1.delta0.to_dec_str() == "50000000000000000"
+    assert e1.delta1.to_dec_str() == "-126983565"
+    assert std.text.show(e1.liquidity_after) == "4472135213867"
+    assert std.text.show(e1.sqrt_ratio_after) == "12989159145539564760192658383568896"
+    assert e1.tick_after == -20346843i32
+
+    let e2 = parse_swap_event_v2(hex_bytes("0x85cdb1e5cf646550e25c4d587ef02bcf5a2b7d277d7ee01726b349da3cf2c5af88a965579f3f241693e4c63b19dcbb02ed3c6ff30000000000000000000000021f3fe7f3fffffffffffffffffffffffde0881f40000000000000000000009fce1f0d7441800000004002f419f7d06ec000000168"))?
+    assert (abi.Address20.from_u256(e2.locker)?).to_checksum() == "0x85cdB1e5cF646550e25C4d587EF02BCf5a2B7D27"
+    assert e2.delta0.to_dec_str() == "9114216435"
+    assert e2.delta1.to_dec_str() == "-9117884608"
+    assert std.text.show(e2.liquidity_after) == "175707633054785"
+    assert std.text.show(e2.sqrt_ratio_after) == "340343709157175265534930593900321046528"
+    assert e2.tick_after == 360i32
+
+    let e3 = parse_swap_event_v2(hex_bytes("0x85cdb1e5cf646550e25c4d587ef02bcf5a2b7d270e647f6d174aa84c22fddeef0af92262b878ba6f86094e54dbec558c0a53ab79fffffffffffffffffffffffde0c0180d0000000000000000000000021f6ef97d00000000000000000002ce813a757e1c800000004002a97abf1a21af00000144"))?
+    assert e3.delta0.to_dec_str() == "-9114216435"
+    assert e3.delta1.to_dec_str() == "9117301117"
+    assert std.text.show(e3.liquidity_after) == "790004380302876"
+    assert std.text.show(e3.sqrt_ratio_after) == "340337655104615029628450329723475591168"
+    assert e3.tick_after == 324i32
+}
+
+test "parse swap event v3 decodes packed fields and rejects bad length" {
+    let locker = "1111111111111111111111111111111111111111"
+    let pool_id = "2222222222222222222222222222222222222222222222222222222222222222"
+    let d0 = abi.I256.from_i64(50000000000000000i64).raw.bit_and(MAX_UINT128_U256)
+    let d1 = abi.I256.from_i64(-126983565i64).raw.bit_and(MAX_UINT128_U256)
+    let bal = d0.shl(128u64).bit_or(d1)
+    let liq = uint.U256.from_u64(4472135213867u64)
+    let tick_u = abi.I256.from_i64(-20346843i64).raw.bit_and(MAX_UINT32_U256)
+    let sqrt_compact = hex_u256("0x0123456789abcdef012345")
+    let state = sqrt_compact.shl(160u64).bit_or(tick_u.shl(128u64)).bit_or(liq)
+    let payload: Vec<u8> = hex_bytes("0x${locker}${pool_id}")
+    let bal_b = bal.to_be_bytes()
+    for i in 0u64..32u64 { payload.push(bal_b[i]) }
+    let st_b = state.to_be_bytes()
+    for i in 0u64..32u64 { payload.push(st_b[i]) }
+
+    let ev = parse_swap_event_v3(payload)?
+    assert (abi.Address20.from_u256(ev.locker)?).to_checksum() == hex_addr("0x${locker}").to_checksum()
+    assert ev.pool_id == hex_u256("0x${pool_id}")
+    assert ev.delta0.to_dec_str() == "50000000000000000"
+    assert ev.delta1.to_dec_str() == "-126983565"
+    assert ev.liquidity_after == liq
+    assert ev.sqrt_ratio_after == float_sqrt_ratio_to_fixed(sqrt_compact)
+    assert ev.tick_after == -20346843i32
+
+    let bad = try { parse_swap_event_v3(hex_bytes("0x1234"))? }
+    assert bad is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 3. oracleEvent.test.ts & twammEvent.test.ts
+// ---------------------------------------------------------------------------
+
+test "parse oracle event decodes packed snapshot and rejects bad length" {
+    let token = hex_addr("0x1234567890abcdef1234567890abcdef12345678")
+    let ts = uint.U256.from_u64(1234567890u64)
+    let spl = hex_u256("0x1111222233334444555566667777888899990000")
+    let tick_cum = abi.I256.from_i64(-123456789i64)
+    let snap = tick_cum.raw.bit_and(MAX_UINT64_U256).shl(192u64).bit_or(spl.shl(32u64)).bit_or(ts)
+    let data: Vec<u8> = []
+    for i in 0u64..20u64 { data.push(token.bytes[i]) }
+    let sb = snap.to_be_bytes()
+    for i in 0u64..32u64 { data.push(sb[i]) }
+
+    let ev = parse_oracle_event(data)?
+    assert ev.token == token
+    assert ev.timestamp == ts
+    assert ev.seconds_per_liquidity_cumulative == spl
+    assert ev.tick_cumulative == tick_cum
+
+    let bad = try { parse_oracle_event(hex_bytes("0x1234"))? }
+    assert bad is .Err(_)
+}
+
+test "parse twamm virtual orders executed matches vector" {
+    let ev = parse_twamm_virtual_orders_executed(hex_bytes("0x12f9571ed354b82e74b3b03938d2d7d26c61897be74024a7170b8052743de8b90000000000ca1c01357e84b027e90000000000000000000000000000"))?
+    assert abi.format_fixed_hex_32(ev.pool_id.to_be_bytes()) == "0x12f9571ed354b82e74b3b03938d2d7d26c61897be74024a7170b8052743de8b9"
+    assert std.text.show(ev.sale_rate_token0) == "3728260255814876407785"
+    assert ev.sale_rate_token1.is_zero()
+}
+
+// ---------------------------------------------------------------------------
+// 4. poolKey.test.ts & normalizeV2PoolKey
+// ---------------------------------------------------------------------------
+
+test "parse v3 pool key config concentrated and stableswap" {
+    let ext = hex_addr("0x9995855c00494d039ab6792f18e368e530dff931")
+    // Concentrated: fee=123, tickSpacing=60
+    let c_word = ext.to_u256().shl(96u64)
+        .bit_or(uint.U256.from_u64(123u64).shl(32u64))
+        .bit_or(uint.U256.from_u64(0x80000000u64 | 60u64))
+    match parse_v3_pool_key_config(c_word.to_be_bytes()) {
+        .Concentrated { fee, tick_spacing, extension } => {
+            assert fee == 123u64
+            assert tick_spacing == 60u32
+            assert extension == ext
+        }
+        .Stableswap { .. } => assert false,
+    }
+
+    // Stableswap: fee=789, amp=5, centerTick=-887200
+    let center_compressed = (abi.I256.from_i64(-887200i64 / 16i64).raw.bit_and(uint.U256.from_u64(0xffffffu64)))
+    let s_word = ext.to_u256().shl(96u64)
+        .bit_or(uint.U256.from_u64(789u64).shl(32u64))
+        .bit_or(uint.U256.from_u64(5u64).shl(24u64))
+        .bit_or(center_compressed)
+    match parse_v3_pool_key_config(s_word.to_be_bytes()) {
+        .Stableswap { fee, center_tick, amplification_factor, extension } => {
+            assert fee == 789u64
+            assert center_tick == -887200i32
+            assert amplification_factor == 5u8
+            assert extension == ext
+        }
+        .Concentrated { .. } => assert false,
+    }
+}
+
+test "parse pool balance update position id stake id and order config" {
+    let d0 = abi.I256.from_i64(1234567890123456789i64)
+    let d1 = abi.I256.from_i64(-987654321098765432i64)
+    let packed_bal = d0.raw.bit_and(MAX_UINT128_U256).shl(128u64).bit_or(d1.raw.bit_and(MAX_UINT128_U256))
+    let (got0, got1) = parse_pool_balance_update(packed_bal.to_be_bytes())
+    assert got0 == d0
+    assert got1 == d1
+
+    let salt = hex_u256("0x1234567890abcdef1234567890abcdef123456")
+    let lower_u = abi.I256.from_i64(-887272i64).raw.bit_and(MAX_UINT32_U256)
+    let upper_u = abi.I256.from_i64(887272i64).raw.bit_and(MAX_UINT32_U256)
+    let pos_word = salt.shl(64u64).bit_or(lower_u.shl(32u64)).bit_or(upper_u)
+    let pid = parse_position_id(pos_word.to_be_bytes())
+    assert pid.salt == salt
+    assert pid.lower == -887272i32
+    assert pid.upper == 887272i32
+
+    let stake_salt = hex_u256("0x1234567890abcdef1234567890abcdef1234567890abcdef")
+    let stake_end: u64 = 1_798_675_200u64
+    let stake_word = stake_salt.shl(64u64).bit_or(uint.U256.from_u64(stake_end))
+    let sid = parse_stake_id(stake_word.to_be_bytes())
+    assert sid.salt == stake_salt
+    assert sid.end_time == stake_end
+
+    let ord_word = uint.U256.from_u64(789u64).shl(192u64)
+        .bit_or(uint.U256.ONE.shl(184u64))
+        .bit_or(uint.U256.from_u64(0x11223344556677u64).shl(128u64))
+        .bit_or(uint.U256.from_u64(1000u64).shl(64u64))
+        .bit_or(uint.U256.from_u64(2000u64))
+    let ocfg = parse_order_config(ord_word.to_be_bytes())
+    assert ocfg.fee == 789u64
+    assert ocfg.is_token1 == true
+    assert ocfg.salt == 0x11223344556677u64
+    assert ocfg.start_time == 1000u64
+    assert ocfg.end_time == 2000u64
+}
+
+test "normalize v2 pool key handles concentrated and legacy stableswap" {
+    let t0 = abi.Address20.with_last_byte(1u8)
+    let t1 = abi.Address20.with_last_byte(2u8)
+    let ext = abi.Address20.with_last_byte(3u8)
+
+    let conc = normalize_v2_pool_key(t0, t1, 1u64, 60u32, ext, uint.U256.from_u64(0x1234u64))
+    assert conc.pool_config_type == .Concentrated
+    assert conc.tick_spacing == .Some(60i32)
+    assert conc.stableswap_center_tick == .None
+    assert conc.stableswap_amplification == .None
+
+    let ss = normalize_v2_pool_key(t0, t1, 1u64, 0u32, ext, uint.U256.from_u64(0x5678u64))
+    assert ss.pool_config_type == .Stableswap
+    assert ss.tick_spacing == .None
+    assert ss.stableswap_center_tick == .Some(0i32)
+    assert ss.stableswap_amplification == .Some(0i16)
+    assert ss.pool_config == .Some(uint.U256.from_u64(0x5678u64))
+}
+
+// ---------------------------------------------------------------------------
+// 5. protocolFees.test.ts & positionsProtocolFeeConfig.test.ts
+// ---------------------------------------------------------------------------
+
+test "protocol fees compute fee and withdrawal delta without overflow" {
+    let half = EVM_POOL_FEE_DENOMINATOR.shr(1u64)
+    assert compute_fee_default(uint.U256.ZERO, uint.U256.ZERO)? == uint.U256.ZERO
+    assert compute_fee_default(uint.U256.ONE.shl(128u64), uint.U256.ZERO)? == uint.U256.ZERO
+    assert compute_fee_default(uint.U256.from_u64(100u64), half)? == uint.U256.from_u64(50u64)
+    assert compute_fee_default(uint.U256.from_u64(101u64), half)? == uint.U256.from_u64(51u64)
+    assert compute_fee_default(uint.U256.ONE, half)? == uint.U256.ONE
+
+    // Wide 256-bit amount where amount * fee overflows U256!
+    let big_amt = uint.U256.ONE.shl(200u64)
+    assert compute_fee_default(big_amt, half)? == uint.U256.ONE.shl(199u64)
+
+    let fee_eq = try { compute_fee_default(uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? }
+    assert fee_eq is .Err(_)
+
+    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), half, uint.U256.ZERO, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.ZERO
+    assert calculate_withdrawal_protocol_fee_delta(abi.I256.ZERO, half, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.ZERO
+    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), half, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.from_u64(50u64)
+    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), uint.U256.ZERO, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.ZERO
+    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), half, uint.U256.from_u64(10u64), EVM_POOL_FEE_DENOMINATOR)? == uint.U256.from_u64(5u64)
+
+    let neg = try { calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(-1i64), uint.U256.ZERO, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? }
+    assert neg is .Err(_)
+}
+
+test "parse positions protocol fee configs handles valid and invalid entries" {
+    assert parse_positions_protocol_fee_configs(.None)? is .None
+    assert parse_positions_protocol_fee_configs(.Some(""))? is .None
+    assert parse_positions_protocol_fee_configs(.Some(" , , "))? is .None
+
+    let parsed = parse_positions_protocol_fee_configs(.Some(
+        "0x0000000000000000000000000000000000000001:123:2,0x0000000000000000000000000000000000000002:2,0x0000000000000000000000000000000000000003"
+    ))?
+    let .Some(cfgs) = parsed else { assert false; return }
+    assert cfgs.len() == 3u64
+    assert cfgs[0u64].swap_protocol_fee == uint.U256.from_u64(123u64)
+    assert cfgs[0u64].withdrawal_protocol_fee_divisor == uint.U256.from_u64(2u64)
+    assert cfgs[1u64].swap_protocol_fee == uint.U256.from_u64(2u64)
+    assert cfgs[1u64].withdrawal_protocol_fee_divisor.is_zero()
+    assert cfgs[2u64].swap_protocol_fee.is_zero()
+
+    let bad_addr = try { parse_positions_protocol_fee_configs(.Some("not-an-address:1"))? }
+    assert bad_addr is .Err(_)
+    let over_max = try { parse_positions_protocol_fee_configs(.Some("0x0000000000000000000000000000000000000001:18446744073709551616"))? }
+    assert over_max is .Err(_)
+    let neg_div = try { parse_positions_protocol_fee_configs(.Some("0x0000000000000000000000000000000000000001:10:-1"))? }
+    assert neg_div is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 6. logProcessorsV2 & logProcessorsV3 (including FYND BNB pool fixture)
+// ---------------------------------------------------------------------------
+
+test "v3 fynd bnb pool id initialization swap and fees accumulated" {
+    let core = hex_addr("0x00000000000014aA86C5d3c41765bb24e11bd701")
+    let ext = hex_addr("0x550CFe1292d0D9c0d28f232b3F42Edb4439B1D09")
+    let t0 = hex_addr("0x4902c5ebc598265ed2212b559b042de8a5eeec3f")
+    let t1 = hex_addr("0x55d398326f99059ff775485246999027b3197955")
+    let cfg_word = hex_word32("0x550cfe1292d0d9c0d28f232b3f42edb4439b1d09000000000000000080000400")
+    let expected_pool_id = hex_u256("0x942e8f465b349913a0a115c8f346028f549129748184d8eac4fafc7b88c863a9")
+    assert to_pool_id(t0, t1, cfg_word) == expected_pool_id
+
+    let procs = create_log_processors_v3(LogProcessorConfigV3 {
+        mev_capture_address: abi.Address20.with_last_byte(1u8),
+        mev_capture_v21_address: .None,
+        boosted_fees_concentrated_address: abi.Address20.with_last_byte(2u8),
+        boosted_fees_stableswap_address: abi.Address20.with_last_byte(3u8),
+        core_address: core,
+        oracle_address: abi.Address20.with_last_byte(5u8),
+        twamm_addresses: [],
+        orders_addresses: [],
+        incentives_address: abi.Address20.with_last_byte(6u8),
+        token_wrapper_factory_address: abi.Address20.with_last_byte(7u8),
+        auctions_address: .Some(abi.Address20.with_last_byte(8u8)),
+        ve33_address: .None,
+        ve_token_address: .None,
+        ve33_positions_address: .None,
+        zero_seed_launch_addresses: [],
+        positions_contracts: [],
+    })
+    let init_log = pkg_types.StreamEvmLog {
+        address: core,
+        topics: [topic0_of(SIG_POOL_INITIALIZED)],
+        data: hex_bytes("0x942e8f465b349913a0a115c8f346028f549129748184d8eac4fafc7b88c863a90000000000000000000000004902c5ebc598265ed2212b559b042de8a5eeec3f00000000000000000000000055d398326f99059ff775485246999027b3197955550cfe1292d0d9c0d28f232b3f42edb4439b1d0900000000000000008000040000000000000000000000000000000000000000000000000000000000001980c5000000000000000000000000000000000000000080000000939bd6c809252982"),
+        transaction_hash: uint.U256.ONE,
+        transaction_index: 44i32,
+        log_index: 207i32,
+        filter_ids: [2u32],
+    }
+    let key = pkg_types.EventKey {
+        block_number: 130064169i64,
+        transaction_index: 44i32,
+        event_index: 207i32,
+        emitter: core.to_u256(),
+        transaction_hash: uint.U256.ONE,
+    }
+    let init_ops = decode_and_handle(procs[1u64], key, init_log)?
+    assert init_ops.len() == 1u64
+    match init_ops[0u64] {
+        .PoolInitialized { data, .. } => {
+            assert data.pool_id == expected_pool_id
+            assert data.tick == 1671365i32
+            assert std.text.show(data.sqrt_ratio) == "784822710710294029073761929393950687232"
+            assert data.pool_key.tick_spacing == .Some(1024i32)
+            assert data.pool_key.extension == ext.to_u256()
+        }
+        _ => assert false,
+    }
+
+    let swap = parse_swap_event_v3(hex_bytes("0x550cfe1292d0d9c0d28f232b3f42edb4439b1d09942e8f465b349913a0a115c8f346028f549129748184d8eac4fafc7b88c863a900000000000000002cdad56b9ef3d3a7ffffffffffffffff0b273b56bc7845348000000095828b349abf5cfc0019e4c0000000000000069c12b850fbff87e293"))?
+    assert swap.delta0.to_dec_str() == "3232130340796748711"
+    assert swap.delta1.to_dec_str() == "-17643067771485403852"
+    assert std.text.show(swap.liquidity_after) == "31213239889848212906643"
+    assert std.text.show(swap.sqrt_ratio_after) == "794931173545013545714560661499743830016"
+    assert swap.tick_after == 1696960i32
+
+    let fees_log = pkg_types.StreamEvmLog {
+        address: core,
+        topics: [topic0_of(SIG_FEES_ACCUMULATED)],
+        data: hex_bytes("0x942e8f465b349913a0a115c8f346028f549129748184d8eac4fafc7b88c863a9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e8d88d528dbf6c"),
+        transaction_hash: uint.U256.ONE,
+        transaction_index: 29i32,
+        log_index: 170i32,
+        filter_ids: [5u32],
+    }
+    let fees_ops = decode_and_handle(procs[4u64], key, fees_log)?
+    assert fees_ops.len() == 1u64
+    match fees_ops[0u64] {
+        .FeesAccumulated { data, .. } => {
+            assert data.pool_id == expected_pool_id
+            assert data.amount0.is_zero()
+            assert std.text.show(data.amount1) == "65540296083881836"
+        }
+        _ => assert false,
+    }
+}
+
+test "v3 processor deduplicates addresses and preserves filter id order" {
+    let twamm = abi.Address20.with_last_byte(0x10u8)
+    let orders = abi.Address20.with_last_byte(0x12u8)
+    let ve33 = abi.Address20.with_last_byte(0x20u8)
+    let ve_tok = abi.Address20.with_last_byte(0x21u8)
+    let ve_pos = abi.Address20.with_last_byte(0x22u8)
+    let pos_other = abi.Address20.with_last_byte(0x23u8)
+
+    let procs = create_log_processors_v3(LogProcessorConfigV3 {
+        mev_capture_address: abi.Address20.with_last_byte(1u8),
+        mev_capture_v21_address: .Some(abi.Address20.with_last_byte(0x99u8)),
+        boosted_fees_concentrated_address: abi.Address20.with_last_byte(2u8),
+        boosted_fees_stableswap_address: abi.Address20.with_last_byte(3u8),
+        core_address: abi.Address20.with_last_byte(4u8),
+        oracle_address: abi.Address20.with_last_byte(5u8),
+        twamm_addresses: [twamm, twamm],
+        orders_addresses: [orders, orders],
+        incentives_address: abi.Address20.with_last_byte(6u8),
+        token_wrapper_factory_address: abi.Address20.with_last_byte(7u8),
+        auctions_address: .Some(abi.Address20.with_last_byte(8u8)),
+        ve33_address: .Some(ve33),
+        ve_token_address: .Some(ve_tok),
+        ve33_positions_address: .Some(ve_pos),
+        zero_seed_launch_addresses: [],
+        positions_contracts: [
+            PositionsContractProtocolFeeConfig { address: ve_pos, swap_protocol_fee: uint.U256.ZERO, withdrawal_protocol_fee_divisor: uint.U256.ZERO },
+            PositionsContractProtocolFeeConfig { address: pos_other, swap_protocol_fee: uint.U256.ZERO, withdrawal_protocol_fee_divisor: uint.U256.ZERO },
+            PositionsContractProtocolFeeConfig { address: pos_other, swap_protocol_fee: uint.U256.ZERO, withdrawal_protocol_fee_divisor: uint.U256.ZERO },
+        ],
+        extra_zero_seed_launch_processors: [EvmProcessor { address: abi.Address20.with_last_byte(0xaa), discovered_by: .None, topics: [], strict: true, kind: .ExternalSlot { tag: "zsl" } }],
+        extra_mev_capture_v21_processors: [EvmProcessor { address: abi.Address20.with_last_byte(0xbb), discovered_by: .None, topics: [], strict: true, kind: .ExternalSlot { tag: "v21" } }],
+        extra_limit_orders_processors: [EvmProcessor { address: abi.Address20.with_last_byte(0xcc), discovered_by: .None, topics: [], strict: true, kind: .ExternalSlot { tag: "lo" } }],
+    })
+    let filters = log_stream_filters(procs)
+    assert filters.len() == procs.len()
+    for i in 0u64..filters.len() {
+        assert filters[i].id == (i + 1u64).to_u32()
+    }
+    let count_addr = 0u64
+    let twamm_cnt = 0u64
+    let orders_cnt = 0u64
+    let ve_pos_cnt = 0u64
+    let pos_other_cnt = 0u64
+    for i in 0u64..procs.len() {
+        if procs[i].address == ve33 { count_addr += 1u64 }
+        if procs[i].address == twamm { twamm_cnt += 1u64 }
+        if procs[i].address == orders { orders_cnt += 1u64 }
+        if procs[i].address == ve_pos { ve_pos_cnt += 1u64 }
+        if procs[i].address == pos_other { pos_other_cnt += 1u64 }
+    }
+    assert count_addr == 7u64
+    assert twamm_cnt == 3u64
+    assert orders_cnt == 1u64
+    assert ve_pos_cnt == 1u64
+    assert pos_other_cnt == 1u64
+    // Last 3 filters are hook slots in exact order: zsl, v21, lo
+    let n = procs.len()
+    assert procs[n - 3u64].kind == .ExternalSlot { tag: "zsl" }
+    assert procs[n - 2u64].kind == .ExternalSlot { tag: "v21" }
+    assert procs[n - 1u64].kind == .ExternalSlot { tag: "lo" }
+}
+
+// ---------------------------------------------------------------------------
+// 7. logStreamDiscovery.test.ts & groupLogsByBlock invariants
+// ---------------------------------------------------------------------------
+
+test "log stream discovers addresses before matching same transaction logs" {
+    let factory = hex_addr("0x5100000000000000000000000000000000000000")
+    let token = hex_addr("0x838047be0779c59e69610451ccf3fd71f5fb4a53")
+    let created = hex_u256("0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a")
+    let transfer = hex_u256("0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+    let approval = hex_u256("0x8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c")
+
+    let source = pkg_types.DiscoveredAddressSource {
+        kind: .ZeroSeedLaunchToken,
+        address: factory,
+        topic0: created,
+        topic_index: 2u64,
+    }
+    let filters: Vec<LogStreamFilter> = [
+        LogStreamFilter { id: 1u32, address: factory, topics: [.Some(created)], strict: false, discovered_by: .None },
+        LogStreamFilter { id: 2u32, address: factory, topics: [.Some(transfer)], strict: false, discovered_by: .Some(source) },
+        LogStreamFilter { id: 3u32, address: factory, topics: [.Some(approval)], strict: false, discovered_by: .Some(source) },
+    ]
+    let bh10 = uint.U256.from_u64(10u64)
+    let bh11 = uint.U256.from_u64(11u64)
+    let logs: Vec<RawEvmLog> = [
+        make_raw_log(10i64, 1i64, token, [transfer, uint.U256.ZERO, uint.U256.ZERO], bh10),
+        make_raw_log(10i64, 0i64, token, [transfer, uint.U256.ZERO, factory.to_u256()], bh10),
+        make_raw_log(10i64, 2i64, factory, [created, uint.U256.ONE, token.to_u256()], bh10),
+        make_raw_log(11i64, 0i64, token, [approval, factory.to_u256(), factory.to_u256()], bh11),
+    ]
+    let blocks = group_logs_by_block(logs, filters, DiscoveredAddresses.empty())?
+    assert blocks.len() == 2u64
+    assert blocks[0u64].header.number == 10i64
+    assert blocks[0u64].logs.len() == 3u64
+    // Sorted ascending by log_index!
+    assert blocks[0u64].logs[0u64].log_index == 0i32
+    assert blocks[0u64].logs[0u64].filter_ids == [2u32]
+    assert blocks[0u64].logs[1u64].log_index == 1i32
+    assert blocks[0u64].logs[1u64].filter_ids == [2u32]
+    assert blocks[0u64].logs[2u64].log_index == 2i32
+    assert blocks[0u64].logs[2u64].filter_ids == [1u32]
+    assert blocks[1u64].header.number == 11i64
+    assert blocks[1u64].logs[0u64].filter_ids == [3u32]
+
+    // Mixed block hash must fail closed
+    let bad_logs: Vec<RawEvmLog> = [
+        make_raw_log(10i64, 0i64, factory, [created], uint.U256.from_u64(10u64)),
+        make_raw_log(10i64, 1i64, factory, [created], uint.U256.from_u64(99u64)),
+    ]
+    let mixed = try { group_logs_by_block(bad_logs, filters, DiscoveredAddresses.empty())? }
+    assert mixed is .Err(_)
+
+    // Index >= 65536 must fail closed
+    let bad_idx: Vec<RawEvmLog> = [
+        make_raw_log(10i64, 65_536i64, factory, [created], uint.U256.from_u64(10u64)),
+    ]
+    let ovf = try { group_logs_by_block(bad_idx, filters, DiscoveredAddresses.empty())? }
+    assert ovf is .Err(_)
+}
+
+// ---------------------------------------------------------------------------
+// 8. RPC envelope, URL validation, EIP-1898 eth_call, and StickyRpc offline tests
+// ---------------------------------------------------------------------------
+
+test "evm rpc envelope url validation and eip1898 request encoding" {
+    let urls = require_evm_rpc_urls(.Some("https://eth.example.com/a, https://eth.llamarpc.com/b"))?
+    assert urls.len() == 2u64
+    assert is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/secret") == true
+    assert is_alchemy_rpc_url("https://eth.llamarpc.com") == false
+    let alc_err = try { assert_alchemy_log_range(["https://eth-mainnet.g.alchemy.com/v2/abc"], 10_001i64, "GET_LOGS_RANGE_SIZE")? }
+    assert alc_err is .Err(_)
+
+    let bad_id = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x1\"}")? }
+    assert bad_id is .Err(_)
+    let both = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\",\"error\":{\"code\":-32000,\"message\":\"oops\"}}")? }
+    assert both is .Err(_)
+    let rpc_err = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32005,\"message\":\"limit\"}}")? }
+    assert rpc_err is .Err(_)
+    assert parse_chain_id_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")? == 4663i64
+
+    let to = abi.Address20.with_last_byte(0x42u8)
+    let hash_hex = "0x1111111111111111111111111111111111111111111111111111111111111111"
+    let call_json = build_eth_call_request(to, hex_bytes("0xabcd"), .BlockHash { hash_hex: hash_hex.clone(), require_canonical: true })?
+    assert call_json.contains("\"blockHash\":\"${hash_hex}\"")
+    assert call_json.contains("\"requireCanonical\":true")
+}
+
+test "sticky rpc refuses wrong chain id and fails over on read error" {
+    let ep_a = StickyEndpoint {
+        label: "http://a.test",
+        url: "http://a.test/rpc",
+        suspect_log_count: 10_000u64,
+    }
+    let ep_b = StickyEndpoint {
+        label: "http://b.test",
+        url: "http://b.test/rpc",
+        suspect_log_count: 20_000u64,
+    }
+    let eps: Vec<StickyEndpoint> = [ep_a, ep_b]
+    let sticky = StickyRpc.new(move eps, StickyRpcOptions.defaults(4663i64), 1_000_000i64)?
+
+    // Wrong chainId must fail immediately
+    let wrong_res = provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/rpc", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}")
+        try { sticky.start(1_000_000i64)? }
+    }
+    assert wrong_res is .Err(_)
+    match wrong_res {
+        .Err(e) => assert is_wrong_chain_id_error(e),
+        .Ok(_) => assert false,
+    }
+
+    // Valid startup & suspect log count check
+    let eps2: Vec<StickyEndpoint> = [
+        StickyEndpoint { label: "http://a.test", url: "http://a.test/a", suspect_log_count: 10_000u64 },
+        StickyEndpoint { label: "http://b.test", url: "http://b.test/b", suspect_log_count: 20_000u64 },
+    ]
+    let sticky2 = StickyRpc.new(move eps2, StickyRpcOptions.defaults(4663i64), 1_000_000i64)?
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
+        sticky2.start(1_000_000i64)?
+    }
+    assert sticky2.current_index() == 0u64
+    assert sticky2.current_suspect_log_count() == 10_000u64
+}
+
+test "strict abi address rejects non zero upper padding bytes" {
+    let bad_word: [u8; 32] = [0u8; 32]
+    bad_word[0u64] = 1u8
+    let res = try { decode_abi_address(bad_word, "test_addr")? }
+    assert res is .Err(_)
+}
+
+priv fn push_word32(mut data: Vec<u8>, w: [u8; 32]) {
+    for i in 0u64..32u64 {
+        data.push(w[i])
+    }
+}
+
+test "v2 core pool initialized emits mev capture pool key when extension matches" {
+    let mev = abi.Address20.with_last_byte(0x01u8)
+    let core = abi.Address20.with_last_byte(0x02u8)
+    let procs = create_log_processors_v2(LogProcessorConfigV2 {
+        mev_capture_address: mev,
+        core_address: core,
+        positions_address: abi.Address20.with_last_byte(0x03u8),
+        oracle_address: abi.Address20.with_last_byte(0x04u8),
+        twamm_address: abi.Address20.with_last_byte(0x05u8),
+        orders_address: abi.Address20.with_last_byte(0x06u8),
+        incentives_address: abi.Address20.with_last_byte(0x07u8),
+        token_wrapper_factory_address: abi.Address20.with_last_byte(0x08u8),
+    })
+    assert procs.len() == 16u64
+    let pool_id = hex_u256("0xaaaa")
+    let t0 = abi.Address20.with_last_byte(0x10u8)
+    let t1 = abi.Address20.with_last_byte(0x20u8)
+    let cfg_bytes = to_pool_config_v2(100u64, 60u32, mev)
+    let data: Vec<u8> = []
+    push_word32(mut data, pool_id.to_be_bytes())
+    push_word32(mut data, t0.to_u256().to_be_bytes())
+    push_word32(mut data, t1.to_u256().to_be_bytes())
+    push_word32(mut data, cfg_bytes)
+    push_word32(mut data, uint.U256.ZERO.to_be_bytes())
+    push_word32(mut data, uint.U256.ONE.shl(95u64).to_be_bytes())
+
+    let key = pkg_types.EventKey {
+        block_number: 1i64,
+        transaction_index: 0i32,
+        event_index: 0i32,
+        emitter: core.to_u256(),
+        transaction_hash: uint.U256.ONE,
+    }
+    let log = pkg_types.StreamEvmLog {
+        address: core,
+        topics: [topic0_of(SIG_POOL_INITIALIZED)],
+        data,
+        transaction_hash: uint.U256.ONE,
+        transaction_index: 0i32,
+        log_index: 0i32,
+        filter_ids: [2u32],
+    }
+    let ops = decode_and_handle(procs[1u64], key, log)?
+    assert ops.len() == 2u64
+    match ops[1u64] {
+        .MEVCapturePoolKey { core_address, pool_id: pid } => {
+            assert core_address == core.to_u256()
+            assert pid == pool_id
+        }
+        _ => assert false,
+    }
+}
+
+test "parse block get logs and eth call responses" {
+    let block_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0xa\",\"hash\":\"0xABCDEF0000000000000000000000000000000000000000000000000000000001\",\"timestamp\":\"0x65f00000\",\"baseFeePerGas\":\"0x3b9aca00\"}}"
+    let .Some(head) = parse_block_response(block_json)? else { assert false; return }
+    assert head.number == 10i64
+    assert head.hash_hex == "0xabcdef0000000000000000000000000000000000000000000000000000000001"
+    assert head.timestamp_ms == 0x65f00000i64 * 1000i64
+    assert head.base_fee_per_gas == .Some(uint.U256.from_u64(1_000_000_000u64))
+
+    assert parse_block_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}")? is .None
+
+    let logs_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"topics\":[\"0x00000000000000000000000000000000000000000000000000000000000000bb\"],\"data\":\"0x1234\",\"blockHash\":\"0x000000000000000000000000000000000000000000000000000000000000000a\",\"blockNumber\":\"0xa\",\"blockTimestamp\":\"0x10\",\"transactionHash\":\"0x00000000000000000000000000000000000000000000000000000000000000cc\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]}"
+    let logs = parse_get_logs_response(logs_json)?
+    assert logs.len() == 1u64
+    assert logs[0u64].block_number == 10i64
+    assert logs[0u64].block_timestamp_sec == .Some(16i64)
+    assert logs[0u64].transaction_index == 1i64
+    assert logs[0u64].log_index == 2i64
+    assert logs[0u64].data == [0x12u8, 0x34u8]
+
+    let call_bytes = parse_eth_call_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0xdeadbeef\"}")?
+    assert call_bytes == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+}
+
+test "sticky rpc stale head switch behind cursor reject and failback" {
+    let now_ms: i64 = 10_000_000i64
+    let fresh_ts_hex = abi.format_hex_u64(((now_ms - 5_000i64) / 1000i64).to_u64())
+    let fresh_head_a = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0x64\",\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000064\",\"timestamp\":\"${fresh_ts_hex}\"}}"
+    let ahead_head_b = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0xc8\",\"hash\":\"0x00000000000000000000000000000000000000000000000000000000000000c8\",\"timestamp\":\"${fresh_ts_hex}\"}}"
+
+    let eps: Vec<StickyEndpoint> = [
+        StickyEndpoint { label: "http://a.test", url: "http://a.test/a", suspect_log_count: 10_000u64 },
+        StickyEndpoint { label: "http://b.test", url: "http://b.test/b", suspect_log_count: 25_000u64 },
+    ]
+    let opts = StickyRpcOptions {
+        expected_chain_id: 4663i64,
+        stale_head_ms: 120_000i64,
+        failback_ms: 1_000i64,
+        probe_interval_ms: 30_000i64,
+    }
+    let sticky = StickyRpc.new(move eps, opts, now_ms)?
+    let stale_head = pkg_types.ChainHead {
+        number: 100i64,
+        hash_hex: "0x0000000000000000000000000000000000000000000000000000000000000064",
+        hash: uint.U256.from_u64(100u64),
+        timestamp_ms: now_ms - 200_000i64,
+        base_fee_per_gas: .None,
+    }
+
+    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
+        sticky.start(now_ms)?
+    }
+    assert sticky.current_index() == 0u64
+
+    // Pre-mark B verified (verification itself is tested separately against wrong & valid chainIds)
+    // because `Client.Stub` matches static routes by path rather than request body.
+    let _ = std.Vec.replace(mut sticky.verified, 1u64, true) ?? false
+
+    // Stale head -> switch to B (200 > 100)
+    let switched = provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/b", 200u16, ahead_head_b)
+        sticky.before_tick(TickSignal {
+            cursor_block: 100i64,
+            last_read_failed: false,
+            last_head: .Some(stale_head.clone_val()),
+        }, now_ms)?
+    }
+    assert switched == true
+    assert sticky.current_index() == 1u64
+    assert sticky.current_suspect_log_count() == 25_000u64
+
+    // Failback probe when A is behind cursor (100 < 150) must stay on B
+    let stayed = provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/a", 200u16, fresh_head_a.clone())
+        sticky.before_tick(TickSignal {
+            cursor_block: 150i64,
+            last_read_failed: false,
+            last_head: .None,
+        }, now_ms + 2_000i64)?
+    }
+    assert stayed == false
+    assert sticky.current_index() == 1u64
+
+    // Failback probe after cooldown when A >= cursor must switch back to A
+    let failed_back = provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/a", 200u16, fresh_head_a)
+        sticky.before_tick(TickSignal {
+            cursor_block: 90i64,
+            last_read_failed: false,
+            last_head: .None,
+        }, now_ms + 40_000i64)?
+    }
+    assert failed_back == true
+    assert sticky.current_index() == 0u64
+}
+
+test "v3 positions protocol fee withholding and ve33 vote weight applied" {
+    let core = abi.Address20.with_last_byte(0x04u8)
+    let locker = abi.Address20.with_last_byte(0x33u8)
+    let ve33 = abi.Address20.with_last_byte(0x20u8)
+    let half_fee = EVM_POOL_FEE_DENOMINATOR.shr(1u64)
+
+    let procs = create_log_processors_v3(LogProcessorConfigV3 {
+        mev_capture_address: abi.Address20.with_last_byte(0x01u8),
+        mev_capture_v21_address: .None,
+        boosted_fees_concentrated_address: abi.Address20.with_last_byte(0x02u8),
+        boosted_fees_stableswap_address: abi.Address20.with_last_byte(0x03u8),
+        core_address: core,
+        oracle_address: abi.Address20.with_last_byte(0x05u8),
+        twamm_addresses: [],
+        orders_addresses: [],
+        incentives_address: abi.Address20.with_last_byte(0x06u8),
+        token_wrapper_factory_address: abi.Address20.with_last_byte(0x07u8),
+        auctions_address: .None,
+        ve33_address: .Some(ve33),
+        ve_token_address: .None,
+        ve33_positions_address: .None,
+        zero_seed_launch_addresses: [],
+        positions_contracts: [
+            PositionsContractProtocolFeeConfig {
+                address: locker,
+                swap_protocol_fee: half_fee,
+                withdrawal_protocol_fee_divisor: uint.U256.from_u64(10u64),
+            },
+        ],
+    })
+    let key = pkg_types.EventKey {
+        block_number: 1i64,
+        transaction_index: 0i32,
+        event_index: 0i32,
+        emitter: core.to_u256(),
+        transaction_hash: uint.U256.ONE,
+    }
+
+    // V3 PositionFeesCollected with amount0=101, amount1=0 -> fee0=51, fee1=0
+    let fc_data: Vec<u8> = []
+    push_word32(mut fc_data, locker.to_u256().to_be_bytes())
+    push_word32(mut fc_data, uint.U256.from_u64(0x55u64).to_be_bytes())
+    push_word32(mut fc_data, uint.U256.ZERO.to_be_bytes())
+    push_word32(mut fc_data, uint.U256.from_u64(101u64).to_be_bytes())
+    push_word32(mut fc_data, uint.U256.ZERO.to_be_bytes())
+    let fc_log = pkg_types.StreamEvmLog {
+        address: core,
+        topics: [topic0_of(SIG_V3_POSITION_FEES_COLLECTED)],
+        data: fc_data,
+        transaction_hash: uint.U256.ONE,
+        transaction_index: 0i32,
+        log_index: 0i32,
+        filter_ids: [4u32],
+    }
+    let fc_ops = decode_and_handle(procs[3u64], key, fc_log)?
+    assert fc_ops.len() == 2u64
+    match fc_ops[1u64] {
+        .PositionFeesWithheld { data, .. } => {
+            assert data.amount0 == abi.I256.from_i64(51i64)
+            assert data.amount1.is_zero()
+        }
+        _ => assert false,
+    }
+
+    // V3 PositionUpdated with delta0=-100, delta1=50 -> withdrawal fee withheld (100, 0, div=10)
+    let pu_data: Vec<u8> = []
+    let bal_word = abi.I256.from_i64(-100i64).raw.bit_and(MAX_UINT128_U256).shl(128u64)
+        .bit_or(uint.U256.from_u64(50u64))
+    push_word32(mut pu_data, locker.to_u256().to_be_bytes())
+    push_word32(mut pu_data, uint.U256.from_u64(0x55u64).to_be_bytes())
+    push_word32(mut pu_data, uint.U256.ZERO.to_be_bytes())
+    push_word32(mut pu_data, abi.I256.from_i64(-10i64).raw.to_be_bytes())
+    push_word32(mut pu_data, bal_word.to_be_bytes())
+    push_word32(mut pu_data, uint.U256.ZERO.to_be_bytes())
+    let pu_log = pkg_types.StreamEvmLog {
+        address: core,
+        topics: [topic0_of(SIG_V3_POSITION_UPDATED)],
+        data: pu_data,
+        transaction_hash: uint.U256.ONE,
+        transaction_index: 0i32,
+        log_index: 1i32,
+        filter_ids: [3u32],
+    }
+    let pu_ops = decode_and_handle(procs[2u64], key, pu_log)?
+    assert pu_ops.len() == 2u64
+    match pu_ops[1u64] {
+        .PositionWithdrawalFeesWithheld { data, .. } => {
+            assert data.amount0 == abi.I256.from_i64(100i64)
+            assert data.amount1.is_zero()
+            assert data.withdrawal_protocol_fee_divisor == uint.U256.from_u64(10u64)
+        }
+        _ => assert false,
+    }
+
+    // Ve33.VoteWeightApplied: votedSwapFee=17, swapFee=45
+    let vw_idx: u64 = 0u64
+    let vw_topic = topic0_of(SIG_VE33_VOTE_WEIGHT_APPLIED)
+    for i in 0u64..procs.len() {
+        if procs[i].address == ve33 && procs[i].topics.len() == 1u64 && procs[i].topics[0u64] == .Some(vw_topic) {
+            vw_idx = i
+            break
+        }
+    }
+    let stake_word = uint.U256.from_u64(12u64).shl(64u64).bit_or(uint.U256.from_u64(1_800_000_000u64))
+    let vw_data: Vec<u8> = []
+    push_word32(mut vw_data, abi.Address20.with_last_byte(0x30u8).to_u256().to_be_bytes())
+    push_word32(mut vw_data, stake_word.to_be_bytes())
+    push_word32(mut vw_data, uint.U256.from_u64(0x40u64).to_be_bytes())
+    push_word32(mut vw_data, uint.U256.from_u64(123u64).to_be_bytes())
+    push_word32(mut vw_data, uint.U256.from_u64(17u64).to_be_bytes())
+    push_word32(mut vw_data, uint.U256.from_u64(45u64).to_be_bytes())
+    let vw_log = pkg_types.StreamEvmLog {
+        address: ve33,
+        topics: [vw_topic],
+        data: vw_data,
+        transaction_hash: uint.U256.ONE,
+        transaction_index: 2i32,
+        log_index: 3i32,
+        filter_ids: [(vw_idx + 1u64).to_u32()],
+    }
+    let vw_ops = decode_and_handle(procs[vw_idx], key, vw_log)?
+    assert vw_ops.len() == 1u64
+    match vw_ops[0u64] {
+        .Ve33VoteWeightApplied { data, .. } => {
+            assert data.stake.salt == uint.U256.from_u64(12u64)
+            assert data.stake.end_time_sec == 1_800_000_000u64
+            assert data.weight == uint.U256.from_u64(123u64)
+            assert data.voted_swap_fee == uint.U256.from_u64(17u64)
+            assert data.swap_fee == uint.U256.from_u64(45u64)
+        }
+        _ => assert false,
+    }
+
+    // Duplicate addresses in POSITIONS_V3_PROTOCOL_FEE_CONFIGS keep the LAST occurrence (matching TS Map)
+    let dup_addr = abi.Address20.with_last_byte(0x99u8)
+    let other_addr = abi.Address20.with_last_byte(0x88u8)
+    let deduped = unique_positions_configs([
+        PositionsContractProtocolFeeConfig {
+            address: dup_addr,
+            swap_protocol_fee: uint.U256.from_u64(11u64),
+            withdrawal_protocol_fee_divisor: uint.U256.from_u64(2u64),
+        },
+        PositionsContractProtocolFeeConfig {
+            address: other_addr,
+            swap_protocol_fee: uint.U256.from_u64(22u64),
+            withdrawal_protocol_fee_divisor: uint.U256.from_u64(4u64),
+        },
+        PositionsContractProtocolFeeConfig {
+            address: dup_addr,
+            swap_protocol_fee: uint.U256.from_u64(99u64),
+            withdrawal_protocol_fee_divisor: uint.U256.from_u64(8u64),
+        },
+    ])
+    assert deduped.len() == 2u64
+    assert deduped[0u64].address == dup_addr
+    assert deduped[0u64].swap_protocol_fee == uint.U256.from_u64(99u64)
+    assert deduped[0u64].withdrawal_protocol_fee_divisor == uint.U256.from_u64(8u64)
+    assert deduped[1u64].address == other_addr
+}

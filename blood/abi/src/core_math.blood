@@ -1,0 +1,950 @@
+/// Core Ekubo SDK fixed-point math (`muldiv`, `sqrt_ratio`, `tick`, `delta`, `swap`)
+/// for both EVM (64-bit fee, float96 sqrt_ratio precision) and Starknet (128-bit fee, full Q128.128).
+namespace abi
+
+pub const SQRT_RATIO_ONE: uint.U256 = uint.U256.from_limbs([0, 0, 1, 0])
+
+pub const EVM_MIN_TICK: i32 = -88722835i32
+pub const EVM_MAX_TICK: i32 = 88722835i32
+pub const EVM_MAX_TICK_SPACING: u32 = 698605u32
+pub const EVM_MAX_STABLESWAP_AMPLIFICATION: u8 = 26u8
+pub const EVM_MIN_SQRT_RATIO: uint.U256 = uint.U256.from_limbs([447090492618908u64, 1u64, 0u64, 0u64])
+pub const EVM_MAX_SQRT_RATIO: uint.U256 = uint.U256.from_limbs([0u64, 7567914946021818368u64, 18446296994052723738u64, 0u64])
+pub const EVM_FEE_DENOMINATOR: uint.U256 = uint.U256.from_limbs([0u64, 1u64, 0u64, 0u64])
+pub const EVM_FEE_BITS: u64 = 64u64
+
+pub const STARKNET_MIN_TICK: i32 = -88722883i32
+pub const STARKNET_MAX_TICK: i32 = 88722883i32
+pub const STARKNET_MAX_TICK_SPACING: u32 = 354892u32
+pub const STARKNET_MIN_TICK_AT_MAX_TICK_SPACING: i32 = -88368108i32
+pub const STARKNET_MAX_TICK_AT_MAX_TICK_SPACING: i32 = 88368108i32
+pub const STARKNET_MIN_SQRT_RATIO: uint.U256 = uint.U256.from_limbs([4363438787445u64, 1u64, 0u64, 0u64])
+pub const STARKNET_MAX_SQRT_RATIO: uint.U256 = uint.U256.from_limbs([
+    17632034473660873000u64,
+    8013356184008655433u64,
+    18446739710271796309u64,
+    0u64,
+])
+pub const STARKNET_MIN_SQRT_RATIO_AT_MAX_TICK_SPACING: uint.U256 = uint.U256.from_limbs([3580400339970425059u64, 1u64, 0u64, 0u64])
+pub const STARKNET_MAX_SQRT_RATIO_AT_MAX_TICK_SPACING: uint.U256 = uint.U256.from_limbs([
+    6538062197914670769u64,
+    14200015713685041661u64,
+    15448319606494512814u64,
+    0u64,
+])
+pub const STARKNET_FEE_DENOMINATOR: uint.U256 = uint.U256.from_limbs([0u64, 0u64, 1u64, 0u64])
+pub const STARKNET_FEE_BITS: u64 = 128u64
+
+priv const TWO_POW_192: uint.U256 = uint.U256.from_limbs([0u64, 0u64, 0u64, 1u64])
+priv const TWO_POW_160: uint.U256 = uint.U256.from_limbs([0u64, 0u64, 0x100000000u64, 0u64])
+priv const TWO_POW_128: uint.U256 = uint.U256.from_limbs([0u64, 0u64, 1u64, 0u64])
+priv const TWO_POW_96: uint.U256 = uint.U256.from_limbs([0u64, 0x0100000000u64, 0u64, 0u64])
+priv const TWO_POW_95: uint.U256 = uint.U256.from_limbs([0u64, 0x80000000u64, 0u64, 0u64])
+priv const TWO_POW_94: uint.U256 = uint.U256.from_limbs([0u64, 0x40000000u64, 0u64, 0u64])
+priv const EVM_FLOAT_BIT_MASK: uint.U256 = uint.U256.from_limbs([0u64, 0xc0000000u64, 0u64, 0u64])
+priv const EVM_FLOAT_NOT_BIT_MASK: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0x3fffffffu64, 0u64, 0u64])
+
+@derive(Copy, Eq, Show)
+pub enum ChainKind {
+    Evm
+    Starknet
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tick {
+    pub index: i32
+    pub liquidity_delta: I128
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimeRateDelta {
+    pub time: u64
+    pub rate_delta: uint.U128
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct ConcentratedPoolState {
+    pub sqrt_ratio: uint.U256
+    pub liquidity: uint.U128
+    pub active_tick_index: Option<u64>
+}
+
+@derive(Copy, Eq, Default, Show)
+pub struct ConcentratedPoolResources {
+    pub no_override_price_change: u32
+    pub initialized_ticks_crossed: u32
+    pub tick_spacings_crossed: u32
+}
+
+pub fn ConcentratedPoolResources.add(a: ConcentratedPoolResources, rhs: ConcentratedPoolResources) -> ConcentratedPoolResources {
+    ConcentratedPoolResources {
+        no_override_price_change: a.no_override_price_change + rhs.no_override_price_change,
+        initialized_ticks_crossed: a.initialized_ticks_crossed + rhs.initialized_ticks_crossed,
+        tick_spacings_crossed: a.tick_spacings_crossed + rhs.tick_spacings_crossed,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SwapResult {
+    pub consumed_amount: I128
+    pub calculated_amount: uint.U128
+    pub sqrt_ratio_next: uint.U256
+    pub fee_amount: uint.U128
+}
+
+@inline(always)
+pub fn chain_min_tick(chain: ChainKind) -> i32 {
+    match chain {
+        .Evm => EVM_MIN_TICK,
+        .Starknet => STARKNET_MIN_TICK,
+    }
+}
+
+@inline(always)
+pub fn chain_max_tick(chain: ChainKind) -> i32 {
+    match chain {
+        .Evm => EVM_MAX_TICK,
+        .Starknet => STARKNET_MAX_TICK,
+    }
+}
+
+@inline(always)
+pub fn chain_min_sqrt_ratio(chain: ChainKind) -> uint.U256 {
+    match chain {
+        .Evm => EVM_MIN_SQRT_RATIO,
+        .Starknet => STARKNET_MIN_SQRT_RATIO,
+    }
+}
+
+@inline(always)
+pub fn chain_max_sqrt_ratio(chain: ChainKind) -> uint.U256 {
+    match chain {
+        .Evm => EVM_MAX_SQRT_RATIO,
+        .Starknet => STARKNET_MAX_SQRT_RATIO,
+    }
+}
+
+@inline
+pub fn evm_adjust_sqrt_ratio_precision(ratio: uint.U256) -> uint.U256 {
+    let l0 = ratio.limbs[0u64]
+    let l1 = ratio.limbs[1u64]
+    let l2 = ratio.limbs[2u64]
+    let l3 = ratio.limbs[3u64]
+    if l3 != 0u64 || l2 >= 0x100000000u64 {
+        uint.U256.from_limbs([0u64, l1 & 0xfffffffc00000000u64, l2, l3])
+    } else if l2 != 0u64 {
+        uint.U256.from_limbs([0u64, l1 & 0xfffffffffffffffcu64, l2, 0u64])
+    } else if l1 >= 0x100000000u64 {
+        uint.U256.from_limbs([l0 & 0xfffffffc00000000u64, l1, 0u64, 0u64])
+    } else {
+        uint.U256.from_limbs([l0 & 0xfffffffffffffffcu64, l1, 0u64, 0u64])
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn evm_round_sqrt_ratio(ratio: uint.U256, round_up: bool) -> uint.U256 {
+    let l0 = ratio.limbs[0u64]
+    let l1 = ratio.limbs[1u64]
+    let l2 = ratio.limbs[2u64]
+    let l3 = ratio.limbs[3u64]
+    if l3 != 0u64 {
+        return uint.U256.MAX
+    }
+    if !round_up {
+        if l2 >= 0x100000000u64 {
+            return uint.U256.from_limbs([0u64, l1 & 0xfffffffc00000000u64, l2, 0u64])
+        } else if l2 != 0u64 {
+            return uint.U256.from_limbs([0u64, l1 & 0xfffffffffffffffcu64, l2, 0u64])
+        } else if l1 >= 0x100000000u64 {
+            return uint.U256.from_limbs([l0 & 0xfffffffc00000000u64, l1, 0u64, 0u64])
+        } else {
+            return uint.U256.from_limbs([l0 & 0xfffffffffffffffcu64, l1, 0u64, 0u64])
+        }
+    }
+    if l2 == 0u64 {
+        if l1 < 0x100000000u64 {
+            let (n0, c0) = std.u64.carrying_add(l0, 3u64, false)
+            let n1 = l1 + (if c0 { 1u64 } else { 0u64 })
+            if n1 < 0x100000000u64 {
+                return uint.U256.from_limbs([n0 & 0xfffffffffffffffcu64, n1, 0u64, 0u64])
+            }
+            // Crossed 2^96: round in sh=34 bucket (cannot cross 2^128).
+            let (m0, mc0) = std.u64.carrying_add(l0, 0x3ffffffffu64, false)
+            let m1 = l1 + (if mc0 { 1u64 } else { 0u64 })
+            return uint.U256.from_limbs([m0 & 0xfffffffc00000000u64, m1, 0u64, 0u64])
+        }
+        let (n0, c0) = std.u64.carrying_add(l0, 0x3ffffffffu64, false)
+        let (n1, c1) = std.u64.carrying_add(l1, 0u64, c0)
+        if !c1 {
+            return uint.U256.from_limbs([n0 & 0xfffffffc00000000u64, n1, 0u64, 0u64])
+        }
+        // Crossed 2^128: round in sh=66 bucket (cannot cross 2^160).
+        let (_, k0) = std.u64.carrying_add(l0, 0xffffffffffffffffu64, false)
+        let (k1, k2c) = std.u64.carrying_add(l1, 3u64, k0)
+        let k2 = if k2c { 1u64 } else { 0u64 }
+        return uint.U256.from_limbs([0u64, k1 & 0xfffffffffffffffcu64, k2, 0u64])
+    }
+    if l2 < 0x100000000u64 {
+        let (_, c0) = std.u64.carrying_add(l0, 0xffffffffffffffffu64, false)
+        let (n1, c1) = std.u64.carrying_add(l1, 3u64, c0)
+        let n2 = l2 + (if c1 { 1u64 } else { 0u64 })
+        if n2 < 0x100000000u64 {
+            return uint.U256.from_limbs([0u64, n1 & 0xfffffffffffffffcu64, n2, 0u64])
+        }
+        let (_, k0) = std.u64.carrying_add(l0, 0xffffffffffffffffu64, false)
+        let (k1, k1c) = std.u64.carrying_add(l1, 0x3ffffffffu64, k0)
+        let k2 = l2 + (if k1c { 1u64 } else { 0u64 })
+        return uint.U256.from_limbs([0u64, k1 & 0xfffffffc00000000u64, k2, 0u64])
+    }
+    let (_, c0) = std.u64.carrying_add(l0, 0xffffffffffffffffu64, false)
+    let (n1, c1) = std.u64.carrying_add(l1, 0x3ffffffffu64, c0)
+    let (n2, c2) = std.u64.carrying_add(l2, 0u64, c1)
+    if !c2 {
+        return uint.U256.from_limbs([0u64, n1 & 0xfffffffc00000000u64, n2, 0u64])
+    }
+    uint.U256.MAX
+}
+
+@inline(always)
+pub fn adjust_sqrt_ratio_precision(chain: ChainKind, ratio: uint.U256) -> uint.U256 {
+    match chain {
+        .Evm => evm_adjust_sqrt_ratio_precision(ratio),
+        .Starknet => ratio,
+    }
+}
+
+@inline(always)
+pub fn round_sqrt_ratio(chain: ChainKind, ratio: uint.U256, round_up: bool) -> uint.U256 {
+    match chain {
+        .Evm => evm_round_sqrt_ratio(ratio, round_up),
+        .Starknet => ratio,
+    }
+}
+
+pub fn evm_fixed_sqrt_ratio_to_contract(sqrt_ratio: uint.U256) -> uint.U256 fails { MathError } {
+    if sqrt_ratio.ge(TWO_POW_192) {
+        fail MathError.Overflow
+    } else if sqrt_ratio.ge(TWO_POW_160) {
+        sqrt_ratio.shr(98).wrapping_add(EVM_FLOAT_BIT_MASK)
+    } else if sqrt_ratio.ge(TWO_POW_128) {
+        sqrt_ratio.shr(66).wrapping_add(TWO_POW_95)
+    } else if sqrt_ratio.ge(TWO_POW_96) {
+        sqrt_ratio.shr(34).wrapping_add(TWO_POW_94)
+    } else {
+        sqrt_ratio.shr(2)
+    }
+}
+
+pub fn evm_float_sqrt_ratio_to_fixed(sqrt_ratio_float: uint.U256) -> uint.U256 {
+    let mantissa = sqrt_ratio_float.bit_and(EVM_FLOAT_NOT_BIT_MASK)
+    let exp_part = sqrt_ratio_float.bit_and(EVM_FLOAT_BIT_MASK).shr(89).low_u64()
+    mantissa.shl(2 + exp_part)
+}
+
+@inline
+@overflow(wrap)
+priv fn sub_wrap_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+@cold
+priv fn muldiv_wide_slow(x: uint.U256, y: uint.U256, d: uint.U256, round_up: bool) -> uint.U256 fails { MathError } {
+    let wide = x.mul_wide(y)
+    if (wide.limbs[4u64] | wide.limbs[5u64] | wide.limbs[6u64] | wide.limbs[7u64]) == 0u64 {
+        let p256 = wide.low_u256()
+        if (d.limbs[1u64] | d.limbs[2u64] | d.limbs[3u64]) == 0u64 {
+            let (q256, r64) = try { p256.div_rem_u64(d.limbs[0u64])? } catch {
+                std.DivByZero { .. } => fail MathError.DenominatorZero,
+            }
+            return if round_up && r64 != 0u64 {
+                try { q256.checked_add(uint.U256.ONE)? } catch {
+                    std.Overflow { .. } => fail MathError.Overflow,
+                }
+            } else {
+                q256
+            }
+        }
+        let (q256, r256) = try { p256.div_rem(d)? } catch {
+            std.DivByZero { .. } => fail MathError.DenominatorZero,
+        }
+        return if round_up && !r256.is_zero() {
+            try { q256.checked_add(uint.U256.ONE)? } catch {
+                std.Overflow { .. } => fail MathError.Overflow,
+            }
+        } else {
+            q256
+        }
+    }
+    let (q256, r256) = try { wide.div_rem_u256(d)? } catch {
+        std.DivByZero { .. } => fail MathError.DenominatorZero,
+        std.Overflow { .. } => fail MathError.Overflow,
+    }
+    if round_up && !r256.is_zero() {
+        try { q256.checked_add(uint.U256.ONE)? } catch {
+            std.Overflow { .. } => fail MathError.Overflow,
+        }
+    } else {
+        q256
+    }
+}
+
+/// Exact `floor((x * y) / d)` or `ceil((x * y) / d)` with tiered fast paths
+/// (zero, u64x u64, U128xU128, identity, and 512-by-256 fallback).
+@inline
+pub fn muldiv(x: uint.U256, y: uint.U256, d: uint.U256, round_up: bool) -> uint.U256 fails { MathError } {
+    if d.is_zero() {
+        fail MathError.DenominatorZero
+    }
+    if x.is_zero() || y.is_zero() {
+        return uint.U256.ZERO
+    }
+    let d_hi = d.limbs[1u64] | d.limbs[2u64] | d.limbs[3u64]
+    let x_hi = x.limbs[1u64] | x.limbs[2u64] | x.limbs[3u64]
+    let y_hi = y.limbs[1u64] | y.limbs[2u64] | y.limbs[3u64]
+    if (x_hi | y_hi) == 0u64 {
+        let p128 = uint.U128.from_wide(std.u64.mul_wide(x.limbs[0u64], y.limbs[0u64]))
+        if d_hi == 0u64 {
+            let (q128, r64) = try { p128.div_rem_u64(d.limbs[0u64])? } catch {
+                std.DivByZero { .. } => fail MathError.DenominatorZero,
+            }
+            let res128 = if round_up && r64 != 0u64 {
+                q128.wrapping_add(uint.U128.ONE)
+            } else {
+                q128
+            }
+            return uint.U256.from_u128(res128)
+        } else if (d.limbs[2u64] | d.limbs[3u64]) == 0u64 {
+            let (q128, r128) = try { p128.div_rem(d.low_u128())? } catch {
+                std.DivByZero { .. } => fail MathError.DenominatorZero,
+            }
+            let res128 = if round_up && !r128.is_zero() {
+                q128.wrapping_add(uint.U128.ONE)
+            } else {
+                q128
+            }
+            return uint.U256.from_u128(res128)
+        } else {
+            return if round_up { uint.U256.ONE } else { uint.U256.ZERO }
+        }
+    }
+    let x_top = x.limbs[2u64] | x.limbs[3u64]
+    let y_top = y.limbs[2u64] | y.limbs[3u64]
+    if (x_top | y_top) == 0u64 {
+        let p256 = x.low_u128().mul_wide(y.low_u128())
+        if d_hi == 0u64 {
+            let (q256, r64) = try { p256.div_rem_u64(d.limbs[0u64])? } catch {
+                std.DivByZero { .. } => fail MathError.DenominatorZero,
+            }
+            return if round_up && r64 != 0u64 {
+                q256.wrapping_add(uint.U256.ONE)
+            } else {
+                q256
+            }
+        }
+        let (q256, r256) = try { p256.div_rem(d)? } catch {
+            std.DivByZero { .. } => fail MathError.DenominatorZero,
+        }
+        return if round_up && !r256.is_zero() {
+            q256.wrapping_add(uint.U256.ONE)
+        } else {
+            q256
+        }
+    }
+    if x.is_one() || y.is_one() {
+        let p256 = if x.is_one() { y } else { x }
+        if d_hi == 0u64 {
+            let (q256, r64) = try { p256.div_rem_u64(d.limbs[0u64])? } catch {
+                std.DivByZero { .. } => fail MathError.DenominatorZero,
+            }
+            return if round_up && r64 != 0u64 {
+                try { q256.checked_add(uint.U256.ONE)? } catch {
+                    std.Overflow { .. } => fail MathError.Overflow,
+                }
+            } else {
+                q256
+            }
+        }
+        let (q256, r256) = try { p256.div_rem(d)? } catch {
+            std.DivByZero { .. } => fail MathError.DenominatorZero,
+        }
+        return if round_up && !r256.is_zero() {
+            try { q256.checked_add(uint.U256.ONE)? } catch {
+                std.Overflow { .. } => fail MathError.Overflow,
+            }
+        } else {
+            q256
+        }
+    }
+    muldiv_wide_slow(x, y, d, round_up)?
+}
+
+/// Exact `floor(((a * b) << 128) / d)` or `ceil(((a * b) << 128) / d)` for `a: U256, b: U128`.
+/// Avoids 16-multiply U256xU256 and eliminates `.shl(128)`.
+@inline
+pub fn mul_u128_shl128_div(a: uint.U256, b: uint.U128, d: uint.U256, round_up: bool) -> uint.U256 fails { MathError } {
+    if d.is_zero() {
+        fail MathError.DenominatorZero
+    }
+    if a.is_zero() || b.is_zero() {
+        return uint.U256.ZERO
+    }
+    let lo_prod = b.mul_wide(a.low_u128())
+    let a_hi = a.high_u128()
+    if a_hi.is_zero() && (lo_prod.limbs[2u64] | lo_prod.limbs[3u64]) == 0u64 {
+        let p256 = uint.U256.from_limbs([0u64, 0u64, lo_prod.limbs[0u64], lo_prod.limbs[1u64]])
+        let (q256, r256) = try { p256.div_rem(d)? } catch {
+            std.DivByZero { .. } => fail MathError.DenominatorZero,
+        }
+        return if round_up && !r256.is_zero() {
+            try { q256.checked_add(uint.U256.ONE)? } catch {
+                std.Overflow { .. } => fail MathError.Overflow,
+            }
+        } else {
+            q256
+        }
+    }
+    let wide = if a_hi.is_zero() {
+        uint.U512.from_limbs([
+            0u64,
+            0u64,
+            lo_prod.limbs[0u64],
+            lo_prod.limbs[1u64],
+            lo_prod.limbs[2u64],
+            lo_prod.limbs[3u64],
+            0u64,
+            0u64,
+        ])
+    } else {
+        let hi_prod = b.mul_wide(a_hi)
+        let (l4, c4) = std.u64.carrying_add(lo_prod.limbs[2u64], hi_prod.limbs[0u64], false)
+        let (l5, c5) = std.u64.carrying_add(lo_prod.limbs[3u64], hi_prod.limbs[1u64], c4)
+        let (l6, c6) = std.u64.carrying_add(0u64, hi_prod.limbs[2u64], c5)
+        let (l7, _c7) = std.u64.carrying_add(0u64, hi_prod.limbs[3u64], c6)
+        uint.U512.from_limbs([
+            0u64,
+            0u64,
+            lo_prod.limbs[0u64],
+            lo_prod.limbs[1u64],
+            l4,
+            l5,
+            l6,
+            l7,
+        ])
+    }
+    let (q256, r256) = try { wide.div_rem_u256(d)? } catch {
+        std.DivByZero { .. } => fail MathError.DenominatorZero,
+        std.Overflow { .. } => fail MathError.Overflow,
+    }
+    if round_up && !r256.is_zero() {
+        try { q256.checked_add(uint.U256.ONE)? } catch {
+            std.Overflow { .. } => fail MathError.Overflow,
+        }
+    } else {
+        q256
+    }
+}
+
+pub fn u256_to_float_base_x128(x128: uint.U256) -> f64 {
+    let limbs = x128.to_limbs()
+    limbs[0].to_f64() / 340282366920938463463374607431768211456.0
+        + (limbs[1].to_f64() / 18446744073709551616.0)
+        + limbs[2].to_f64()
+        + (limbs[3].to_f64() * 18446744073709551616.0)
+}
+
+priv const TICK_MASKS: [uint.U256; 27] = [
+    uint.U256.from_limbs([8987818235631183931u64, 18446734850344432284u64, 0u64, 0u64]),
+    uint.U256.from_limbs([1390292817054524432u64, 18446725626983924632u64, 0u64, 0u64]),
+    uint.U256.from_limbs([6106104599673403081u64, 18446707180276744355u64, 0u64, 0u64]),
+    uint.U256.from_limbs([11001558419889720088u64, 18446670286917723849u64, 0u64, 0u64]),
+    uint.U256.from_limbs([11758220747761187196u64, 18446596500421042512u64, 0u64, 0u64]),
+    uint.U256.from_limbs([13410380190397192564u64, 18446448928313114404u64, 0u64, 0u64]),
+    uint.U256.from_limbs([16901990496071521224u64, 18446153787638963396u64, 0u64, 0u64]),
+    uint.U256.from_limbs([2628633744169581664u64, 18445563520457217769u64, 0u64, 0u64]),
+    uint.U256.from_limbs([16741406942698519205u64, 18444383042757836574u64, 0u64, 0u64]),
+    uint.U256.from_limbs([8444515413536692068u64, 18442022313998591526u64, 0u64, 0u64]),
+    uint.U256.from_limbs([9306074004969915320u64, 18437301762902803792u64, 0u64, 0u64]),
+    uint.U256.from_limbs([1215727185815661655u64, 18427864285319361663u64, 0u64, 0u64]),
+    uint.U256.from_limbs([4836152305972799785u64, 18409003819927758022u64, 0u64, 0u64]),
+    uint.U256.from_limbs([465769373252535706u64, 18371340779054097314u64, 0u64, 0u64]),
+    uint.U256.from_limbs([11626538800767970419u64, 18296245704473805246u64, 0u64, 0u64]),
+    uint.U256.from_limbs([13511344043162985703u64, 18146975181141493926u64, 0u64, 0u64]),
+    uint.U256.from_limbs([17542275577360126846u64, 17852077684229624197u64, 0u64, 0u64]),
+    uint.U256.from_limbs([9306072323298629247u64, 17276581513264360642u64, 0u64, 0u64]),
+    uint.U256.from_limbs([8354374849381600509u64, 16180647793008867682u64, 0u64, 0u64]),
+    uint.U256.from_limbs([1840363272369915117u64, 14192930847592841948u64, 0u64, 0u64]),
+    uint.U256.from_limbs([16571633202497044730u64, 10920045577671636999u64, 0u64, 0u64]),
+    uint.U256.from_limbs([7981864148337927882u64, 6464414258794766152u64, 0u64, 0u64]),
+    uint.U256.from_limbs([4190795360855086819u64, 2265367348423649960u64, 0u64, 0u64]),
+    uint.U256.from_limbs([14440677137918516476u64, 278200272243057167u64, 0u64, 0u64]),
+    uint.U256.from_limbs([11954280435123913168u64, 4195612578938288u64, 0u64, 0u64]),
+    uint.U256.from_limbs([1943989925737446246u64, 954269482040u64, 0u64, 0u64]),
+    uint.U256.from_limbs([6723154418996326713u64, 49365u64, 0u64, 0u64]),
+]
+
+/// Raw Q128.128 tick-to-sqrt_ratio without chain rounding (also used by ZeroSeedLaunch decay `tickToSqrtRatio(-m)`).
+@inline
+@overflow(wrap)
+pub fn raw_tick_to_sqrt_ratio(tick: i32) -> Option<uint.U256> {
+    if tick < STARKNET_MIN_TICK || tick > STARKNET_MAX_TICK {
+        return .None
+    }
+    let tick_i64 = tick.to_i64()
+    let tick_abs: u64 = if tick_i64 < 0 { (-tick_i64).to_u64() } else { tick_i64.to_u64() }
+    let ratio = if tick_abs == 0u64 {
+        SQRT_RATIO_ONE
+    } else {
+        let first_bit = tick_abs.trailing_zeros()
+        let r128 = TICK_MASKS[first_bit].low_u128()
+        tick_abs = tick_abs & (tick_abs - 1u64)
+        while tick_abs != 0u64 {
+            let bit = tick_abs.trailing_zeros()
+            r128 = r128.mul_hi(TICK_MASKS[bit].low_u128())
+            tick_abs = tick_abs & (tick_abs - 1u64)
+        }
+        uint.U256.from_u128(r128)
+    }
+    if tick > 0 {
+        ratio = try { uint.U256.MAX.div(ratio)? } catch { std.DivByZero { .. } => uint.U256.MAX }
+    }
+    .Some(ratio)
+}
+
+@inline
+pub fn to_sqrt_ratio(chain: ChainKind, tick: i32) -> Option<uint.U256> {
+    if tick < chain_min_tick(chain) || tick > chain_max_tick(chain) {
+        return .None
+    }
+    let .Some(raw) = raw_tick_to_sqrt_ratio(tick) else { return .None }
+    .Some(adjust_sqrt_ratio_precision(chain, raw))
+}
+
+priv const SQRT_TICK_SIZE: f64 = 1.00000049999987500006249996093752734372949220361326815796989439990616646
+priv const LN_SQRT_TICK_SIZE: f64 = 0.0000004999997500001666665416667666665833334047618452381523808941198229
+
+@inline
+pub fn approximate_sqrt_ratio_to_tick(sqrt_ratio: uint.U256) -> i32 {
+    let val = u256_to_float_base_x128(sqrt_ratio)
+    if val <= 0.0 {
+        return STARKNET_MIN_TICK
+    }
+    let approx = (val.ln() / LN_SQRT_TICK_SIZE).round()
+    approx.to_i32()
+}
+
+pub fn sqrt_ratio_to_tick(chain: ChainKind, sqrt_ratio: uint.U256) -> i32 {
+    let min_t = chain_min_tick(chain)
+    let max_t = chain_max_tick(chain)
+    let tick = approximate_sqrt_ratio_to_tick(sqrt_ratio)
+    if tick < min_t { tick = min_t }
+    if tick > max_t { tick = max_t }
+
+    while tick > min_t {
+        let .Some(r) = to_sqrt_ratio(chain, tick) else { break }
+        if r.le(sqrt_ratio) { break }
+        tick -= 1i32
+    }
+    while tick < max_t {
+        let .Some(r) = to_sqrt_ratio(chain, tick + 1i32) else { break }
+        if r.gt(sqrt_ratio) { break }
+        tick += 1i32
+    }
+    tick
+}
+
+@inline
+pub fn next_sqrt_ratio_from_amount0(
+    sqrt_ratio: uint.U256,
+    liquidity: uint.U128,
+    amount0: I128,
+) -> uint.U256 fails { MathError } {
+    if amount0.is_zero() {
+        return sqrt_ratio
+    }
+    if liquidity.is_zero() {
+        fail MathError.NoLiquidity
+    }
+    let numerator1 = uint.U256.from_halves(liquidity, uint.U128.ZERO)
+    if amount0.is_negative() {
+        let abs_val = amount0.checked_abs()?
+        let amount0_abs = uint.U256.from_u128(abs_val.raw)
+        let product = try { amount0_abs.checked_mul(sqrt_ratio)? } catch {
+            std.Overflow { .. } => fail MathError.Overflow,
+        }
+        let denominator = try { numerator1.checked_sub(product)? } catch {
+            std.Overflow { .. } => fail MathError.Overflow,
+        }
+        mul_u128_shl128_div(sqrt_ratio, liquidity, denominator, true)?
+    } else {
+        let amount0_u256 = uint.U256.from_u128(amount0.raw)
+        let denom_p1 = try { numerator1.div(sqrt_ratio)? } catch {
+            std.DivByZero { .. } => fail MathError.DenominatorZero,
+        }
+        let denom = try { denom_p1.checked_add(amount0_u256)? } catch {
+            std.Overflow { .. } => fail MathError.Overflow,
+        }
+        let (q, r) = try { numerator1.div_rem(denom)? } catch {
+            std.DivByZero { .. } => fail MathError.DenominatorZero,
+        }
+        if !r.is_zero() {
+            try { q.checked_add(uint.U256.ONE)? } catch {
+                std.Overflow { .. } => fail MathError.Overflow,
+            }
+        } else {
+            q
+        }
+    }
+}
+
+@inline
+pub fn next_sqrt_ratio_from_amount1(
+    sqrt_ratio: uint.U256,
+    liquidity: uint.U128,
+    amount1: I128,
+) -> uint.U256 fails { MathError } {
+    if amount1.is_zero() {
+        return sqrt_ratio
+    }
+    if liquidity.is_zero() {
+        fail MathError.NoLiquidity
+    }
+    let abs_val = amount1.checked_abs()?
+    let round_up = amount1.is_negative()
+    let num = uint.U256.from_halves(abs_val.raw, uint.U128.ZERO)
+    let den = uint.U256.from_u128(liquidity)
+    let (q, r) = try { num.div_rem(den)? } catch {
+        std.DivByZero { .. } => fail MathError.DenominatorZero,
+    }
+    let quotient = if round_up && !r.is_zero() {
+        try { q.checked_add(uint.U256.ONE)? } catch {
+            std.Overflow { .. } => fail MathError.Overflow,
+        }
+    } else {
+        q
+    }
+    if round_up {
+        try { sqrt_ratio.checked_sub(quotient)? } catch {
+            std.Overflow { .. } => fail MathError.Underflow,
+        }
+    } else {
+        try { sqrt_ratio.checked_add(quotient)? } catch {
+            std.Overflow { .. } => fail MathError.Overflow,
+        }
+    }
+}
+
+@inline
+pub fn amount0_delta(
+    sqrt_ratio_a: uint.U256,
+    sqrt_ratio_b: uint.U256,
+    liquidity: uint.U128,
+    round_up: bool,
+) -> uint.U128 fails { MathError } {
+    let (lower, upper) = if sqrt_ratio_a.lt(sqrt_ratio_b) {
+        (sqrt_ratio_a, sqrt_ratio_b)
+    } else {
+        (sqrt_ratio_b, sqrt_ratio_a)
+    }
+    if lower.is_zero() {
+        fail MathError.ZeroRatio
+    }
+    if liquidity.is_zero() || lower == upper {
+        return uint.U128.ZERO
+    }
+    let result_0 = mul_u128_shl128_div(
+        upper.wrapping_sub(lower),
+        liquidity,
+        upper,
+        round_up,
+    )?
+    let (result, remainder) = try { result_0.div_rem(lower)? } catch {
+        std.DivByZero { .. } => fail MathError.ZeroRatio,
+    }
+    let rounded = if round_up && !remainder.is_zero() {
+        try { result.checked_add(uint.U256.ONE)? } catch {
+            std.Overflow { .. } => fail MathError.Overflow,
+        }
+    } else {
+        result
+    }
+    try { rounded.to_u128_checked()? } catch {
+        std.Overflow { .. } => fail MathError.Overflow,
+    }
+}
+
+@cold
+priv fn amount1_delta_wide(
+    liquidity: uint.U128,
+    diff_hi: uint.U128,
+    lo_prod: uint.U256,
+    round_up: bool,
+) -> uint.U128 fails { MathError } {
+    let hi_prod = liquidity.mul_wide(diff_hi)
+    let sum_q = try { hi_prod.checked_add(uint.U256.from_u128(lo_prod.high_u128()))? } catch {
+        std.Overflow { .. } => fail MathError.Overflow,
+    }
+    let base_q = try { sum_q.to_u128_checked()? } catch {
+        std.Overflow { .. } => fail MathError.Overflow,
+    }
+    if round_up && !lo_prod.low_u128().is_zero() {
+        try { base_q.checked_add(uint.U128.ONE)? } catch {
+            std.Overflow { .. } => fail MathError.Overflow,
+        }
+    } else {
+        base_q
+    }
+}
+
+@inline
+pub fn amount1_delta(
+    sqrt_ratio_a: uint.U256,
+    sqrt_ratio_b: uint.U256,
+    liquidity: uint.U128,
+    round_up: bool,
+) -> uint.U128 fails { MathError } {
+    let (lower, upper) = if sqrt_ratio_a.lt(sqrt_ratio_b) {
+        (sqrt_ratio_a, sqrt_ratio_b)
+    } else {
+        (sqrt_ratio_b, sqrt_ratio_a)
+    }
+    if lower.is_zero() {
+        fail MathError.ZeroRatio
+    }
+    if liquidity.is_zero() || lower == upper {
+        return uint.U128.ZERO
+    }
+    let diff = upper.wrapping_sub(lower)
+    let diff_lo = diff.low_u128()
+    let diff_hi = diff.high_u128()
+    let lo_prod = liquidity.mul_wide(diff_lo)
+    if diff_hi.is_zero() {
+        let base_q = lo_prod.high_u128()
+        if round_up && !lo_prod.low_u128().is_zero() {
+            try { base_q.checked_add(uint.U128.ONE)? } catch {
+                std.Overflow { .. } => fail MathError.Overflow,
+            }
+        } else {
+            base_q
+        }
+    } else {
+        amount1_delta_wide(liquidity, diff_hi, lo_prod, round_up)?
+    }
+}
+
+@inline(always)
+pub fn is_price_increasing(amount: I128, is_token1: bool) -> bool {
+    amount.is_negative() != is_token1
+}
+
+@inline
+pub fn amount_before_fee(chain: ChainKind, after_fee: uint.U128, fee: uint.U128) -> Option<uint.U128> {
+    if fee.is_zero() {
+        return .Some(after_fee)
+    }
+    match chain {
+        .Evm => {
+            if fee.limbs[1u64] != 0u64 {
+                return .None
+            }
+            if after_fee.is_zero() {
+                return .Some(uint.U128.ZERO)
+            }
+            let denom64 = sub_wrap_u64(0u64, fee.limbs[0u64])
+            let numerator = uint.U256.from_limbs([0u64, after_fee.limbs[0u64], after_fee.limbs[1u64], 0u64])
+            let (q, r) = try { numerator.div_rem_u64(denom64)? } catch {
+                std.DivByZero { .. } => return .None,
+            }
+            let unrounded = try { q.to_u128_checked()? } catch {
+                std.Overflow { .. } => return .None,
+            }
+            if r == 0u64 {
+                .Some(unrounded)
+            } else {
+                try { .Some(unrounded.checked_add(uint.U128.ONE)?) } catch {
+                    std.Overflow { .. } => .None,
+                }
+            }
+        },
+        .Starknet => {
+            if after_fee.is_zero() {
+                return .Some(uint.U128.ZERO)
+            }
+            let denominator = STARKNET_FEE_DENOMINATOR.wrapping_sub(uint.U256.from_u128(fee))
+            let numerator = uint.U256.from_halves(after_fee, uint.U128.ZERO)
+            let (unrounded, r) = try { numerator.div_rem_u128(denominator.low_u128())? } catch {
+                std.DivByZero { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            if r.is_zero() {
+                .Some(unrounded)
+            } else {
+                try { .Some(unrounded.checked_add(uint.U128.ONE)?) } catch {
+                    std.Overflow { .. } => .None,
+                }
+            }
+        },
+    }
+}
+
+@inline
+pub fn compute_fee(chain: ChainKind, amount: uint.U128, fee: uint.U128) -> uint.U128 {
+    if fee.is_zero() || amount.is_zero() {
+        return uint.U128.ZERO
+    }
+    let num = amount.mul_wide(fee)
+    match chain {
+        .Evm => {
+            let unrounded = uint.U128.from_limbs([num.limbs[1u64], num.limbs[2u64]])
+            if num.limbs[0u64] != 0u64 {
+                unrounded.wrapping_add(uint.U128.ONE)
+            } else {
+                unrounded
+            }
+        },
+        .Starknet => {
+            let unrounded = num.high_u128()
+            if !num.low_u128().is_zero() {
+                unrounded.wrapping_add(uint.U128.ONE)
+            } else {
+                unrounded
+            }
+        },
+    }
+}
+
+@cold
+priv fn compute_step_hit_limit(
+    chain: ChainKind,
+    sqrt_ratio: uint.U256,
+    liquidity: uint.U128,
+    sqrt_ratio_limit: uint.U256,
+    amount_negative: bool,
+    is_token1: bool,
+    fee: uint.U128,
+) -> SwapResult fails { MathError } {
+    let (specified_delta, calculated_delta) = if is_token1 {
+        (
+            amount1_delta(sqrt_ratio_limit, sqrt_ratio, liquidity, !amount_negative)?,
+            amount0_delta(sqrt_ratio_limit, sqrt_ratio, liquidity, amount_negative)?,
+        )
+    } else {
+        (
+            amount0_delta(sqrt_ratio_limit, sqrt_ratio, liquidity, !amount_negative)?,
+            amount1_delta(sqrt_ratio_limit, sqrt_ratio, liquidity, amount_negative)?,
+        )
+    }
+
+    if amount_negative {
+        let .Some(before_fee) = amount_before_fee(chain, calculated_delta, fee) else {
+            fail MathError.AmountBeforeFeeOverflow
+        }
+        let consumed = I128.from_sign_mag(true, specified_delta)?
+        SwapResult {
+            consumed_amount: consumed,
+            calculated_amount: before_fee,
+            sqrt_ratio_next: sqrt_ratio_limit,
+            fee_amount: before_fee.wrapping_sub(calculated_delta),
+        }
+    } else {
+        let .Some(before_fee) = amount_before_fee(chain, specified_delta, fee) else {
+            fail MathError.AmountBeforeFeeOverflow
+        }
+        let consumed = I128.try_from_u128(before_fee)?
+        SwapResult {
+            consumed_amount: consumed,
+            calculated_amount: calculated_delta,
+            sqrt_ratio_next: sqrt_ratio_limit,
+            fee_amount: before_fee.wrapping_sub(specified_delta),
+        }
+    }
+}
+
+pub fn compute_step(
+    chain: ChainKind,
+    sqrt_ratio: uint.U256,
+    liquidity: uint.U128,
+    sqrt_ratio_limit: uint.U256,
+    amount: I128,
+    is_token1: bool,
+    fee: uint.U128,
+) -> SwapResult fails { MathError } {
+    if amount.is_zero() || sqrt_ratio == sqrt_ratio_limit {
+        return SwapResult {
+            consumed_amount: I128.ZERO,
+            calculated_amount: uint.U128.ZERO,
+            sqrt_ratio_next: sqrt_ratio,
+            fee_amount: uint.U128.ZERO,
+        }
+    }
+    let increasing = is_price_increasing(amount, is_token1)
+    if sqrt_ratio_limit.lt(sqrt_ratio) == increasing {
+        fail MathError.WrongDirection
+    }
+    if liquidity.is_zero() {
+        return SwapResult {
+            consumed_amount: I128.ZERO,
+            calculated_amount: uint.U128.ZERO,
+            sqrt_ratio_next: sqrt_ratio_limit,
+            fee_amount: uint.U128.ZERO,
+        }
+    }
+    let amount_negative = amount.is_negative()
+    let amount_abs = amount.unsigned_abs()
+    let exact_input_fee_amount = if amount_negative {
+        uint.U128.ZERO
+    } else {
+        compute_fee(chain, amount_abs, fee)
+    }
+    let price_impact_amount = if amount_negative {
+        amount
+    } else {
+        let fee_i128 = I128.try_from_u128(exact_input_fee_amount)?
+        amount.checked_sub(fee_i128)?
+    }
+
+    let next_res = if is_token1 {
+        try next_sqrt_ratio_from_amount1(sqrt_ratio, liquidity, price_impact_amount)
+    } else {
+        try next_sqrt_ratio_from_amount0(sqrt_ratio, liquidity, price_impact_amount)
+    }
+
+    if next_res is .Ok(raw_next) {
+        let sqrt_ratio_next = round_sqrt_ratio(chain, raw_next, !is_token1)
+        if sqrt_ratio_next.le(sqrt_ratio_limit) == increasing {
+            if sqrt_ratio_next == sqrt_ratio {
+                return SwapResult {
+                    consumed_amount: amount,
+                    calculated_amount: uint.U128.ZERO,
+                    sqrt_ratio_next: sqrt_ratio,
+                    fee_amount: amount_abs,
+                }
+            }
+            let calculated_excluding_fee = if is_token1 {
+                amount0_delta(sqrt_ratio_next, sqrt_ratio, liquidity, amount_negative)?
+            } else {
+                amount1_delta(sqrt_ratio_next, sqrt_ratio, liquidity, amount_negative)?
+            }
+            if amount_negative {
+                let .Some(including_fee) = amount_before_fee(chain, calculated_excluding_fee, fee) else {
+                    fail MathError.AmountBeforeFeeOverflow
+                }
+                return SwapResult {
+                    consumed_amount: amount,
+                    calculated_amount: including_fee,
+                    sqrt_ratio_next,
+                    fee_amount: including_fee.wrapping_sub(calculated_excluding_fee),
+                }
+            } else {
+                return SwapResult {
+                    consumed_amount: amount,
+                    calculated_amount: calculated_excluding_fee,
+                    sqrt_ratio_next,
+                    fee_amount: exact_input_fee_amount,
+                }
+            }
+        }
+    }
+
+    compute_step_hit_limit(chain, sqrt_ratio, liquidity, sqrt_ratio_limit, amount_negative, is_token1, fee)?
+}

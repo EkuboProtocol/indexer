@@ -1,0 +1,690 @@
+/// Comprehensive unit test suite for `pkg_price_monitor`, porting behavioral
+/// assertions from all 14 TypeScript test files in `src/price-sync/` and `scripts/`.
+namespace pkg_price_monitor
+
+priv fn make_base_env() -> pkg_types.EnvMap {
+    let e = pkg_types.EnvMap.empty()
+    e.set("PG_CONNECTION_STRING", "postgresql://user@localhost:5432/indexer")
+    e
+}
+
+// ---------------------------------------------------------------------------
+// Config tests (`src/price-sync/config.test.ts`)
+// ---------------------------------------------------------------------------
+
+test "price sync config empty env uses documented defaults" {
+    let cfg = load_price_sync_config(make_base_env())?
+    assert cfg.default_interval_ms == 60_000i64
+    assert cfg.coingecko_interval_ms == 0i64
+    assert cfg.coingecko_native_interval_ms == 0i64
+    assert cfg.chainlink_interval_ms == 0i64
+    assert cfg.chainlink_config.is_empty()
+    assert cfg.chainlink_catalog_refresh_interval_ms == 3_600_000i64
+    assert cfg.coingecko_api_key is .None
+    assert cfg.coingecko_base_url == "https://pro-api.coingecko.com/api/v3"
+    assert cfg.quoter_base_url == "https://prod-api-quoter.ekubo.org"
+    assert cfg.sushiswap_base_url == "https://api.sushi.com/price/v1"
+    assert cfg.quoter_min_time_ms == 1_000i64
+    assert cfg.monitor_report_url is .None
+    assert cfg.monitor_report_token is .None
+}
+
+test "price sync config converts seconds and inherits native interval" {
+    let e = make_base_env()
+    e.set("TOKEN_PRICE_SYNC_INTERVAL_MS", "30000")
+    e.set("COINGECKO_TOKEN_PRICE_SYNC_INTERVAL_SECONDS", "3600")
+    e.set("CHAINLINK_TOKEN_PRICE_SYNC_INTERVAL_SECONDS", "45")
+    e.set("MAX_QUOTER_REQUESTS_PER_MINUTE", "120")
+    e.set("EKUBO_QUOTER_URL", "https://quoter.example///")
+    e.set("COINGECKO_BASE_URL", "http://127.0.0.1:9001/cg/")
+    e.set("SUSHISWAP_API_BASE_URL", "http://127.0.0.1:9001/sushi///")
+    let cfg = load_price_sync_config(e)?
+    assert cfg.default_interval_ms == 30_000i64
+    assert cfg.coingecko_interval_ms == 3_600_000i64
+    assert cfg.coingecko_native_interval_ms == 3_600_000i64
+    assert cfg.chainlink_interval_ms == 45_000i64
+    assert cfg.quoter_min_time_ms == 500i64
+    assert cfg.quoter_base_url == "https://quoter.example"
+    assert cfg.coingecko_base_url == "http://127.0.0.1:9001/cg"
+    assert cfg.sushiswap_base_url == "http://127.0.0.1:9001/sushi"
+
+    e.set("COINGECKO_NATIVE_PRICE_SYNC_INTERVAL_SECONDS", "900")
+    let split = load_price_sync_config(e)?
+    assert split.coingecko_native_interval_ms == 900_000i64
+}
+
+test "price sync config zero catalog refresh disables without crashing" {
+    let e = make_base_env()
+    e.set("CHAINLINK_FEED_CATALOG_REFRESH_INTERVAL_SECONDS", "0")
+    let cfg = load_price_sync_config(e)?
+    assert cfg.chainlink_catalog_refresh_interval_ms == CATALOG_REFRESH_DISABLED_MS
+}
+
+test "price sync config treats empty api key as absent" {
+    let e = make_base_env()
+    e.set("COINGECKO_API_KEY", "")
+    assert (load_price_sync_config(e)?).coingecko_api_key is .None
+    e.set("COINGECKO_API_KEY", "k")
+    assert (load_price_sync_config(e)?).coingecko_api_key == .Some("k")
+}
+
+test "price sync config rejects invalid startup settings" {
+    let e1 = make_base_env()
+    e1.set("COINGECKO_NATIVE_PRICE_SYNC_INTERVAL_SECONDS", "-1")
+    let r1 = try { let _ = load_price_sync_config(e1)?; false } catch { _e => true }
+    assert r1
+
+    let e2 = make_base_env()
+    e2.set("TOKEN_PRICE_SYNC_INTERVAL_MS", "0")
+    let r2 = try { let _ = load_price_sync_config(e2)?; false } catch { _e => true }
+    assert r2
+
+    let e3 = make_base_env()
+    e3.set("MAX_QUOTER_REQUESTS_PER_MINUTE", "0")
+    let r3 = try { let _ = load_price_sync_config(e3)?; false } catch { _e => true }
+    assert r3
+
+    let e4 = make_base_env()
+    e4.set("CHAINLINK_TOKEN_PRICE_CONFIG", "{not json")
+    let r4 = try { let _ = load_price_sync_config(e4)?; false } catch { _e => true }
+    assert r4
+
+    let r5 = try { let _ = load_price_sync_config(pkg_types.EnvMap.empty())?; false } catch { _e => true }
+    assert r5
+}
+
+// ---------------------------------------------------------------------------
+// Job validation tests (`validatePriceSyncJobs.test.ts` + `jobs.test.ts`)
+// ---------------------------------------------------------------------------
+
+test "price sync job id and validation rules match typescript" {
+    assert price_sync_job_id([4663i64], "cg1") == "4663:cg1"
+    assert price_sync_job_id([1i64, 8453i64], "cgn") == "1+8453:cgn"
+
+    let valid: [PriceSyncJobMeta; 4] = [
+        PriceSyncJobMeta { chain_ids: [1i64], source: "cg1", interval_ms: 1000i64 },
+        PriceSyncJobMeta { chain_ids: [4663i64], source: "cg1", interval_ms: 1000i64 },
+        PriceSyncJobMeta { chain_ids: [4663i64], source: "ss1", interval_ms: 1000i64 },
+        PriceSyncJobMeta { chain_ids: [1i64, 4663i64], source: "cgn", interval_ms: 1000i64 },
+    ]
+    validate_price_sync_jobs(valid)?
+
+    // Duplicate chain+source
+    let dup: [PriceSyncJobMeta; 2] = [
+        PriceSyncJobMeta { chain_ids: [1i64, 8453i64], source: "cgn", interval_ms: 1000i64 },
+        PriceSyncJobMeta { chain_ids: [8453i64], source: "cgn", interval_ms: 1000i64 },
+    ]
+    assert try { validate_price_sync_jobs(dup)?; false } catch { _e => true }
+
+    // Repeated chain in single job
+    let rep: [PriceSyncJobMeta; 1] = [
+        PriceSyncJobMeta { chain_ids: [1i64, 1i64], source: "cgn", interval_ms: 1000i64 },
+    ]
+    assert try { validate_price_sync_jobs(rep)?; false } catch { _e => true }
+
+    // Empty chains
+    let emp: [PriceSyncJobMeta; 1] = [
+        PriceSyncJobMeta { chain_ids: [], source: "cgn", interval_ms: 1000i64 },
+    ]
+    assert try { validate_price_sync_jobs(emp)?; false } catch { _e => true }
+
+    // Full registry from jobs.ts passes validation
+    let cfg = load_price_sync_config(make_base_env())?
+    let metas = create_price_sync_job_metas(cfg)
+    validate_price_sync_jobs(metas)?
+}
+
+// ---------------------------------------------------------------------------
+// LaunchSpacer & firstLaunchDelayMs tests
+// ---------------------------------------------------------------------------
+
+test "launch spacer spaces concurrent callers and skips wait after idle" {
+    let sp = LaunchSpacer.new(1_000i64)
+    defer sp.release()
+    assert sp.reserve_slot(0i64) == 0i64
+    assert sp.reserve_slot(0i64) == 1_000i64
+    assert sp.reserve_slot(0i64) == 2_000i64
+    assert sp.reserve_slot(30_000i64) == 0i64
+}
+
+test "first launch delay never waits longer than one interval" {
+    assert first_launch_delay_ms(.None, 1_000i64, 60_000i64) == 0i64
+    assert first_launch_delay_ms(.Some(0i64), 1_000i64, 60_000i64) == 59_000i64
+    assert first_launch_delay_ms(.Some(0i64), 60_000i64, 60_000i64) == 0i64
+    assert first_launch_delay_ms(.Some(0i64), 120_000i64, 60_000i64) == 0i64
+    assert first_launch_delay_ms(.Some(1_000_000i64), 0i64, 60_000i64) == 60_000i64
+}
+
+// ---------------------------------------------------------------------------
+// Persistence & validity tests (`persistPriceUpdates.test.ts`)
+// ---------------------------------------------------------------------------
+
+test "price validity and row validation match typescript" {
+    assert default_price_validity_ms(60_000i64) == 180_000i64
+    assert default_price_validity_ms(300_000i64) == 900_000i64
+    assert default_price_validity_ms(1_000i64) == 60_000i64
+
+    let ts = utc_ms(2026i64, 9i64, 4i64, 12i64, 0i64, 0i64)
+    let usdc = parse_token_address_u256("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48") ?? uint.U256.ZERO
+    let row = to_price_row("tst", PriceUpdate { chain_id: 1i64, token_address: usdc, timestamp_ms: ts, usd_price: 3_000.0 }, 60_000i64)?
+    assert row.chain_id == 1i64
+    assert row.source == "tst"
+    assert row.timestamp_iso == "2026-09-04T12:00:00.000Z"
+    assert row.valid_until_iso == "2026-09-04T12:01:00.000Z"
+
+    // Custom validity horizon wins
+    let row2 = to_price_row("tst", PriceUpdate { chain_id: 1i64, token_address: usdc, timestamp_ms: ts, usd_price: 1.0, valid_until_ms: .Some(ts + 86_400_000i64) }, 60_000i64)?
+    assert row2.valid_until_iso == "2026-09-05T12:00:00.000Z"
+
+    // Invalid prices/horizons rejected
+    assert try { let _ = to_price_row("tst", PriceUpdate { chain_id: 1i64, token_address: usdc, timestamp_ms: ts, usd_price: 0.0 }, 60_000i64)?; false } catch { _e => true }
+    assert try { let _ = to_price_row("tst", PriceUpdate { chain_id: 1i64, token_address: usdc, timestamp_ms: ts, usd_price: -1.0 }, 60_000i64)?; false } catch { _e => true }
+    assert try { let _ = to_price_row("tst", PriceUpdate { chain_id: 1i64, token_address: usdc, timestamp_ms: ts, usd_price: 1.0, valid_until_ms: .Some(ts) }, 60_000i64)?; false } catch { _e => true }
+}
+
+// ---------------------------------------------------------------------------
+// Quota report & quota gate tests (`quotaReport.test.ts` + `coingeckoQuotaRules.test.ts`)
+// ---------------------------------------------------------------------------
+
+test "quota report assesses healthy, low, exhausted, and pace verdicts" {
+    let mid = utc_ms(2026i64, 12i64, 15i64, 0i64, 0i64, 0i64)
+    let limit = 100_000.0
+    let ok_v = assess_credits(CreditReading { limit: .Some(limit), used: .Some(40_000.0), remaining: .Some(60_000.0) }, true, mid)
+    assert !ok_v.exhausted && !ok_v.low && !ok_v.pace
+
+    let low_v = assess_credits(CreditReading { limit: .Some(limit), used: .Some(95_100.0), remaining: .Some(4_900.0) }, true, utc_ms(2026i64, 12i64, 30i64, 0i64, 0i64, 0i64))
+    assert low_v.low && !low_v.exhausted
+
+    let exh_gate = assess_credits(CreditReading { limit: .Some(limit), used: .Some(1_000.0), remaining: .Some(99_000.0) }, false, mid)
+    assert exh_gate.exhausted
+
+    let exh_zero = assess_credits(CreditReading { limit: .Some(limit), used: .Some(limit), remaining: .Some(0.0) }, true, mid)
+    assert exh_zero.exhausted
+
+    // Pace: 14/31 days gone -> 50k projects ~111% (true), 40k projects ~89% (false)
+    let pace_hi = assess_credits(CreditReading { limit: .Some(limit), used: .Some(50_000.0), remaining: .Some(50_000.0) }, true, mid)
+    assert pace_hi.pace
+    // Grace period on day 2 suppresses pace
+    let pace_grace = assess_credits(CreditReading { limit: .Some(limit), used: .Some(10_000.0), remaining: .Some(90_000.0) }, true, utc_ms(2026i64, 12i64, 2i64, 0i64, 0i64, 0i64))
+    assert !pace_grace.pace
+
+    // Trip preserves previous low and pace
+    let rep = QuotaReporter.new(.Some("https://monitor.test/report"), .Some("tok"))
+    defer rep.release()
+    let b1 = rep.record_credits(CreditReading { limit: .Some(limit), used: .Some(96_000.0), remaining: .Some(4_000.0) }, true, mid)
+    assert b1 is .Some(QuotaReportBody { kind: "coingecko-quota", ok: false, exhausted: false, low: true, pace: true })
+    let b2 = rep.record_exhausted()
+    assert b2 is .Some(QuotaReportBody { kind: "coingecko-quota", ok: false, exhausted: true, low: true, pace: true })
+    if b2 is .Some(body) {
+        assert encode_quota_report_json(body) == "{\"kind\":\"coingecko-quota\",\"ok\":false,\"exhausted\":true,\"low\":true,\"pace\":true}"
+    }
+
+    // Monthly quota error detection
+    assert is_monthly_quota_error_msg("429 Too Many Requests: {\"status\":{\"error_code\":10006}}")
+    assert is_monthly_quota_error_msg("429: {\"error_code\" : 10006 }")
+    assert !is_monthly_quota_error_msg("500: {\"error_code\":10006}")
+    assert !is_monthly_quota_error_msg("429: {\"error_code\":10007}")
+
+    // Gate trips once until reopened
+    let no_rep: Option<QuotaReporter> = .None
+    let gate = CoinGeckoQuotaGate.new(60_000i64, move no_rep)
+    let o1 = gate.is_open_at(1_000i64)
+    let t1 = gate.trip_at(1_000i64)
+    let t2 = gate.trip_at(2_000i64)
+    let o2 = gate.is_open_at(50_000i64)
+    let o3 = gate.is_open_at(61_000i64)
+    let t3 = gate.trip_at(70_000i64)
+    let r1 = gate.reopen_at(71_000i64)
+    let o4 = gate.is_open_at(71_000i64)
+    gate.release()
+    assert o1 && t1 && !t2 && !o2 && o3 && t3 && r1 && o4
+}
+
+test "quota log rules detect exhaustion, recovery, and stale suppression" {
+    let logs = "svc 2026-12-10T10:00:00Z COINGECKO_QUOTA_EXHAUSTED monthly credit limit reached\nsvc 2026-12-10T11:00:00Z COINGECKO_CREDITS_CHECK_FAILED 429: {\"error_code\":10006}\nsvc 2026-12-10T12:00:00Z COINGECKO_CREDITS_CHECK_FAILED 429: {\"error_code\":10006}"
+    let parsed = parse_quota_log_lines(logs)
+    assert parsed.len() == 3u64
+    let (findings, st) = evaluate_quota_log_rules(parsed, QuotaMonitorState {}, utc_ms(2026i64, 12i64, 10i64, 12i64, 5i64, 0i64), 5.0, 9_000_000i64)
+    assert findings.len() == 1u64
+    assert findings[0u64].kind == "quota_exhausted"
+    // Re-evaluating same trip does not duplicate alert
+    let (findings2, _st2) = evaluate_quota_log_rules(parsed, st, utc_ms(2026i64, 12i64, 10i64, 12i64, 10i64, 0i64), 5.0, 9_000_000i64)
+    assert findings2.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// SushiSwap tests (`sushiswap.test.ts`)
+// ---------------------------------------------------------------------------
+
+test "sushiswap native alias rekeys sentinel and falls back to wrapped native" {
+    let sentinel = parse_token_address_u256("0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee") ?? uint.U256.ONE
+    let usdc = parse_token_address_u256("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48") ?? uint.U256.ONE
+    let wxdai = parse_token_address_u256("0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d") ?? uint.U256.ONE
+
+    let r1 = sushiswap_with_native_alias([(sentinel, 3_000.0), (usdc, 1.0)], .None)
+    assert r1.len() == 2u64
+    assert r1[1u64] == (uint.U256.ZERO, 3_000.0)
+
+    let r2 = sushiswap_with_native_alias([(wxdai, 0.9995), (usdc, 1.0)], .Some(wxdai))
+    assert r2.len() == 3u64
+    assert r2[2u64] == (uint.U256.ZERO, 0.9995)
+
+    let r3 = sushiswap_with_native_alias([(sentinel, 1.001), (wxdai, 0.9995)], .Some(wxdai))
+    assert r3.len() == 2u64
+    assert r3[1u64] == (uint.U256.ZERO, 1.001)
+
+    let r4 = sushiswap_with_native_alias([(wxdai, 0.9995)], .None)
+    assert r4.len() == 1u64
+    assert r4[0u64].0 == wxdai
+}
+
+// ---------------------------------------------------------------------------
+// Ekubo Quoter math test
+// ---------------------------------------------------------------------------
+
+test "quoter price calculation handles price impact cap and decimals" {
+    // 1000 USDC out for 0.5 ETH (5e17 wei), 1% impact -> (1000 / 0.5) * 1.01 = 2020
+    let p = price_from_quote("-500000000000000000", .Some(0.01), 18i32, 1000u64, 0.2)
+    assert p is .Some(_)
+    if p is .Some(val) {
+        assert val > 2019.9 && val < 2020.1
+    }
+    // Impact >= max_impact rejected
+    assert price_from_quote("-500000000000000000", .Some(0.25), 18i32, 1000u64, 0.2) is .None
+    // Robinhood 0.5 cap allows 0.25
+    assert price_from_quote("-500000000000000000", .Some(0.25), 18i32, 1000u64, 0.5) is .Some(_)
+    // Missing price impact defaults to Infinity -> rejected
+    assert price_from_quote("-500000000000000000", .None, 18i32, 1000u64, 0.2) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Chainlink tests (`chainlink.test.ts` + `chainlinkFeeds.test.ts`)
+// ---------------------------------------------------------------------------
+
+test "chainlink config parsing, heartbeat max age, and reference agreement" {
+    let raw = "{\"10\":{\"rpcUrls\":[\"https://rpc.example\"],\"catalogUrl\":\"https://catalog.example/feeds.json\",\"excludeTokens\":[\"0xcef8a7008310a15b1b1489d88b0e6fe51329b05a\"]}}"
+    let cfgs = parse_chainlink_price_config(raw)?
+    assert cfgs.len() == 1u64
+    assert cfgs[0u64].chain_id == 10i64
+    assert cfgs[0u64].exclude_tokens.len() == 1u64
+    assert cfgs[0u64].exclude_tokens[0u64].to_checksum() == "0xCEf8A7008310A15b1B1489D88b0E6fe51329b05a"
+
+    assert chainlink_feed_max_age_seconds(1200i64) == 2400i64
+    assert chainlink_feed_max_age_seconds(86400i64) == 5i64 * 24i64 * 60i64 * 60i64
+    assert chainlink_feed_max_age_seconds(4i64 * 24i64 * 60i64 * 60i64) == 8i64 * 24i64 * 60i64 * 60i64
+
+    assert !agrees_with_reference_prices(0.1344, [0.000025, 0.000025])
+    assert agrees_with_reference_prices(85_228.0, [85_191.0, 85_020.0])
+    assert agrees_with_reference_prices(85_760.0, [60_000.0, 84_944.0])
+    assert agrees_with_reference_prices(8.12, [])
+}
+
+test "chainlink discovery ranks feeds and rejects unsafe entries" {
+    let tok = abi.Address20.with_last_byte(1u8)
+    let f1 = abi.Address20.with_last_byte(2u8)
+    let f2 = abi.Address20.with_last_byte(5u8)
+    let catalog = "["
+    catalog.push("{\"proxyAddress\":\"${f1.to_hex_lower()}\",\"heartbeat\":1200,\"path\":\"eth-usd\",\"feedCategory\":\"low\",\"docs\":{\"baseAsset\":\"ETH\",\"quoteAsset\":\"USD\",\"deliveryChannelCode\":\"DF\",\"productType\":\"Price\",\"productTypeCode\":\"RefPrice\"}},")
+    catalog.push("{\"proxyAddress\":\"${f2.to_hex_lower()}\",\"secondaryProxyAddress\":\"0x0000000000000000000000000000000000000006\",\"heartbeat\":1200,\"path\":\"eth-usd-svr\",\"feedCategory\":\"low\",\"docs\":{\"baseAsset\":\"ETH\",\"quoteAsset\":\"USD\",\"deliveryChannelCode\":\"DF\",\"productType\":\"Price\",\"productTypeCode\":\"RefPrice\"}},")
+    catalog.push("{\"proxyAddress\":\"${f2.to_hex_lower()}\",\"heartbeat\":1200,\"path\":\"krw-usd\",\"docs\":{\"baseAsset\":\"KRW\",\"quoteAsset\":\"USD\",\"deliveryChannelCode\":\"DF\",\"productType\":\"Price\",\"productTypeCode\":\"RefPrice\",\"assetClass\":\"Fiat\"}},")
+    catalog.push("{\"proxyAddress\":\"${f2.to_hex_lower()}\",\"heartbeat\":10000000,\"path\":\"eth-usd\",\"docs\":{\"baseAsset\":\"ETH\",\"quoteAsset\":\"USD\",\"deliveryChannelCode\":\"DF\",\"productType\":\"Price\",\"productTypeCode\":\"RefPrice\"}},")
+    catalog.push("{\"proxyAddress\":\"${f2.to_hex_lower()}\",\"heartbeat\":3600,\"path\":\"weeth-usd\",\"docs\":{\"baseAsset\":\"weETH\",\"quoteAsset\":\"USD\",\"deliveryChannelCode\":\"DF\",\"productType\":\"Price\",\"productTypeCode\":\"RefPrice\",\"clicProductName\":\"weETH/USD-ExRate-DF-Optimism-001\",\"underlyingAsset\":\"ETH\"}}")
+    catalog.push("]")
+    let tokens: [ChainlinkToken; 3] = [
+        ChainlinkToken { address: tok, symbol: "ETH" },
+        ChainlinkToken { address: abi.Address20.with_last_byte(3u8), symbol: "KRW" },
+        ChainlinkToken { address: abi.Address20.with_last_byte(4u8), symbol: "WEETH" },
+    ]
+    let disc = discover_chainlink_feeds_detailed(catalog, tokens)?
+    assert disc.feeds.len() == 1u64
+    assert disc.feeds[0u64].token_address == tok
+    assert disc.feeds[0u64].feed_address == f1
+    assert disc.feeds[0u64].max_age_seconds == 2400i64
+}
+
+test "chainlink round tracker and feed price validation" {
+    let tok = abi.Address20.with_last_byte(1u8)
+    let feed = ChainlinkFeedConfig { token_address: tok, feed_address: abi.Address20.with_last_byte(2u8), max_age_seconds: 3600i64 }
+    let rd = ChainlinkRoundData {
+        round_id: uint.U256.from_u64(10u64),
+        answer: abi.I256.from_i64(123_456_789i64),
+        started_at: uint.U256.ZERO,
+        updated_at: uint.U256.from_u64(9_900u64),
+        answered_in_round: uint.U256.from_u64(10u64),
+    }
+    let obs = parse_chainlink_feed_price(8u32, rd, feed, 10_000i64)?
+    assert obs.usd_price > 1.23456 && obs.usd_price < 1.23457
+    assert obs.timestamp_ms == 9_900_000i64
+
+    // Stale rejected
+    assert try { let _ = parse_chainlink_feed_price(8u32, rd, feed, 15_000i64)?; false } catch { _e => true }
+
+    // Round tracker deduplicates unchanged round
+    let tr = ChainlinkRoundTracker.new()
+    assert tr.should_report(1i64, tok, 9_900_000i64)
+    assert !tr.should_report(1i64, tok, 9_900_000i64)
+    assert tr.should_report(8453i64, tok, 9_900_000i64)
+    assert tr.should_report(1i64, tok, 9_900_001i64)
+
+    // Multicall3 aggregate3 encodes selector 0x82ad56cb
+    let calls: [Multicall3Call; 1] = [
+        Multicall3Call { target: tok, allow_failure: true, call_data: [0x31u8, 0x3cu8, 0xe5u8, 0x67u8] },
+    ]
+    let enc = encode_multicall3_aggregate3(calls)
+    assert enc[0u64] == 0x82u8 && enc[1u64] == 0xadu8 && enc[2u64] == 0x56u8 && enc[3u64] == 0xcbu8
+}
+
+// ---------------------------------------------------------------------------
+// CoinGecko tests (`coingecko.test.ts`)
+// ---------------------------------------------------------------------------
+
+test "coingecko fresh token update, batching, and native mappings" {
+    let now_ms = 1_000_000_000i64
+    let age_ms = 24i64 * 60i64 * 60i64 * 1_000i64
+    let obs_sec = (now_ms - age_ms + 1_000i64) / 1_000i64
+    let u = coingecko_to_fresh_token_update(4663i64, uint.U256.ONE, .Some(0.52), .Some(obs_sec), now_ms, 60_000i64)
+    assert u is .Some(_)
+    if u is .Some(upd) {
+        assert upd.timestamp_ms == obs_sec * 1_000i64
+        assert upd.valid_until_ms == .Some(now_ms + 1_000i64)
+    }
+    // Missing timestamp rejected
+    assert coingecko_to_fresh_token_update(4663i64, uint.U256.ONE, .Some(1.0), .None, now_ms, 60_000i64) is .None
+    // Future timestamp rejected
+    assert coingecko_to_fresh_token_update(4663i64, uint.U256.ONE, .Some(1.0), .Some(now_ms / 1_000i64 + 60i64), now_ms, 60_000i64) is .None
+
+    // 105 addresses -> 2 batches (100, 5)
+    let many: Vec<str> = []
+    for i in 0u64..105u64 { many.push("0x${i}") }
+    let bs = coingecko_batches(many)
+    assert bs.len() == 2u64
+    assert bs[0u64].len() == 100u64
+    assert bs[1u64].len() == 5u64
+
+    // Starknet 64-hex padding
+    let padded = to_padded_hex_address(uint.U256.from_u64(0xabcdu64), 64u64)
+    assert padded.len() == 66u64
+    assert padded.ends_with("abcd")
+
+    // Mirrors & native mappings
+    assert default_native_mirror_to_chains().len() == 3u64
+    assert default_bridge_mirror_chains().len() == 15u64
+    assert default_coingecko_native_mappings().len() == 6u64
+}
+
+// ---------------------------------------------------------------------------
+// Head-lag rules tests (`scripts/headLagRules.test.ts`)
+// ---------------------------------------------------------------------------
+
+test "head lag rules parse, sustain, recover, and evaluate failures" {
+    let chains = parse_head_lag_chains("1=eth,130=unichain,4663=rhc:600,999=retired:off")?
+    assert chains.len() == 4u64
+    assert try { let _ = parse_head_lag_chains("eth")?; false } catch { _e => true }
+
+    let cfg = HeadLagConfig {
+        chains: move chains,
+        default_threshold_seconds: 300i64,
+        sustain_checks: 2i64,
+        realert_ms: 60i64 * 60_000i64,
+    }
+    let healthy: [CursorRow; 3] = [
+        CursorRow { chain_id: "1", head_block_number: .Some("100"), lag_seconds: .Some(12.0), updated_seconds_ago: 12.0 },
+        CursorRow { chain_id: "130", head_block_number: .Some("100"), lag_seconds: .Some(3.0), updated_seconds_ago: 3.0 },
+        CursorRow { chain_id: "4663", head_block_number: .Some("100"), lag_seconds: .Some(1.0), updated_seconds_ago: 1.0 },
+    ]
+    let (res1, f1, st1) = evaluate_head_lag(healthy, cfg, HeadLagState.empty(), 0i64)
+    assert f1.is_empty()
+    assert res1.len() == 3u64
+
+    // Missing cursor row treated as stale; 2 consecutive breaches trigger finding
+    let missing: [CursorRow; 2] = [
+        CursorRow { chain_id: "1", head_block_number: .Some("100"), lag_seconds: .Some(12.0), updated_seconds_ago: 12.0 },
+        CursorRow { chain_id: "4663", head_block_number: .Some("100"), lag_seconds: .Some(500.0), updated_seconds_ago: 500.0 },
+    ]
+    let (_r2, f2, st2) = evaluate_head_lag(missing, cfg, st1, 60_000i64)
+    assert f2.is_empty()
+    let (r3, f3, st3) = evaluate_head_lag(missing, cfg, st2, 120_000i64)
+    assert f3.len() == 1u64
+    let desc = describe_head_lag_finding(f3[0u64])
+    assert desc.contains("no indexer_cursor row")
+    let rep_json = encode_head_lag_report_json(build_head_lag_report(r3, 2i64))
+    assert rep_json == "{\"kind\":\"head-lag\",\"ok\":true,\"chains\":[\"eth\",\"unichain\",\"rhc\"],\"lagging\":[\"unichain\"]}"
+
+    // Failure alerting after 2 consecutive checks
+    let (ff1, fst1) = evaluate_head_lag_failure("conn refused", cfg, st3, 180_000i64)
+    assert ff1.is_empty()
+    let (ff2, _fst2) = evaluate_head_lag_failure("conn refused", cfg, fst1, 240_000i64)
+    assert ff2.len() == 1u64
+    assert encode_head_lag_report_json(HeadLagReport.ReadFailed) == "{\"kind\":\"head-lag\",\"ok\":false,\"error\":\"read_failed\"}"
+}
+
+// ---------------------------------------------------------------------------
+// Event-gap rules tests (`scripts/eventGapRules.test.ts` + `productionMonitorRules.ts`)
+// ---------------------------------------------------------------------------
+
+test "event gap parsing, redaction, elision, and comparison" {
+    let gcs = parse_gap_chains("starknet/mainnet=https://sn.example/k,bsc-mainnet=https://bsc.example/k|5000")?
+    assert gcs.len() == 2u64
+    assert gcs[0u64].network_type == "starknet"
+    assert gcs[0u64].network == "mainnet"
+    assert gcs[0u64].label == "starknet/mainnet"
+    assert gcs[1u64].network_type == "evm"
+    assert gcs[1u64].max_range == .Some(5000i64)
+
+    let evm_key = "FakeProviderKey0123456789abcdef"
+    let pg_pw = "FakePgPassword0123"
+    let evm_url = "https://rpc.provider.example/fake-provider/${evm_key}"
+    let pg_url = "postgresql://monitor:${pg_pw}@db.example:25060/indexer?sslmode=require"
+    let pairs = create_gap_redactor_pairs([evm_url.clone()], .Some(pg_url.clone()))
+
+    let stdout = "{\"level\":\"error\",\"message\":\"Uncaught exception HTTP 401 at ${evm_url} pw=${pg_pw}\"}\n"
+    let err = check_error("exit 1", stdout, "injected env (3) from .env\n", pairs)
+    assert !err.contains(evm_key)
+    assert !err.contains(pg_pw)
+    assert err.contains("<redacted rpc url>")
+    assert err.contains("<redacted>")
+
+    let h = uint.U256.from_u64(0x1111u64)
+    let h2 = uint.U256.from_u64(0x2222u64)
+    let chain_b: [AuditBlockDigest; 3] = [
+        AuditBlockDigest { block_number: 10i64, block_hash: h, num_events: 2u64 },
+        AuditBlockDigest { block_number: 11i64, block_hash: h, num_events: 5u64 },
+        AuditBlockDigest { block_number: 12i64, block_hash: h, num_events: 1u64 },
+    ]
+    let db_b: [StoredBlockRow; 3] = [
+        StoredBlockRow { block_number: 10i64, block_hash: h, num_events: 2u64 },
+        StoredBlockRow { block_number: 12i64, block_hash: h2, num_events: 1u64 },
+        StoredBlockRow { block_number: 13i64, block_hash: h, num_events: 1u64 },
+    ]
+    let sum = compare_stored_and_chain_blocks("1", 10i64, 13i64, chain_b, db_b)
+    assert sum.missing == 1u64
+    assert sum.missing_events == 5u64
+    assert sum.hash_mismatch == 1u64
+    assert sum.extra == 1u64
+
+    let gr: [GapResult; 2] = [
+        GapResult { network: "mainnet", outcome: .Ok },
+        GapResult { network: "base", outcome: .Gap },
+    ]
+    assert encode_gap_report_json(gr) == "{\"kind\":\"event-gaps\",\"chains\":[{\"chain\":\"mainnet\",\"outcome\":\"ok\"},{\"chain\":\"base\",\"outcome\":\"gap\"}]}"
+    assert delay_until_next(1000i64, 1200i64, 60_000i64) == 59_800i64
+    assert delay_until_next(1000i64, 90_000i64, 60_000i64) == 0i64
+
+    // Elide keeps start and end within limit
+    let long_s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    long_s.push("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let short_s = elide(long_s, 60u64)
+    assert short_s.starts_with("aaaaaaaaaaaaaaaaaaaa … ")
+    assert short_s.ends_with("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert elide("short", 60u64) == "short"
+
+    // Redactor is idempotent
+    let once = redact_gap_text("${evm_url} ${pg_url} https://u:p@h.example/x", pairs)
+    assert redact_gap_text(once, pairs) == once
+}
+
+test "multicall3 aggregate3 decode round trip and coingecko slot rotation" {
+    // Hand-encode a 2-result Multicall3 aggregate3 response:
+    // result[0]: (true, uint256(8))
+    // result[1]: (false, empty)
+    let resp = std.bytes.Bytes.new()
+    // helper inline: offset to array = 32, len = 2, head0 = 64, head1 = 224
+    let words: [u64; 12] = [
+        32u64, 2u64, 64u64, 192u64,
+        1u64, 64u64, 32u64, 8u64,
+        0u64, 64u64, 0u64, 0u64,
+    ]
+    for i in 0u64..words.len() {
+        for _z in 0u64..24u64 { resp.push_byte(0u8) }
+        let w = words[i]
+        resp.push_byte(((w >> 56) & 0xffu64).to_u8())
+        resp.push_byte(((w >> 48) & 0xffu64).to_u8())
+        resp.push_byte(((w >> 40) & 0xffu64).to_u8())
+        resp.push_byte(((w >> 32) & 0xffu64).to_u8())
+        resp.push_byte(((w >> 24) & 0xffu64).to_u8())
+        resp.push_byte(((w >> 16) & 0xffu64).to_u8())
+        resp.push_byte(((w >> 8) & 0xffu64).to_u8())
+        resp.push_byte((w & 0xffu64).to_u8())
+    }
+    let decoded = decode_multicall3_aggregate3(resp.into_vec())
+    assert decoded is .Some(_)
+    if decoded is .Some(rs) {
+        assert rs.len() == 2u64
+        assert rs[0u64].success
+        assert decode_chainlink_decimals(rs[0u64].return_data) == .Some(8u32)
+        assert !rs[1u64].success
+        assert rs[1u64].return_data.is_empty()
+    }
+
+    // CoinGecko slot rotation: warm start probes only due slots for already-probed unpriced tokens
+    let st = CoinGeckoTokenState.new()
+    let addrs: [str; 4] = ["0x1", "0x2", "0x3", "0x4"]
+    st.probed.insert("0x1", true)
+    st.probed.insert("0x2", true)
+    st.probed.insert("0x3", true)
+    st.probed.insert("0x4", true)
+    st.priced.insert("0x1", true)
+    let (sel, ep) = coingecko_select_addresses(mut st, addrs, 0i64, 1_000i64, 4_000i64)
+    assert ep == 0i64
+    // 0x1 is priced, 0x1 (index 0) is also slot 0 -> only 0x1 selected at epoch 0
+    assert sel.len() == 1u64
+    assert sel[0u64] == "0x1"
+    st.last_epoch = .Some(ep)
+    let (sel2, ep2) = coingecko_select_addresses(mut st, addrs, 1_000i64, 1_000i64, 4_000i64)
+    assert ep2 == 1i64
+    assert sel2.len() == 2u64
+    assert sel2[0u64] == "0x1"
+    assert sel2[1u64] == "0x2"
+}
+
+test "gap summary findings_preview is capped at 20 while report json stays minimal" {
+    let h1 = uint.U256.from_u64(0x1111u64)
+    let h2 = uint.U256.from_u64(0x2222u64)
+    let chain_b: Vec<AuditBlockDigest> = []
+    let db_b: Vec<StoredBlockRow> = []
+    // 10 missing blocks (100..109)
+    for i in 0i64..10i64 {
+        chain_b.push(AuditBlockDigest { block_number: 100i64 + i, block_hash: h1, num_events: 2u64 })
+    }
+    // 5 hash mismatches (110..114)
+    for i in 0i64..5i64 {
+        chain_b.push(AuditBlockDigest { block_number: 110i64 + i, block_hash: h1, num_events: 1u64 })
+        db_b.push(StoredBlockRow { block_number: 110i64 + i, block_hash: h2, num_events: 1u64 })
+    }
+    // 4 count mismatches (115..118)
+    for i in 0i64..4i64 {
+        chain_b.push(AuditBlockDigest { block_number: 115i64 + i, block_hash: h1, num_events: 3u64 })
+        db_b.push(StoredBlockRow { block_number: 115i64 + i, block_hash: h1, num_events: 1u64 })
+    }
+    // 5 extra stored rows (200..204) -> total 24 discrepancies, preview must cap at 20
+    for i in 0i64..5i64 {
+        db_b.push(StoredBlockRow { block_number: 200i64 + i, block_hash: h1, num_events: 1u64 })
+    }
+    let sum = compare_stored_and_chain_blocks("1", 100i64, 204i64, chain_b, db_b)
+    assert sum.missing == 10u64
+    assert sum.hash_mismatch == 5u64
+    assert sum.count_mismatch == 4u64
+    assert sum.extra == 5u64
+    assert sum.findings_preview.len() == 20u64
+    assert sum.findings_preview[0u64] == "block 100: missing (expected 2 events)"
+    assert sum.findings_preview[10u64] == "block 110: hash_mismatch"
+    assert sum.findings_preview[15u64] == "block 115: count_mismatch chain=3 stored=1"
+    assert sum.findings_preview[19u64] == "block 200: extra_stored_row"
+
+    let gr: [GapResult; 1] = [
+        GapResult { network: "mainnet", outcome: .Gap, summary: .Some(sum), error: .None },
+    ]
+    assert encode_gap_report_json(gr) == "{\"kind\":\"event-gaps\",\"chains\":[{\"chain\":\"mainnet\",\"outcome\":\"gap\"}]}"
+}
+
+test "coingecko forget_dropped_tokens removes dropped addresses and keeps active ones" {
+    let st = CoinGeckoTokenState.new()
+    st.probed.insert("0xkeep", true)
+    st.probed.insert("0xdrop1", true)
+    st.probed.insert("0xunpriced_keep", true)
+    st.priced.insert("0xkeep", true)
+    st.priced.insert("0xdrop1", true)
+    st.priced.insert("0xdrop2", true)
+
+    let active: [str; 2] = ["0xkeep", "0xunpriced_keep"]
+    st.forget_dropped_tokens(active)
+    assert (st.probed.get("0xkeep") ?? false)
+    assert (st.probed.get("0xunpriced_keep") ?? false)
+    assert !(st.probed.get("0xdrop1") ?? false)
+    assert (st.priced.get("0xkeep") ?? false)
+    assert !(st.priced.get("0xunpriced_keep") ?? false)
+    assert !(st.priced.get("0xdrop1") ?? false)
+    assert !(st.priced.get("0xdrop2") ?? false)
+}
+
+test "coingecko malformed json and incomplete credits fail explicitly" {
+    let now_ms = 1_700_000_000_000i64
+    let validity_ms = 60_000i64
+    // Truncated / malformed JSON must fail instead of returning empty prices
+    let r_trunc = try {
+        let _ = parse_coingecko_token_prices_json("{\"0x1\":{\"usd\":1.5,\"last_updated_at\":1700000000}", 1i64, now_ms, validity_ms, 40u64)?
+        false
+    } catch {
+        e => e.message.contains("malformed JSON")
+    }
+    assert r_trunc
+
+    let r_bad_syntax = try {
+        let _ = parse_coingecko_token_prices_json("{\"0x1\": {usd: broken}}", 1i64, now_ms, validity_ms, 40u64)?
+        false
+    } catch {
+        e => e.message.contains("malformed JSON")
+    }
+    assert r_bad_syntax
+
+    let r_non_obj = try {
+        let _ = parse_coingecko_token_prices_json("[]", 1i64, now_ms, validity_ms, 40u64)?
+        false
+    } catch {
+        e => e.message.contains("expected object")
+    }
+    assert r_non_obj
+
+    // Valid JSON still parses fresh updates and skips null entries cleanly
+    let ok_json = "{\"0x0000000000000000000000000000000000000001\":{\"usd\":2.5,\"last_updated_at\":1699999990},\"0x0000000000000000000000000000000000000002\":null}"
+    let (upds, priced) = parse_coingecko_token_prices_json(ok_json, 1i64, now_ms, validity_ms, 40u64)?
+    assert upds.len() == 1u64
+    assert upds[0u64].usd_price == 2.5
+    assert (priced.get("0x0000000000000000000000000000000000000001") ?? false)
+
+    // Credits parser rejects missing numeric fields and parses valid fields
+    let r_cred_missing = try {
+        let _ = parse_coingecko_credits_json("{\"plan\":\"pro\"}")?
+        false
+    } catch {
+        e => e.message.contains("missing numeric credit fields")
+    }
+    assert r_cred_missing
+
+    let info = parse_coingecko_credits_json("{\"plan\":\"Pro\",\"monthly_call_credit\":500000,\"current_total_monthly_calls\":100000,\"current_remaining_monthly_calls\":400000}")?
+    assert info.plan == "Pro"
+    assert info.limit == 500_000.0
+    assert info.used == 100_000.0
+    assert info.remaining == 400_000.0
+    assert info.remaining_pct > 79.9 && info.remaining_pct < 80.1
+}

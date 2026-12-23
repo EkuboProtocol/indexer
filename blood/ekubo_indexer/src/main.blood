@@ -1,0 +1,419 @@
+/// Unified native Blood entrypoint (`ekubo-indexer`) supporting:
+/// - `ekubo-indexer migrate`: PostgreSQL schema migration runner (`postgres-shift` exact parity)
+/// - `ekubo-indexer supervisor` (default when `INDEXER_CHAINS_CONFIG` is set): Multi-process 15-chain supervisor (`Container 1`)
+/// - `ekubo-indexer evm`: Single-chain EVM V2/V3/extension indexer child/standalone worker
+/// - `ekubo-indexer starknet`: Single-chain Starknet `v0.10` + Launchy indexer child/standalone worker
+/// - `ekubo-indexer price-sync [--once]`: Multi-source token price synchronizer (`Container 3`)
+/// - `ekubo-indexer monitor [--once]`: Read-only `head-lag` + `event-gaps` production monitor (`Container 2`)
+/// - `ekubo-indexer dump-filters <evm|starknet>`: Canonical filter JSON dumper for parity verification
+/// - `ekubo-indexer --pgo-train`: Self-contained offline PGO instrumentation trainer
+namespace ekubo_indexer
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${s}\n")
+}
+
+priv fn resolve_base_dir(env: pkg_types.EnvMap) -> str needs { std.sys.Fs } {
+    if env.get_non_empty("INDEXER_BASE_DIR") is .Some(d) {
+        return d
+    }
+    if (std.sys.Fs.exists(".env") ?? false) || (std.sys.Fs.exists("migrations") ?? false) {
+        return "."
+    }
+    if (std.sys.Fs.exists("/app/.env") ?? false) || (std.sys.Fs.exists("/app/migrations") ?? false) {
+        return "/app"
+    }
+    "."
+}
+
+priv fn run_migrate_cli(
+    env_in: pkg_types.EnvMap,
+    base_dir: str,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let env = env_in.clone_map()
+    pkg_types.load_config(mut env, base_dir, .None)
+    let .Some(pg_url) = env.get_non_empty("PG_CONNECTION_STRING") else {
+        std.sys.Stdio.eprintln("error: Missing PG_CONNECTION_STRING")
+        return 1u8
+    }
+    let migrations_dir = match env.get_non_empty("MIGRATIONS_DIR") {
+        .Some(d) => d,
+        .None => "${base_dir}/migrations",
+    }
+    let res: Result<u64, pkg_types.IndexerError> = try {
+        let conn = pkg_types.connect_postgres_for_env(pg_url, env, "ekubo-migrate")?
+        // Schema and backfill migrations (e.g. `lock_timeout = '15min'`) can run silently
+        // for several minutes; disable the 120s worker socket read timeout on `migrate`.
+        conn.set_io_timeout_ms(0u64)
+        defer conn.close()
+        pkg_db_stream.run_migrations(mut conn, migrations_dir)?
+    }
+    match res {
+        .Ok(_applied) => {
+            println_out("All migrations complete")
+            0u8
+        }
+        .Err(err) => {
+            let red = pkg_types.redact_secrets("${err}", env)
+            std.sys.Stdio.eprintln("Failed to run migrations: ${red}")
+            1u8
+        }
+    }
+}
+
+/// Self-contained PGO instrumentation workout exercising EVM & Starknet decoders,
+/// `compute_event_id`, JSON-RPC parsers, `BlockStreamState`, and price-sync/monitor logic.
+pub fn run_pgo_self_train() -> u8 {
+    let acc: i64 = 0i64
+    for iter in 0i64..250i64 {
+        if (try { abi.compute_event_id(21_000_000i64 + iter, 12i32, 7i32)? }) is .Ok(eid) {
+            acc = acc ^ eid
+        }
+
+        // Exercise JSON-RPC block & log parsing
+        let blk_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0x1406f40\",\"hash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"parentHash\":\"0x2222222222222222222222222222222222222222222222222222222222222222\",\"timestamp\":\"0x67000000\",\"baseFeePerGas\":\"0x3b9aca00\"}}"
+        if (try { pkg_evm_core.parse_block_response(blk_json)? }) is .Ok(.Some(h)) {
+            acc = acc ^ h.number
+        }
+
+        let logs_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"address\":\"0x00000000000014aA86C5d3c41765bb24e11bd701\",\"topics\":[\"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef\",\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"0x0000000000000000000000000000000000000000000000000000000000000002\",\"0x000000000000000000000000000000000000000000000000000000000000002a\"],\"data\":\"0x\",\"blockNumber\":\"0x1406f40\",\"blockHash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"transactionHash\":\"0x3333333333333333333333333333333333333333333333333333333333333333\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]}"
+        if (try { pkg_evm_core.parse_get_logs_response(logs_json)? }) is .Ok(logs) {
+            acc = acc ^ logs.len().to_i64()
+        }
+
+        // Exercise Starknet `sn_keccak` & `compute_key_hash`
+        let sel = pkg_starknet.sn_keccak("Swapped")
+        let kh = pkg_starknet.compute_key_hash(pkg_starknet.PoolKey {
+            token0: uint.U256.from_u64(1u64),
+            token1: uint.U256.from_u64(2u64),
+            fee: uint.U256.from_u64(1000u64),
+            tick_spacing: uint.U256.from_u64(60u64),
+            extension: sel,
+        })
+        acc = acc ^ kh.limbs[0u64].to_i64()
+
+        // Exercise BlockStreamState
+        let opts = pkg_db_stream.block_stream_defaults()
+        if (try { pkg_db_stream.init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(sel) }, opts, 1_000_000i64)? }) is .Ok(st) {
+            let s = st
+            pkg_db_stream.observe_block_rate(mut s, 101i64, 1_002_000i64)
+            pkg_db_stream.observe_block_rate(mut s, 131i64, 1_062_000i64)
+            let w = pkg_db_stream.window_for(s, 135i64, opts)
+            acc = acc ^ (w.to - w.from)
+        }
+
+        // Exercise Quoter price impact math
+        if pkg_price_monitor.price_from_quote("2500000000000000000", .Some(0.01), 18i32, 5_000u64, 0.2) is .Some(p) {
+            acc = acc ^ p.to_i64()
+        }
+    }
+    if acc == 0x7f7f_7f7f_7f7f_7f7fi64 { 1u8 } else { 0u8 }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn flag_value(args: [str], flag: str) -> Option<str> {
+    for i in 0u64..args.len() {
+        if args[i] == flag && i + 1u64 < args.len() {
+            return .Some(args[i + 1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn worker_log_prefix(args: [str], env: pkg_types.EnvMap) -> str {
+    if flag_value(args, "--worker-name") is .Some(w) {
+        return "[${w}] "
+    }
+    if env.get_non_empty("INDEXER_WORKER_NAME") is .Some(w) {
+        return "[${w}] "
+    }
+    ""
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    println_out("Usage: ekubo-indexer <subcommand> [options]")
+    println_out("Subcommands:")
+    println_out("  migrate                  Apply pending SQL migrations")
+    println_out("  supervisor               Run multi-process chain supervisor (1 OS process per chain)")
+    println_out("  evm                      Run single-chain EVM indexer")
+    println_out("  starknet                 Run single-chain Starknet v0.10 indexer")
+    println_out("  price-sync [--once]      Run token-price-sync daemon (or single pass)")
+    println_out("  monitor [--once]         Run read-only indexer-monitor (or single pass)")
+    println_out("  dump-filters <evm|starknet>  Print canonical event filters JSON")
+    println_out("  --pgo-train              Run offline PGO training workload")
+}
+
+/// Runs `price-sync` daemon with in-process restart durability when running in its own
+/// dedicated container (`NO_RESTART != 1`).
+priv fn run_durable_price_sync_daemon(
+    p_env: pkg_types.EnvMap,
+    prefix: str,
+    cancel: std.tasks.CancelToken,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let policy = load_supervisor_restart_policy(p_env)
+    let failures: u32 = 0u32
+    while !cancel.is_cancelled() {
+        let started_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        let res = try { pkg_price_monitor.run_price_sync_daemon(p_env, cancel)? }
+        if cancel.is_cancelled() {
+            return 0u8
+        }
+        let uptime_ms = std.num.max<i64>(0i64, (std.sys.Clock.now() / 1_000_000u64).to_i64() - started_ms)
+        let exit_st: std.sys.Exit = match res {
+            .Ok(()) => .Code { code: 0u8 },
+            .Err(e) => {
+                let red = pkg_types.redact_secrets(e.format(), p_env)
+                std.sys.Stdio.eprintln("${prefix}error: price-sync daemon failed: ${red}")
+                .Code { code: 1u8 }
+            }
+        }
+        match compute_restart_decision(exit_st, uptime_ms, failures, false, policy) {
+            .StopClean => return 0u8,
+            .StopFailed { exit_code } => return exit_code,
+            .Restart { next_failures, delay_ms } => {
+                failures = next_failures
+                std.sys.Stdio.eprintln(
+                    "${prefix}restarting price-sync daemon in ${delay_ms}ms (streak=${failures})"
+                )
+                if pkg_price_monitor.wait_cancel_or_ms(cancel, delay_ms) {
+                    return 0u8
+                }
+            }
+        }
+    }
+    0u8
+}
+
+/// Runs `monitor` daemon with in-process restart durability when running in its own
+/// dedicated container (`NO_RESTART != 1`).
+priv fn run_durable_monitor_daemon(
+    m_env: pkg_types.EnvMap,
+    base_dir: str,
+    prefix: str,
+    cancel: std.tasks.CancelToken,
+) -> u8 needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let policy = load_supervisor_restart_policy(m_env)
+    let failures: u32 = 0u32
+    while !cancel.is_cancelled() {
+        let started_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        let res = try { run_full_monitor_daemon(m_env, base_dir, cancel)? }
+        if cancel.is_cancelled() {
+            return 0u8
+        }
+        let uptime_ms = std.num.max<i64>(0i64, (std.sys.Clock.now() / 1_000_000u64).to_i64() - started_ms)
+        let exit_st: std.sys.Exit = match res {
+            .Ok(()) => .Code { code: 0u8 },
+            .Err(e) => {
+                let red = pkg_types.redact_secrets("${e}", m_env)
+                std.sys.Stdio.eprintln("${prefix}error: monitor daemon failed: ${red}")
+                .Code { code: 1u8 }
+            }
+        }
+        match compute_restart_decision(exit_st, uptime_ms, failures, false, policy) {
+            .StopClean => return 0u8,
+            .StopFailed { exit_code } => return exit_code,
+            .Restart { next_failures, delay_ms } => {
+                failures = next_failures
+                std.sys.Stdio.eprintln(
+                    "${prefix}restarting monitor daemon in ${delay_ms}ms (streak=${failures})"
+                )
+                if pkg_price_monitor.wait_cancel_or_ms(cancel, delay_ms) {
+                    return 0u8
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn run_worker_subcommand(
+    cmd: str,
+    env: pkg_types.EnvMap,
+    base_dir: str,
+    once: bool,
+    prefix: str,
+    cancel: std.tasks.CancelToken,
+) -> u8 needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    if cmd == "evm" {
+        let res = try { run_evm_indexer(env, base_dir, cancel)? }
+        if res is .Err(e) {
+            if !cancel.is_cancelled() {
+                let red = pkg_types.redact_secrets("${e}", env)
+                std.sys.Stdio.eprintln("${prefix}error: EVM indexer failed: ${red}")
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+    if cmd == "starknet" {
+        let res = try { run_starknet_indexer(env, base_dir, cancel)? }
+        if res is .Err(e) {
+            if !cancel.is_cancelled() {
+                let red = pkg_types.redact_secrets("${e}", env)
+                std.sys.Stdio.eprintln("${prefix}error: Starknet indexer failed: ${red}")
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+    if cmd == "price-sync" {
+        let p_env = env.clone_map()
+        pkg_types.load_config(mut p_env, base_dir, .None)
+        if once {
+            let res = try { pkg_price_monitor.run_price_sync_once(p_env)? }
+            if res is .Err(e) {
+                let red = pkg_types.redact_secrets(e.format(), p_env)
+                std.sys.Stdio.eprintln("${prefix}error: price-sync failed: ${red}")
+                return 1u8
+            }
+            return 0u8
+        }
+        return run_durable_price_sync_daemon(p_env, prefix, cancel)
+    }
+    let m_env = env.clone_map()
+    pkg_types.load_config(mut m_env, base_dir, .None)
+    if once {
+        let res = try { run_full_monitor_once(m_env, base_dir, cancel)? }
+        if res is .Err(e) {
+            let red = pkg_types.redact_secrets("${e}", m_env)
+            std.sys.Stdio.eprintln("${prefix}error: monitor failed: ${red}")
+            return 1u8
+        }
+        return 0u8
+    }
+    run_durable_monitor_daemon(m_env, base_dir, prefix, cancel)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if has_flag(args, "--pgo-train") {
+            return run_pgo_self_train()
+        }
+        if has_flag(args, "--help") || has_flag(args, "-h") {
+            print_usage()
+            return 0u8
+        }
+
+        let env = pkg_types.EnvMap.from_host_known([])
+        if flag_value(args.view_of(), "--worker-name") is .Some(wname) {
+            env.set("INDEXER_WORKER_NAME", wname)
+        }
+        let base_dir = resolve_base_dir(env)
+        let once = has_flag(args, "--once")
+        let prefix = worker_log_prefix(args.view_of(), env)
+
+        let cmd: str = if args.is_empty() || args[0u64].starts_with("-") {
+            if env.get_non_empty("INDEXER_CHAINS_CONFIG") is .Some(_) {
+                "supervisor"
+            } else if env.get_non_empty("NETWORK_TYPE") is .Some(nt) {
+                nt
+            } else {
+                "evm"
+            }
+        } else {
+            args[0u64].clone()
+        }
+
+        // Single-threaded commands that do not need `PoolTasks` or `http.Client.Reactor`:
+        if cmd == "supervisor" {
+            return run_supervisor(env, base_dir)
+        }
+        if cmd == "migrate" {
+            return run_migrate_cli(env, base_dir)
+        }
+        if cmd == "dump-filters" {
+            let nt_raw: str = if args.len() > 1u64 && !args[1u64].starts_with("-") {
+                args[1u64].clone()
+            } else {
+                env.get("NETWORK_TYPE") ?? "evm"
+            }
+            let .Some(nt) = pkg_types.NetworkType.parse(nt_raw) else {
+                std.sys.Stdio.eprintln("error: expected 'evm' or 'starknet', got ${nt_raw}")
+                return 1u8
+            }
+            let res = try { dump_filters_json(env, base_dir, nt)? }
+            return match res {
+                .Ok(json) => {
+                    println_out(json)
+                    0u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e}")
+                    1u8
+                }
+            }
+        }
+
+        if cmd != "evm" && cmd != "starknet" && cmd != "price-sync" && cmd != "monitor" {
+            std.sys.Stdio.eprintln("error: unknown subcommand '${cmd}'")
+            print_usage()
+            return 1u8
+        }
+
+        // Open `SignalWatcher` on the main thread BEFORE spawning `PoolTasks` and
+        // `http.Client.Reactor` threads so all worker threads inherit the Linux `SIG_BLOCK`
+        // mask for `SIGTERM`/`SIGINT`, and keep `sig_watcher` pinned to the main thread!
+        let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+            std.sys.Signals.open([.Term, .Int])?
+        }
+        let exit_code: u8 = 0u8
+        match move sig_res {
+            .Ok(sig_watcher_init) => {
+                let sig_watcher = move sig_watcher_init
+                provide {
+                    std.tasks.Tasks = std.tasks.PoolTasks,
+                    http.DnsLookup,
+                    http.Client = http.Client.Reactor(pkg_types.default_http_reactor_config()),
+                } {
+                    let w_cmd = cmd.clone()
+                    let w_env = env.clone_map()
+                    let w_dir = base_dir.clone()
+                    let w_prefix = prefix.clone()
+                    scope {
+                        let cancel = std.tasks.scope_token()
+                        let work_task = fork {
+                            let code = run_worker_subcommand(w_cmd, w_env, w_dir, once, w_prefix, cancel)
+                            std.tasks.CancelToken.cancel(cancel)
+                            code
+                        }
+                        while !cancel.is_cancelled() {
+                            let wait_res = try { std.sys.Signals.wait(sig_watcher, .Some(100_000_000u64))? }
+                            match wait_res {
+                                .Ok(.Some(_sig)) => {
+                                    std.tasks.CancelToken.cancel(cancel)
+                                    break
+                                }
+                                .Ok(.None) => (),
+                                .Err(_) => std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 }),
+                            }
+                        }
+                        exit_code = std.tasks.Task.join_ok<u8>(move work_task)
+                    }
+                }
+                let _ = try std.sys.Signals.close(move sig_watcher)
+            }
+            .Err(_sig_err) => {
+                provide {
+                    std.tasks.Tasks = std.tasks.PoolTasks,
+                    http.DnsLookup,
+                    http.Client = http.Client.Reactor(pkg_types.default_http_reactor_config()),
+                } {
+                    scope {
+                        let cancel = std.tasks.scope_token()
+                        exit_code = run_worker_subcommand(cmd, env, base_dir, once, prefix, cancel)
+                    }
+                }
+            }
+        }
+        exit_code
+    }
+}

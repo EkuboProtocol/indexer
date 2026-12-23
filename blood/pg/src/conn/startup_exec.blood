@@ -1,0 +1,671 @@
+/// Startup/SCRAM/SSL handshake and extended-query prepared-statement lookup and execution.
+namespace pg
+
+priv fn run_startup(mut c: Conn, cfg: Config, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.tx.clear()
+    encode_startup(cfg.user, cfg.database, cfg.application_name, mut c.tx)?
+    conn_flush_deadline(mut c, deadline_ns)?
+    let scram: Option<ScramClient> = .None
+    let authed: bool = false
+    let scram_verified: bool = false
+    while true {
+        let msg: BackendMsg = conn_read_non_async_deadline(mut c, deadline_ns)?
+        match move msg {
+            .BackendKeyData { pid, secret_key } => {
+                c.backend_pid = pid
+                c.secret_key = secret_key
+            }
+            .AuthOk => {
+                if scram is .Some(_) && !scram_verified {
+                    c.closed = true
+                    fail Error.Auth("server sent AuthenticationOk before SCRAM final verification")
+                }
+                authed = true
+            }
+            .AuthCleartext => {
+                if authed || scram is .Some(_) { fail conn_protocol_err(mut c, "unexpected cleartext password request") }
+                if !c.tls && (cfg.sslmode is .Require || cfg.sslmode is .VerifyFull) {
+                    c.closed = true
+                    fail Error.Auth("refusing cleartext password without TLS")
+                }
+                c.tx.clear()
+                encode_password(cfg.password, mut c.tx)?
+                conn_flush_deadline(mut c, deadline_ns)?
+            }
+            .AuthMd5 { salt } => {
+                if authed || scram is .Some(_) { fail conn_protocol_err(mut c, "unexpected MD5 password request") }
+                if !c.tls && (cfg.sslmode is .Require || cfg.sslmode is .VerifyFull) {
+                    c.closed = true
+                    fail Error.Auth("refusing MD5 password without TLS")
+                }
+                let md5_pw: str = pg_md5_password(cfg.user, cfg.password, salt)
+                c.tx.clear()
+                encode_password(md5_pw, mut c.tx)?
+                conn_flush_deadline(mut c, deadline_ns)?
+            }
+            .AuthSasl { mechanisms } => {
+                if authed || scram is .Some(_) { fail conn_protocol_err(mut c, "unexpected SASL authentication request") }
+                if !has_mechanism(mechanisms.view_of(), "SCRAM-SHA-256") {
+                    c.closed = true
+                    fail Error.Auth("server does not offer SCRAM-SHA-256")
+                }
+                let raw_nonce: Vec<u8> = try { std.sys.Random.bytes(SCRAM_NONCE_BYTES)? } catch {
+                    _ => {
+                        c.closed = true
+                        fail Error.Auth("failed to generate SCRAM client nonce")
+                    }
+                }
+                let nonce: str = std.enc.base64_str(raw_nonce.view_of(), .Standard)
+                let (sc, first_msg): (ScramClient, str) = ScramClient.client_first(nonce)?
+                scram = .Some(move sc)
+                c.tx.clear()
+                encode_sasl_initial_response("SCRAM-SHA-256", first_msg, mut c.tx)?
+                conn_flush_deadline(mut c, deadline_ns)?
+            }
+            .AuthSaslContinue { data } => {
+                if authed || scram_verified { fail conn_protocol_err(mut c, "unexpected AuthenticationSASLContinue") }
+                let cur: Option<ScramClient> = std.mem.replace<Option<ScramClient>>(mut scram, .None)
+                match move cur {
+                    .None => fail conn_protocol_err(mut c, "AuthenticationSASLContinue before AuthenticationSASL")
+                    .Some(sc) => {
+                        let sfirst: str = bytes_to_utf8(data.view_of(), "AuthenticationSASLContinue")?
+                        let cfinal: str = sc.handle_server_first(cfg.password, sfirst)?
+                        scram = .Some(move sc)
+                        c.tx.clear()
+                        encode_sasl_response(cfinal, mut c.tx)?
+                        conn_flush_deadline(mut c, deadline_ns)?
+                    }
+                }
+            }
+            .AuthSaslFinal { data } => {
+                if authed || scram_verified { fail conn_protocol_err(mut c, "unexpected AuthenticationSASLFinal") }
+                let cur: Option<ScramClient> = std.mem.replace<Option<ScramClient>>(mut scram, .None)
+                match move cur {
+                    .None => fail conn_protocol_err(mut c, "AuthenticationSASLFinal before AuthenticationSASLContinue")
+                    .Some(sc) => {
+                        let sfinal: str = bytes_to_utf8(data.view_of(), "AuthenticationSASLFinal")?
+                        sc.verify_server_final(sfinal)?
+                        scram = .Some(move sc)
+                        scram_verified = true
+                    }
+                }
+            }
+            .AuthUnknown(code) => {
+                c.closed = true
+                fail Error.Auth("unsupported authentication method: ${code}")
+            }
+            .ErrorResponse(srv) => {
+                c.closed = true
+                fail Error.Server(move srv)
+            }
+            .ReadyForQuery { status } => {
+                if !authed { fail conn_protocol_err(mut c, "ReadyForQuery received before AuthenticationOk") }
+                c.tx_status = status
+                return
+            }
+            _ => fail conn_protocol_err(mut c, "unexpected backend message during startup")
+        }
+    }
+}
+
+priv fn validate_tls_host(config: Config) -> Option<tls.ServerName> fails { Error } {
+    if config.sslmode is .Disable {
+        return .None
+    }
+    let name: tls.ServerName = try { tls.ServerName.parse(config.host)? } catch {
+        tls.BadServerName {} => fail Error.Tls("invalid TLS server name: ${config.host}")
+    }
+    if config.sslmode is .VerifyFull {
+        if !(name is tls.ServerName.Dns { .. }) {
+            fail Error.Tls("sslmode=verify-full requires a DNS hostname, not an IP literal")
+        }
+    }
+    .Some(name)
+}
+
+priv linear enum SslStep {
+    Plain(TcpTransport),
+    Upgrade { stream: TcpTransport, server_name: tls.ServerName },
+}
+
+priv fn ssl_negotiate(
+    config: Config,
+    move stream: TcpTransport,
+    deadline_ns: u64,
+) -> SslStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let pre: Result<Option<tls.ServerName>, Error> = try {
+        validate_config(config)?
+        .Ok(validate_tls_host(config)?)
+    } catch { err => .Err(err) }
+    let maybe_name: Option<tls.ServerName> = match pre {
+        .Ok(n) => n,
+        .Err(err) => {
+            stream.close()
+            fail err
+        }
+    }
+    let server_name: tls.ServerName = match maybe_name {
+        .None => return .Plain(move stream),
+        .Some(n) => n,
+    }
+    let req: Vec<u8> = []
+    encode_ssl_request(mut req)
+    let resp_res: Result<u8, Error> = try {
+        .Ok(tcp_ssl_request_deadline(stream, req.view_of(), deadline_ns)?)
+    } catch { err => .Err(err) }
+    let resp: u8 = match resp_res {
+        .Ok(b) => b,
+        .Err(err) => {
+            stream.close()
+            fail err
+        }
+    }
+    if resp == 'S' {
+        return .Upgrade { stream: move stream, server_name }
+    }
+    if resp == 'N' {
+        if config.sslmode is .Prefer {
+            return .Plain(move stream)
+        }
+        stream.close()
+        fail Error.Tls("server refused SSL/TLS connection")
+    }
+    stream.close()
+    fail Error.Protocol("unexpected SSLRequest response byte")
+}
+
+priv fn finish_connect(config: Config, move transport: Transport, is_tls: bool, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let key_res: Result<std.crypto.SipKey, std.os.Errno> = try {
+        .Ok(std.crypto.SipKey.random()?)
+    } catch {
+        err => .Err(err)
+    }
+    let key: std.crypto.SipKey = match key_res {
+        .Ok(k) => k,
+        .Err(_) => {
+            transport_close(move transport, true)
+            fail Error.Io("failed to read random bytes for server parameter map key")
+        }
+    }
+    let c: Conn = Conn {
+        transport: move transport,
+        tls: is_tls,
+        rx: std.bytes.Bytes.new(),
+        rx_pos: 0u64,
+        tx: [],
+        tx_status: .Idle,
+        backend_pid: 0u32,
+        secret_key: 0u32,
+        inbox: new_async_inbox_with_key(
+            config.max_queued_notices,
+            config.max_queued_notifications,
+            DEFAULT_MAX_SERVER_PARAMS,
+            DEFAULT_MAX_SERVER_PARAM_BYTES,
+            key,
+        ),
+        io_timeout_ms: config.io_timeout_ms,
+        max_pipeline_rx_bytes: config.max_pipeline_rx_bytes,
+        cache: Map.new<u64, CachedStmt>(),
+        pending_closes: [],
+        max_cached_stmts: config.max_cached_stmts,
+        prepare: config.prepare,
+        lru_nodes: [],
+        lru_free: [],
+        lru_head: NO_LRU,
+        lru_tail: NO_LRU,
+        next_stmt_seq: 0u64,
+        closed: false,
+    }
+    let started: Option<Error> = try {
+        run_startup(mut c, config, deadline_ns)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if started is .Some(err) {
+        c.closed = true
+        c.close()
+        fail err
+    }
+    c
+}
+
+priv fn collect_param_oids(params: [Param]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(params.len())
+    for i in 0u64..params.len() {
+        out.push(params[i].oid)
+    }
+    out
+}
+
+priv enum CacheLookup {
+    Hit { name: str, has_fields: bool, fields: Vec<FieldDesc> },
+    Collision,
+    Miss,
+}
+
+@derive(Copy)
+priv enum CacheExecOutcome {
+    Ok,
+    Err { invalidates: bool },
+}
+
+priv fn cache_can_use(c: Conn, stmt_id: u64, prepare: PrepareMode) -> bool {
+    stmt_id != 0u64 && (c.prepare is .Auto) && (prepare is .Auto) && c.max_cached_stmts > 0u64
+}
+
+priv fn cache_pending_flush_count(c: Conn) -> u64 {
+    if c.tx_status != .Failed { c.pending_closes.len() } else { 0u64 }
+}
+
+priv fn cache_lru_clear(mut c: Conn) {
+    c.lru_nodes.clear()
+    c.lru_free.clear()
+    c.lru_head = NO_LRU
+    c.lru_tail = NO_LRU
+}
+
+priv fn cache_lru_unlink(mut c: Conn, slot: u32) {
+    let node: CacheLruNode = c.lru_nodes[slot.to_u64()]
+    if node.prev != NO_LRU {
+        let p: CacheLruNode = c.lru_nodes[node.prev.to_u64()]
+        c.lru_nodes[node.prev.to_u64()] = CacheLruNode { key: p.key, prev: p.prev, next: node.next }
+    } else {
+        c.lru_head = node.next
+    }
+    if node.next != NO_LRU {
+        let n: CacheLruNode = c.lru_nodes[node.next.to_u64()]
+        c.lru_nodes[node.next.to_u64()] = CacheLruNode { key: n.key, prev: node.prev, next: n.next }
+    } else {
+        c.lru_tail = node.prev
+    }
+    c.lru_nodes[slot.to_u64()] = CacheLruNode { key: node.key, prev: NO_LRU, next: NO_LRU }
+}
+
+priv fn cache_lru_append(mut c: Conn, slot: u32, key: u64) {
+    let tail: u32 = c.lru_tail
+    c.lru_nodes[slot.to_u64()] = CacheLruNode { key, prev: tail, next: NO_LRU }
+    if tail != NO_LRU {
+        let t: CacheLruNode = c.lru_nodes[tail.to_u64()]
+        c.lru_nodes[tail.to_u64()] = CacheLruNode { key: t.key, prev: t.prev, next: slot }
+    } else {
+        c.lru_head = slot
+    }
+    c.lru_tail = slot
+}
+
+priv fn cache_lru_touch(mut c: Conn, slot: u32) {
+    if slot == c.lru_tail { return }
+    let key: u64 = c.lru_nodes[slot.to_u64()].key
+    cache_lru_unlink(mut c, slot)
+    cache_lru_append(mut c, slot, key)
+}
+
+priv fn cache_lru_push_back(mut c: Conn, key: u64) -> u32 {
+    let slot: u32 = if c.lru_free.len() > 0u64 {
+        c.lru_free.pop() ?? NO_LRU
+    } else {
+        let n: u64 = c.lru_nodes.len()
+        if n >= NO_LRU.to_u64() { return NO_LRU }
+        c.lru_nodes.push(CacheLruNode { key, prev: NO_LRU, next: NO_LRU })
+        n.to_u32()
+    }
+    if slot == NO_LRU { return NO_LRU }
+    cache_lru_append(mut c, slot, key)
+    slot
+}
+
+priv fn cache_lru_remove(mut c: Conn, slot: u32) {
+    cache_lru_unlink(mut c, slot)
+    c.lru_free.push(slot)
+}
+
+priv fn cache_remove_if_name(mut c: Conn, stmt_id: u64, name: str) -> bool {
+    if c.cache.index_of_opt(stmt_id) is .Some(idx) {
+        if c.cache.values_view()[idx].name == name {
+            let slot: u32 = c.cache.values_view()[idx].lru_slot
+            let _ = c.cache.remove(stmt_id)
+            cache_lru_remove(mut c, slot)
+            return true
+        }
+    }
+    false
+}
+
+priv fn cache_insert_or_close(mut c: Conn, stmt_id: u64, move entry: CachedStmt) {
+    if c.cache.index_of_opt(stmt_id) is .Some(idx) {
+        let slot: u32 = c.cache.values_view()[idx].lru_slot
+        cache_lru_touch(mut c, slot)
+        entry.lru_slot = slot
+        c.cache.insert(stmt_id, move entry)
+    } else if c.cache.len() < c.max_cached_stmts {
+        let slot: u32 = cache_lru_push_back(mut c, stmt_id)
+        if slot == NO_LRU {
+            c.pending_closes.push(entry.name.clone())
+            return
+        }
+        entry.lru_slot = slot
+        c.cache.insert(stmt_id, move entry)
+    } else {
+        c.pending_closes.push(entry.name.clone())
+    }
+}
+
+priv fn cache_apply_hit_success(
+    mut c: Conn,
+    stmt_id: u64,
+    stmt_name: str,
+    sql: str,
+    param_oids: Vec<u32>,
+    saw_desc: bool,
+    fields: [FieldDesc],
+) {
+    if c.cache.index_of_opt(stmt_id) is .Some(idx) {
+        if c.cache.values_view()[idx].name != stmt_name { return }
+        let slot: u32 = c.cache.values_view()[idx].lru_slot
+        cache_lru_touch(mut c, slot)
+        if saw_desc {
+            let updated: CachedStmt = cache_make_entry(stmt_name.clone(), sql, param_oids.clone(), fields, true)
+            updated.lru_slot = slot
+            c.cache.insert(stmt_id, move updated)
+        }
+    }
+}
+
+priv fn cache_apply_hit_error(mut c: Conn, stmt_id: u64, stmt_name: str, invalidates: bool) {
+    if !invalidates { return }
+    if cache_remove_if_name(mut c, stmt_id, stmt_name) {
+        c.pending_closes.push(stmt_name.clone())
+    }
+}
+
+priv fn cache_apply_miss(
+    mut c: Conn,
+    stmt_id: u64,
+    move stmt_name: str,
+    sql: str,
+    move param_oids: Vec<u32>,
+    saw_desc: bool,
+    fields: [FieldDesc],
+    outcome: CacheExecOutcome,
+) {
+    let keep_fields: bool = match outcome {
+        .Ok => saw_desc,
+        .Err { invalidates } => {
+            if invalidates {
+                c.pending_closes.push(move stmt_name)
+                return
+            }
+            false
+        }
+    }
+    let entry: CachedStmt = cache_make_entry(move stmt_name, sql, move param_oids, fields, keep_fields)
+    cache_insert_or_close(mut c, stmt_id, move entry)
+}
+
+priv fn cache_on_command_complete(
+    mut c: Conn,
+    tag: str,
+    pending_insert: bool,
+    parse_ok: bool,
+    stmt_name: str,
+) -> bool {
+    match apply_tag_invalidation(mut c, tag) {
+        .Unchanged => false,
+        .DroppedAll => true,
+        .ClearAndClose => {
+            if pending_insert && parse_ok {
+                c.pending_closes.push(stmt_name.clone())
+            }
+            true
+        }
+    }
+}
+
+priv fn encode_pending_closes(mut c: Conn, count: u64) fails { Error } {
+    for i in 0u64..count {
+        encode_close('S', c.pending_closes[i], mut c.tx)?
+    }
+}
+
+/// Moves all queued `pending_closes` out after flushing (callers pass `cache_pending_flush_count`,
+/// which is either `0` or `c.pending_closes.len()`) so unacknowledged closes can be restored on error.
+priv fn take_pending_closes(mut c: Conn, count: u64) -> Vec<str> {
+    if count == 0u64 { return [] }
+    std.mem.replace<Vec<str>>(mut c.pending_closes, [])
+}
+
+/// Re-queues `sent[acked..]` ahead of any subsequently queued entries, preserving FIFO close order.
+priv fn restore_pending_closes(mut c: Conn, sent: [str], acked: u64) {
+    if acked >= sent.len() { return }
+    let trailing: Vec<str> = std.mem.replace<Vec<str>>(mut c.pending_closes, [])
+    for i in acked..sent.len() {
+        c.pending_closes.push(sent[i].clone())
+    }
+    for i in 0u64..trailing.len() {
+        c.pending_closes.push(trailing[i].clone())
+    }
+}
+
+priv fn encode_extended_op(
+    has_evict: bool,
+    evict_name: str,
+    send_parse: bool,
+    stmt_name: str,
+    sql: str,
+    param_oids: [u32],
+    params: [Param],
+    send_describe: bool,
+    mut out: Vec<u8>,
+) fails { Error } {
+    if has_evict {
+        encode_close('S', evict_name, mut out)?
+    }
+    if send_parse {
+        encode_parse(stmt_name, sql, param_oids, mut out)?
+    }
+    encode_bind_params("", stmt_name, params, mut out)?
+    if send_describe {
+        encode_describe('P', "", mut out)?
+    }
+    encode_execute("", 0u32, mut out)?
+}
+
+priv fn lookup_cached(c: Conn, stmt_id: u64, sql: str, param_oids: [u32], want_rows: bool) -> CacheLookup {
+    let idx_opt: Option<u64> = c.cache.index_of_opt(stmt_id)
+    match idx_opt {
+        .None => .Miss,
+        .Some(idx) => {
+            let vals: [CachedStmt] = c.cache.values_view()
+            let entry: CachedStmt = vals[idx]
+            if entry.sql == sql && oids_equal(entry.param_oids.view_of(), param_oids) {
+                let fs: Vec<FieldDesc> = if want_rows && entry.has_fields {
+                    clone_fields(entry.fields.view_of())
+                } else {
+                    []
+                }
+                .Hit { name: entry.name.clone(), has_fields: entry.has_fields, fields: move fs }
+            } else {
+                // `stmt_id` is a lookup hash only; never execute a colliding prepared statement.
+                .Collision
+            }
+        }
+    }
+}
+
+@inline
+priv fn find_lru_key(c: Conn) -> Option<u64> {
+    if c.lru_head == NO_LRU { return .None }
+    .Some(c.lru_nodes[c.lru_head.to_u64()].key)
+}
+
+priv fn run_extended(
+    mut c: Conn,
+    sql: str,
+    params: [Param],
+    stmt_id: u64,
+    prepare: PrepareMode,
+    want_rows: bool,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.closed { fail .Closed }
+    let param_oids: Vec<u32> = collect_param_oids(params)
+    let can_cache: bool = cache_can_use(c, stmt_id, prepare)
+    let is_hit: bool = false
+    let pending_insert: bool = false
+    let send_parse: bool = true
+    let send_describe: bool = want_rows
+    let stmt_name: str = ""
+    let fields: Vec<FieldDesc> = []
+    let evict_key: Option<u64> = .None
+    let evict_name: str = ""
+    if can_cache {
+        match lookup_cached(c, stmt_id, sql, param_oids.view_of(), want_rows) {
+            .Hit { name, has_fields, fields: cached_fields } => {
+                is_hit = true
+                stmt_name = move name
+                send_parse = false
+                if want_rows && has_fields {
+                    send_describe = false
+                    fields = move cached_fields
+                } else {
+                    send_describe = want_rows
+                }
+            }
+            .Collision => {
+                // Run unnamed without modifying or evicting the cached entry.
+                stmt_name = ""
+                send_parse = true
+                send_describe = want_rows
+            }
+            .Miss => {
+                if c.cache.len() >= c.max_cached_stmts {
+                    if find_lru_key(c) is .Some(ek) {
+                        evict_key = .Some(ek)
+                        if c.cache.get_view(ek) is .Some(ev) {
+                            evict_name = ev.name.clone()
+                        }
+                    }
+                }
+                let next_seq: u64 = c.next_stmt_seq + 1u64
+                stmt_name = "s${next_seq}"
+                pending_insert = true
+                send_parse = true
+                send_describe = want_rows
+            }
+        }
+    }
+    let n_pending: u64 = cache_pending_flush_count(c)
+    c.tx.clear()
+    let enc_err: Option<Error> = try {
+        encode_pending_closes(mut c, n_pending)?
+        encode_extended_op(
+            evict_key is .Some(_),
+            evict_name,
+            send_parse,
+            stmt_name,
+            sql,
+            param_oids.view_of(),
+            params,
+            send_describe,
+            mut c.tx,
+        )?
+        encode_sync(mut c.tx)
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if enc_err is .Some(err) {
+        c.tx.clear()
+        fail err
+    }
+    if pending_insert {
+        c.next_stmt_seq += 1u64
+    }
+    conn_flush_interleaved(mut c, true)?
+    let sent_pending: Vec<str> = take_pending_closes(mut c, n_pending)
+    let pending_closes_left: u64 = n_pending
+    let evict_pending: bool = evict_key is .Some(_)
+    let rows: Vec<Vec<Option<Vec<u8>>>> = []
+    let command_tag: str = ""
+    let rows_affected: i64 = 0i64
+    let parse_ok: bool = false
+    let saw_desc: bool = false
+    let cache_cleared: bool = false
+    let outcome: CacheExecOutcome = .Ok
+    let first_err: Option<ServerError> = .None
+    while true {
+        let msg: BackendMsg = read_non_async_preserving_err(mut c, mut first_err)?
+        match move msg {
+            .CloseComplete => {
+                if first_err is .None {
+                    if pending_closes_left > 0u64 {
+                        pending_closes_left -= 1u64
+                    } else if evict_pending {
+                        evict_pending = false
+                        if !cache_cleared {
+                            if evict_key is .Some(ek) {
+                                let _ = cache_remove_if_name(mut c, ek, evict_name)
+                            }
+                        }
+                    }
+                }
+            }
+            .BindComplete => ()
+            .ParseComplete => {
+                parse_ok = true
+            }
+            .RowDescription { fields: desc } => {
+                fields = move desc
+                saw_desc = true
+            }
+            .NoData => {
+                fields = []
+                saw_desc = true
+            }
+            .DataRow { values } => {
+                if want_rows {
+                    rows.push(move values)
+                }
+            }
+            .CommandComplete { tag } => {
+                if cache_on_command_complete(mut c, tag, pending_insert, parse_ok, stmt_name) {
+                    cache_cleared = true
+                }
+                rows_affected = parse_command_tag_rows(tag)
+                command_tag = move tag
+            }
+            .EmptyQueryResponse => {
+                rows_affected = 0i64
+                command_tag = ""
+            }
+            .ErrorResponse(srv) => {
+                if first_err is .None {
+                    outcome = .Err { invalidates: sqlstate_invalidates(srv.code) }
+                    first_err = .Some(move srv)
+                }
+            }
+            .ReadyForQuery { status } => {
+                c.tx_status = status
+                if pending_closes_left > 0u64 && !cache_cleared {
+                    restore_pending_closes(mut c, sent_pending.view_of(), n_pending - pending_closes_left)
+                }
+                break
+            }
+            _ => fail conn_protocol_err(mut c, "unexpected backend message during extended query")
+        }
+    }
+    if is_hit {
+        if !cache_cleared {
+            match outcome {
+                .Ok => cache_apply_hit_success(mut c, stmt_id, stmt_name, sql, param_oids, saw_desc, fields.view_of()),
+                .Err { invalidates } => cache_apply_hit_error(mut c, stmt_id, stmt_name, invalidates),
+            }
+        }
+    } else if pending_insert && parse_ok && !cache_cleared {
+        cache_apply_miss(mut c, stmt_id, move stmt_name, sql, move param_oids, saw_desc, fields.view_of(), outcome)
+    }
+    if first_err is .Some(srv) {
+        fail Error.Server(move srv)
+    }
+    QueryResult { fields, rows, rows_affected, command_tag }
+}

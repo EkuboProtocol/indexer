@@ -1,0 +1,751 @@
+/// Pure state machine and snapshot/recovery helpers for `src/_shared/blockStream.ts`,
+/// `src/_shared/blockSnapshot.ts`, and `src/_shared/cursorRecovery.ts`.
+namespace pkg_db_stream
+
+pub const MIN_RATE_SAMPLE_SECONDS: i64 = 30i64
+pub const MAX_STALE_SNAPSHOTS: u64 = 30u64
+
+@derive(Copy, Eq, Show)
+pub struct BlockStreamOptions {
+    pub poll_interval_ms: i64 = 2_000i64
+    pub max_poll_interval_ms: i64 = 30_000i64
+    pub quiet_polls_before_backoff: i64 = 30i64
+    pub max_log_range_blocks: i64 = 1_000i64
+    pub reorg_window_seconds: i64 = 120i64
+    pub finalized_refresh_interval_ms: i64 = 30_000i64
+    pub heartbeat_interval_ms: i64 = 10_000i64
+    pub provider_outage_budget_ms: i64 = 600_000i64
+}
+
+pub fn block_stream_defaults() -> BlockStreamOptions {
+    BlockStreamOptions {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct RateSample {
+    pub number: i64
+    pub time_sec: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamWindow {
+    pub from: i64
+    pub to: i64
+}
+
+@derive(Eq, Show)
+pub struct BlockStreamState {
+    pub cursor_block: i64
+    pub cursor_hash: Option<uint.U256>
+    pub emitted: Map<i64, pkg_types.BlockDigest>
+    pub finalized: Option<pkg_types.ChainHead>
+    pub pending_finalized: Option<pkg_types.ChainHead>
+    pub last_finalized_refresh_ms: i64
+    pub finalized_emitted: i64
+    pub last_heartbeat_ms: i64
+    pub last_head_hash: Option<uint.U256>
+    pub quiet_polls: i64
+    pub block_rate: Option<f64>
+    pub rate_sample: Option<RateSample>
+    pub warned_cap_seconds: Option<i64>
+    pub retained_from: i64
+    pub seeded: bool
+    pub stale_snapshots: u64
+    pub failed_reads: u64
+    pub failing_since_ms: Option<i64>
+    pub last_read_failed: bool
+    pub last_head: Option<pkg_types.ChainHead>
+    pub range_cap: Option<i64>
+}
+
+priv fn validate_positive_opt(name: str, v: i64) fails { pkg_types.IndexerError } {
+    if v <= 0i64 {
+        fail pkg_types.IndexerError.Config("${name} must be a positive safe integer")
+    }
+}
+
+/// Initializes a `BlockStreamState`, enforcing the exact validation checks from `initStreamState`.
+pub fn init_stream_state(
+    starting_cursor: pkg_types.IndexerCursor,
+    opts: BlockStreamOptions,
+    now_ms: i64,
+) -> BlockStreamState fails { pkg_types.IndexerError } {
+    validate_positive_opt("pollIntervalMs", opts.poll_interval_ms)?
+    validate_positive_opt("maxPollIntervalMs", opts.max_poll_interval_ms)?
+    validate_positive_opt("quietPollsBeforeBackoff", opts.quiet_polls_before_backoff)?
+    validate_positive_opt("maxLogRangeBlocks", opts.max_log_range_blocks)?
+    validate_positive_opt("reorgWindowSeconds", opts.reorg_window_seconds)?
+    validate_positive_opt("finalizedRefreshIntervalMs", opts.finalized_refresh_interval_ms)?
+    validate_positive_opt("heartbeatIntervalMs", opts.heartbeat_interval_ms)?
+    validate_positive_opt("providerOutageBudgetMs", opts.provider_outage_budget_ms)?
+
+    if starting_cursor.order_key < 0i64 {
+        fail pkg_types.IndexerError.Config("Starting cursor must be a non-negative safe integer")
+    }
+    if opts.max_log_range_blocks < 2i64 {
+        fail pkg_types.IndexerError.Config(
+            "GET_LOGS_RANGE_SIZE (${opts.max_log_range_blocks}) must be at least 2, otherwise a poll cannot both re-read a block and read a new one."
+        )
+    }
+
+    BlockStreamState {
+        cursor_block: starting_cursor.order_key,
+        cursor_hash: starting_cursor.unique_key,
+        emitted: Map.new<i64, pkg_types.BlockDigest>(),
+        finalized: .None,
+        pending_finalized: .None,
+        last_finalized_refresh_ms: 0i64,
+        finalized_emitted: 0i64,
+        last_heartbeat_ms: now_ms,
+        last_head_hash: .None,
+        quiet_polls: 0i64,
+        block_rate: .None,
+        rate_sample: .None,
+        warned_cap_seconds: .None,
+        retained_from: 0i64,
+        seeded: false,
+        stale_snapshots: 0u64,
+        failed_reads: 0u64,
+        failing_since_ms: .None,
+        last_read_failed: false,
+        last_head: .None,
+        range_cap: .None,
+    }
+}
+
+priv fn floor_div_1000(ms: i64) -> i64 {
+    if ms >= 0i64 {
+        ms / 1000i64
+    } else {
+        -(((-ms - 1i64) / 1000i64) + 1i64)
+    }
+}
+
+/// Exact parity with `observeBlockRate`: 30-second baseline, rise-only under 30s,
+/// halts (`advanced <= 0`) reset baseline instead of recording rate 0.
+pub fn observe_block_rate(
+    mut state: BlockStreamState,
+    block_number: i64,
+    timestamp_ms: i64,
+) {
+    let time_sec = floor_div_1000(timestamp_ms)
+    let .Some(sample) = state.rate_sample else {
+        state.rate_sample = .Some(RateSample { number: block_number, time_sec })
+        return
+    }
+    let elapsed = time_sec - sample.time_sec
+    let advanced = block_number - sample.number
+    if elapsed < 0i64 || advanced < 0i64 {
+        state.rate_sample = .Some(RateSample { number: block_number, time_sec })
+        return
+    }
+    if elapsed < MIN_RATE_SAMPLE_SECONDS {
+        if state.block_rate is .Some(cur_rate) {
+            if elapsed > 0i64 && advanced > 0i64 {
+                let witnessed = advanced.to_f64() / elapsed.to_f64()
+                if witnessed > cur_rate {
+                    state.block_rate = .Some(witnessed)
+                }
+            }
+        }
+        return
+    }
+    if advanced <= 0i64 {
+        state.rate_sample = .Some(RateSample { number: block_number, time_sec })
+        return
+    }
+    state.block_rate = .Some(advanced.to_f64() / elapsed.to_f64())
+    state.rate_sample = .Some(RateSample { number: block_number, time_sec })
+}
+
+pub fn max_reorg_window_blocks(opts: BlockStreamOptions) -> i64 {
+    let half = opts.max_log_range_blocks / 2i64
+    if half < 1i64 { 1i64 } else { half }
+}
+
+pub fn reorg_window_blocks_for(state: BlockStreamState, opts: BlockStreamOptions) -> i64 {
+    let cap = max_reorg_window_blocks(opts)
+    let .Some(rate) = state.block_rate else { return cap }
+    let wanted_f = std.f64.ceil(rate * opts.reorg_window_seconds.to_f64())
+    let wanted = if wanted_f < 1.0 { 1i64 } else { wanted_f.to_i64() }
+    if wanted < cap { wanted } else { cap }
+}
+
+/// Returns `Some(effective_seconds)` once per distinct capped duration when `wanted > cap`.
+pub fn should_warn_window_capped(mut state: BlockStreamState, opts: BlockStreamOptions) -> Option<i64> {
+    let .Some(rate) = state.block_rate else { return .None }
+    if rate <= 0.0 {
+        return .None
+    }
+    let cap = max_reorg_window_blocks(opts)
+    let wanted_f = std.f64.ceil(rate * opts.reorg_window_seconds.to_f64())
+    let wanted = if wanted_f < 1.0 { 1i64 } else { wanted_f.to_i64() }
+    if wanted <= cap {
+        return .None
+    }
+    let effective_seconds = std.f64.round(cap.to_f64() / rate).to_i64()
+    if state.warned_cap_seconds is .Some(prev) {
+        if prev == effective_seconds {
+            return .None
+        }
+    }
+    state.warned_cap_seconds = .Some(effective_seconds)
+    .Some(effective_seconds)
+}
+
+/// Cursor-anchored re-read window (`windowFor`). Never starts above `cursor_block + 1`.
+pub fn window_for(state: BlockStreamState, head_number: i64, opts: BlockStreamOptions) -> StreamWindow {
+    let fin_num = match state.finalized {
+        .Some(f) => f.number,
+        .None => 0i64,
+    }
+    let earliest = fin_num + 1i64
+    let anchored = (state.cursor_block + 1i64) - reorg_window_blocks_for(state, opts)
+    let lower = if earliest > anchored { earliest } else { anchored }
+    let capped_to_cursor = if state.cursor_block + 1i64 < lower { state.cursor_block + 1i64 } else { lower }
+    let from = if capped_to_cursor < 1i64 { 1i64 } else { capped_to_cursor }
+    let max_to = from + opts.max_log_range_blocks - 1i64
+    let to = if head_number < max_to { head_number } else { max_to }
+    StreamWindow { from, to }
+}
+
+/// Computes the planned read window applying `range_cap`, returning `None` when `from > to`.
+pub fn window_for_with_range_cap(
+    state: BlockStreamState,
+    head_number: i64,
+    opts: BlockStreamOptions,
+) -> Option<StreamWindow> {
+    let win = window_for(state, head_number, opts)
+    let to = match state.range_cap {
+        .Some(cap) => if cap >= win.from && cap < win.to { cap } else { win.to },
+        .None => win.to,
+    }
+    if win.from > to {
+        .None
+    } else {
+        .Some(StreamWindow { from: win.from, to })
+    }
+}
+
+priv fn saturating_pow2_mul(base: i64, exp: i64, ceiling: i64) -> i64 {
+    let capped_exp = if exp > 32i64 { 32i64 } else { exp }
+    let acc = base
+    let i: i64 = 0i64
+    while i < capped_exp {
+        if acc >= ceiling {
+            return ceiling
+        }
+        if acc > ceiling / 2i64 {
+            return ceiling
+        }
+        acc = acc * 2i64
+        i += 1i64
+    }
+    if acc > ceiling { ceiling } else { acc }
+}
+
+/// Exact parity with `pollIntervalFor` (drain-rate ceiling + capped exponential backoff).
+pub fn poll_interval_for(state: BlockStreamState, opts: BlockStreamOptions) -> i64 {
+    let floor = opts.poll_interval_ms
+    let drain = opts.max_log_range_blocks - reorg_window_blocks_for(state, opts)
+    let max_cfg = opts.max_poll_interval_ms
+    let eff_max = match state.block_rate {
+        .Some(rate) => {
+            if rate > 0.0 {
+                let drain_ceil_f = (drain.to_f64() / rate) * 1_000.0
+                let cfg_f = max_cfg.to_f64()
+                if drain_ceil_f < cfg_f {
+                    std.f64.floor(drain_ceil_f).to_i64()
+                } else {
+                    max_cfg
+                }
+            } else {
+                max_cfg
+            }
+        }
+        .None => max_cfg,
+    }
+    let ceiling = if floor > eff_max { floor } else { eff_max }
+    let over = state.quiet_polls - opts.quiet_polls_before_backoff
+    if over <= 0i64 {
+        return floor
+    }
+    saturating_pow2_mul(floor, over, ceiling)
+}
+
+pub fn head_unchanged(state: BlockStreamState, head: pkg_types.ChainHead) -> bool {
+    if !state.seeded || head.number != state.cursor_block {
+        return false
+    }
+    match state.last_head_hash {
+        .Some(h) => h == head.hash,
+        .None => false,
+    }
+}
+
+/// Lowest block in `[from, to]` whose digest differs (or is added/removed) between `previous` and `next`.
+pub fn first_divergent_block(
+    previous: Map<i64, pkg_types.BlockDigest>,
+    next: Map<i64, pkg_types.BlockDigest>,
+    from: i64,
+    to: i64,
+) -> Option<i64> {
+    let lowest: Option<i64> = .None
+
+    let pkeys = previous.keys_view()
+    for i in 0u64..pkeys.len() {
+        let bn = pkeys[i]
+        if bn < from || bn > to {
+            continue
+        }
+        let b_opt = previous.get_view(bn)
+        let a_opt = next.get_view(bn)
+        let same = match b_opt {
+            .None => a_opt.is_none(),
+            .Some(b) => match a_opt {
+                .None => false,
+                .Some(a) => b.hash == a.hash && b.log_count == a.log_count,
+            },
+        }
+        if !same {
+            lowest = match lowest {
+                .None => .Some(bn),
+                .Some(cur) => if bn < cur { .Some(bn) } else { .Some(cur) },
+            }
+        }
+    }
+
+    let nkeys = next.keys_view()
+    for i in 0u64..nkeys.len() {
+        let bn = nkeys[i]
+        if bn < from || bn > to {
+            continue
+        }
+        if previous.contains(bn) {
+            continue
+        }
+        lowest = match lowest {
+            .None => .Some(bn),
+            .Some(cur) => if bn < cur { .Some(bn) } else { .Some(cur) },
+        }
+    }
+
+    lowest
+}
+
+/// One-sided gap check: lowest block in `[from, to]` present on chain (`digests`) but missing or
+/// mismatched in `stored`.
+pub fn first_unstored_block(
+    digests: Map<i64, pkg_types.BlockDigest>,
+    stored: Map<i64, uint.U256>,
+    from: i64,
+    to: i64,
+) -> Option<i64> {
+    let lowest: Option<i64> = .None
+    let dkeys = digests.keys_view()
+    for i in 0u64..dkeys.len() {
+        let bn = dkeys[i]
+        if bn < from || bn > to {
+            continue
+        }
+        let .Some(digest) = digests.get_view(bn) else { continue }
+        let matched = match stored.get_view(bn) {
+            .Some(sh) => sh == digest.hash,
+            .None => false,
+        }
+        if !matched {
+            lowest = match lowest {
+                .None => .Some(bn),
+                .Some(cur) => if bn < cur { .Some(bn) } else { .Some(cur) },
+            }
+        }
+    }
+    lowest
+}
+
+/// Populates `state.emitted` with digests at or below `state.cursor_block` and marks `seeded = true`.
+pub fn seed_window(
+    mut state: BlockStreamState,
+    digests: Map<i64, pkg_types.BlockDigest>,
+    from: i64,
+) {
+    let keys = digests.keys_view()
+    for i in 0u64..keys.len() {
+        let bn = keys[i]
+        if bn <= state.cursor_block {
+            if digests.get_view(bn) is .Some(d) {
+                state.emitted.insert(bn, pkg_types.BlockDigest {
+                    hash_hex: d.hash_hex.clone(),
+                    hash: d.hash,
+                    log_count: d.log_count,
+                })
+            }
+        }
+    }
+    state.retained_from = from
+    state.seeded = true
+}
+
+/// Drops all `emitted` digests strictly below `keep_from` and advances `retained_from`.
+pub fn forget_below(mut state: BlockStreamState, keep_from: i64) {
+    let to_remove: Vec<i64> = []
+    let keys = state.emitted.keys_view()
+    for i in 0u64..keys.len() {
+        if keys[i] < keep_from {
+            to_remove.push(keys[i])
+        }
+    }
+    for i in 0u64..to_remove.len() {
+        let _ = state.emitted.remove(to_remove[i])
+    }
+    if keep_from > state.retained_from {
+        state.retained_from = keep_from
+    }
+}
+
+/// Removes `emitted` entries at or above `block`, sets `cursor_block = block - 1`,
+/// preserves the landing block's hash when recorded, and returns the `invalidate` cursor.
+pub fn rollback_to(mut state: BlockStreamState, block: i64) -> pkg_types.IndexerCursor {
+    let to_remove: Vec<i64> = []
+    let keys = state.emitted.keys_view()
+    for i in 0u64..keys.len() {
+        if keys[i] >= block {
+            to_remove.push(keys[i])
+        }
+    }
+    for i in 0u64..to_remove.len() {
+        let _ = state.emitted.remove(to_remove[i])
+    }
+    let landing_block = block - 1i64
+    state.cursor_block = landing_block
+    let landing_hash: Option<uint.U256> = match state.emitted.get_view(landing_block) {
+        .Some(d) => .Some(d.hash),
+        .None => .None,
+    }
+    state.cursor_hash = landing_hash
+    pkg_types.IndexerCursor { order_key: landing_block, unique_key: landing_hash }
+}
+
+/// Records an emitted event-bearing block digest and resets `quiet_polls`.
+pub fn record_emitted_block(
+    mut state: BlockStreamState,
+    block_number: i64,
+    hash: uint.U256,
+    hash_hex: str,
+    log_count: u64,
+    now_ms: i64,
+) {
+    state.quiet_polls = 0i64
+    state.emitted.insert(block_number, pkg_types.BlockDigest {
+        hash_hex: hash_hex.clone(),
+        hash,
+        log_count,
+    })
+    state.last_heartbeat_ms = now_ms
+}
+
+/// Advances cursor monotonically at end of tick and retains `emitted` back to `max_reorg_window_blocks`.
+pub fn finish_tick(
+    mut state: BlockStreamState,
+    plan_to: i64,
+    head_hash: uint.U256,
+    opts: BlockStreamOptions,
+) {
+    if plan_to > state.cursor_block {
+        state.cursor_block = plan_to
+    }
+    if plan_to >= state.cursor_block {
+        state.cursor_hash = .Some(head_hash)
+    }
+    state.last_head_hash = state.cursor_hash
+    let fin_num = match state.finalized {
+        .Some(f) => f.number,
+        .None => 0i64,
+    }
+    let earliest = fin_num + 1i64
+    let retain_target = state.cursor_block - max_reorg_window_blocks(opts)
+    let keep_from = if earliest > retain_target { earliest } else { retain_target }
+    forget_below(mut state, keep_from)
+}
+
+pub fn should_refresh_finalized(state: BlockStreamState, opts: BlockStreamOptions, now_ms: i64) -> bool {
+    let poll_scaled = poll_interval_for(state, opts) * 4i64
+    let due = if opts.finalized_refresh_interval_ms > poll_scaled {
+        opts.finalized_refresh_interval_ms
+    } else {
+        poll_scaled
+    }
+    if now_ms - state.last_finalized_refresh_ms < due {
+        return false
+    }
+    true
+}
+
+/// Records `pending_finalized`, ignoring any backwards finalized block. Returns `true` if accepted.
+pub fn record_pending_finalized(
+    mut state: BlockStreamState,
+    finalized: pkg_types.ChainHead,
+    now_ms: i64,
+) -> bool {
+    state.last_finalized_refresh_ms = now_ms
+    let held_num: Option<i64> = match state.pending_finalized {
+        .Some(p) => .Some(p.number),
+        .None => match state.finalized {
+            .Some(f) => .Some(f.number),
+            .None => .None,
+        },
+    }
+    if held_num is .Some(hn) {
+        if finalized.number < hn {
+            return false
+        }
+    }
+    state.pending_finalized = .Some(finalized.clone_val())
+    true
+}
+
+/// Returns the pending finalized block if it is ready to be canonically verified against the chain.
+pub fn can_accept_pending_finalized(
+    state: BlockStreamState,
+    reconciled_through: i64,
+) -> Option<pkg_types.ChainHead> {
+    let .Some(pending) = state.pending_finalized else { return .None }
+    if pending.number <= state.cursor_block && reconciled_through >= state.cursor_block {
+        .Some(pending.clone_val())
+    } else {
+        .None
+    }
+}
+
+/// Verifies `verified_hash` against `pending_finalized` and promotes it to `state.finalized`.
+pub fn accept_pending_finalized(
+    mut state: BlockStreamState,
+    verified_hash: uint.U256,
+) fails { pkg_types.IndexerError } {
+    let .Some(pending) = state.pending_finalized else { return }
+    if verified_hash != pending.hash {
+        fail pkg_types.IndexerError.Rpc("Finalized block disagrees with the canonical chain")
+    }
+    let accepted = pending.clone_val()
+    state.finalized = .Some(accepted)
+    state.pending_finalized = .None
+}
+
+/// Emits a finalized cursor once the stream cursor has reached it (never ahead of `cursor_block`).
+pub fn finalize_if_due(mut state: BlockStreamState) -> Option<pkg_types.IndexerCursor> {
+    let .Some(fin) = state.finalized else { return .None }
+    if fin.number > state.cursor_block || fin.number <= state.finalized_emitted {
+        return .None
+    }
+    state.finalized_emitted = fin.number
+    .Some(pkg_types.IndexerCursor { order_key: fin.number, unique_key: .Some(fin.hash) })
+}
+
+pub fn heartbeat_if_due(mut state: BlockStreamState, opts: BlockStreamOptions, now_ms: i64) -> bool {
+    if now_ms - state.last_heartbeat_ms < opts.heartbeat_interval_ms {
+        return false
+    }
+    state.last_heartbeat_ms = now_ms
+    true
+}
+
+/// Exact parity with `backOffAfterReadFailure`.
+pub fn backoff_after_read_failure(
+    mut state: BlockStreamState,
+    opts: BlockStreamOptions,
+    is_stale_snapshot: bool,
+    now_ms: i64,
+    err_msg: str,
+) -> i64 fails { pkg_types.IndexerError } {
+    if is_stale_snapshot {
+        fail pkg_types.IndexerError.StaleSnapshot(err_msg.clone())
+    }
+    let since = match state.failing_since_ms {
+        .Some(t) => t,
+        .None => {
+            state.failing_since_ms = .Some(now_ms)
+            now_ms
+        }
+    }
+    if now_ms - since > opts.provider_outage_budget_ms {
+        fail pkg_types.IndexerError.Timeout("Provider outage budget exceeded: ${err_msg}")
+    }
+    state.failed_reads += 1u64
+    state.last_read_failed = true
+    let exp = if state.failed_reads > 1u64 { (state.failed_reads - 1u64).to_i64() } else { 0i64 }
+    let delay = saturating_pow2_mul(opts.poll_interval_ms, exp, opts.max_poll_interval_ms)
+    if delay < opts.poll_interval_ms { opts.poll_interval_ms } else { delay }
+}
+
+pub fn record_range_failure_cap(mut state: BlockStreamState, plan_to: i64) {
+    state.range_cap = match state.range_cap {
+        .None => .Some(plan_to),
+        .Some(cur) => if plan_to < cur { .Some(plan_to) } else { .Some(cur) },
+    }
+}
+
+/// Increments stale snapshot streak; returns `true` if retry is permitted.
+pub fn record_stale_snapshot(mut state: BlockStreamState) -> bool {
+    state.stale_snapshots += 1u64
+    state.stale_snapshots <= MAX_STALE_SNAPSHOTS
+}
+
+pub fn clear_stale_snapshots(mut state: BlockStreamState) {
+    state.stale_snapshots = 0u64
+}
+
+pub fn clear_read_failures(mut state: BlockStreamState) {
+    state.failed_reads = 0u64
+    state.failing_since_ms = .None
+    state.last_read_failed = false
+    state.range_cap = .None
+}
+
+/// Clears endpoint-specific observations when `StickyRpc` switches endpoints, keeping failure streak.
+pub fn on_endpoint_switched(mut state: BlockStreamState) {
+    state.last_head = .None
+    state.last_read_failed = false
+    state.range_cap = .None
+}
+
+/// Returns `Some(anchor)` when `anchor.number > cursor_block` and `last_fresh_block != anchor.number`.
+pub fn tail_empty_head(
+    state: BlockStreamState,
+    last_fresh_block: Option<i64>,
+    anchor: pkg_types.ChainHead,
+) -> Option<pkg_types.ChainHead> {
+    if anchor.number <= state.cursor_block {
+        return .None
+    }
+    if last_fresh_block is .Some(last_bn) {
+        if last_bn == anchor.number {
+            return .None
+        }
+    }
+    .Some(anchor.clone_val())
+}
+
+/// Diffs a window read against `emitted` (flooring comparison at `retained_from`), rolling back
+/// on any divergence at or below `cursor_block`.
+pub fn reconcile_window(
+    mut state: BlockStreamState,
+    digests: Map<i64, pkg_types.BlockDigest>,
+    from: i64,
+    to: i64,
+) -> Option<pkg_types.IndexerCursor> {
+    if !state.seeded {
+        seed_window(mut state, digests, from)
+        return .None
+    }
+    let cmp_from = if from > state.retained_from { from } else { state.retained_from }
+    let .Some(divergent) = first_divergent_block(state.emitted, digests, cmp_from, to) else {
+        return .None
+    }
+    if divergent > state.cursor_block {
+        return .None
+    }
+    .Some(rollback_to(mut state, divergent))
+}
+
+/// Highest block number present in both `state.emitted` and `digests` with matching hash and log count.
+pub fn find_common_emitted_block(
+    state: BlockStreamState,
+    digests: Map<i64, pkg_types.BlockDigest>,
+) -> Option<i64> {
+    let best: Option<i64> = .None
+    let keys = state.emitted.keys_view()
+    for i in 0u64..keys.len() {
+        let bn = keys[i]
+        let .Some(old) = state.emitted.get_view(bn) else { continue }
+        let .Some(next) = digests.get_view(bn) else { continue }
+        if old.hash == next.hash && old.log_count == next.log_count {
+            best = match best {
+                .None => .Some(bn),
+                .Some(cur) => if bn > cur { .Some(bn) } else { .Some(cur) },
+            }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot & recovery pure helpers (`blockSnapshot.ts`, `cursorRecovery.ts`)
+// ---------------------------------------------------------------------------
+
+pub fn require_valid_header(
+    block_opt: Option<pkg_types.ChainHead>,
+    number: i64,
+    as_stale: bool,
+) -> pkg_types.ChainHead fails { pkg_types.IndexerError } {
+    let .Some(block) = block_opt else {
+        let msg = "Could not read valid block ${number}; refusing to advance the cursor"
+        if as_stale { fail pkg_types.IndexerError.StaleSnapshot(msg) } else { fail pkg_types.IndexerError.Rpc(msg) }
+    }
+    if block.number != number {
+        let msg = "Could not read valid block ${number}; refusing to advance the cursor"
+        if as_stale { fail pkg_types.IndexerError.StaleSnapshot(msg) } else { fail pkg_types.IndexerError.Rpc(msg) }
+    }
+    block.clone_val()
+}
+
+pub fn validate_range_block_order(
+    block_numbers: [i64],
+    log_counts: [u64],
+    block_hashes: [uint.U256],
+    from: i64,
+    anchor: pkg_types.ChainHead,
+) fails { pkg_types.IndexerError } {
+    let previous = from - 1i64
+    for i in 0u64..block_numbers.len() {
+        let bn = block_numbers[i]
+        require_block_in_range(bn, from, anchor.number)?
+        if bn <= previous || log_counts[i] == 0u64 {
+            fail pkg_types.IndexerError.Rpc("RPC range must contain ordered, distinct event-bearing blocks")
+        }
+        if bn == anchor.number && block_hashes[i] != anchor.hash {
+            fail pkg_types.IndexerError.Rpc("Range events disagree with end block ${anchor.number}")
+        }
+        previous = bn
+    }
+}
+
+/// Verifies a single recovery cursor candidate against its fetched RPC block header.
+pub fn verify_recovery_candidate(
+    candidate: pkg_types.IndexerCursor,
+    fetched_opt: Option<pkg_types.ChainHead>,
+    before: i64,
+) -> Option<pkg_types.IndexerCursor> fails { pkg_types.IndexerError } {
+    let number = candidate.order_key
+    if number < 0i64 || number >= before {
+        fail pkg_types.IndexerError.Rpc("Recovery cursors must descend strictly")
+    }
+    let .Some(block) = fetched_opt else {
+        fail pkg_types.IndexerError.Rpc("Could not verify recovery block ${number}")
+    }
+    if block.number != number {
+        fail pkg_types.IndexerError.Rpc("Could not verify recovery block ${number}")
+    }
+    match candidate.unique_key {
+        .None => .Some(pkg_types.IndexerCursor { order_key: number, unique_key: .Some(block.hash) }),
+        .Some(expected) => if expected == block.hash { .Some(candidate) } else { .None },
+    }
+}
+
+/// Advances a first-verified recovery candidate to `finalized` when nothing is stored between them
+/// and the re-fetched finalized header still matches `finalized.hash`.
+pub fn maybe_finalized_above(
+    verified: pkg_types.IndexerCursor,
+    before: i64,
+    finalized: Option<pkg_types.ChainHead>,
+    refetched: Option<pkg_types.ChainHead>,
+) -> pkg_types.IndexerCursor {
+    let .Some(fin) = finalized else { return verified }
+    if fin.number <= verified.order_key || fin.number >= before {
+        return verified
+    }
+    let .Some(blk) = refetched else { return verified }
+    if blk.number != fin.number || blk.hash != fin.hash {
+        return verified
+    }
+    pkg_types.IndexerCursor { order_key: fin.number, unique_key: .Some(fin.hash) }
+}

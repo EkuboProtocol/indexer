@@ -1,0 +1,526 @@
+/// PostgreSQL TLS connection builder (`PG_SSL_ROOT_CERT`, `src/_shared/pgTls.ts`),
+/// non-closure transaction/savepoint helpers, UTC ISO-8601 `TIMESTAMPTZ` formatting,
+/// and typed `pg.Param` / `QueryResult` cell codecs.
+namespace pkg_types
+
+pub const PG_SSL_ROOT_CERT_ENV: str = "PG_SSL_ROOT_CERT"
+
+/// Loads the PEM CA certificate configured in `PG_SSL_ROOT_CERT`, failing closed in production
+/// when unset (`src/_shared/pgTls.ts`).
+pub fn load_postgres_tls_pem(env: EnvMap) -> Option<str> needs { std.sys.Fs } fails { IndexerError } {
+    match env.get_non_empty(PG_SSL_ROOT_CERT_ENV) {
+        .None => {
+            if is_production(env) {
+                fail IndexerError.Config(
+                    "Missing ${PG_SSL_ROOT_CERT_ENV}: in production the database certificate must be verified against the cluster CA"
+                )
+            }
+            .None
+        }
+        .Some(path) => {
+            let pem = try { std.sys.Fs.read_text(path)? } catch {
+                std.sys.IoError { .. } => fail IndexerError.Config("Failed to read ${PG_SSL_ROOT_CERT_ENV} at ${path}"),
+                std.Malformed { .. } => fail IndexerError.Config("${PG_SSL_ROOT_CERT_ENV} at ${path} is not valid UTF-8"),
+            }
+            .Some(move pem)
+        }
+    }
+}
+
+/// Parses PEM CA certificate(s) into a standalone `tls.TrustStore` (replacing system roots).
+pub fn build_postgres_trust_store_from_pem(pem: str) -> tls.TrustStore fails { pg.Error } {
+    let bs: [u8] = pem
+    let store = try { tls.TrustStore.from_pem(bs)? } catch {
+        err => fail pg.Error.Tls("PG_SSL_ROOT_CERT is not valid PEM: ${err}"),
+    }
+    if store.len() == 0u64 {
+        fail pg.Error.Tls("PG_SSL_ROOT_CERT contains no certificates")
+    }
+    store
+}
+
+/// Normalizes a libpq / DigitalOcean Postgres URL for `pg.Config.from_url`,
+/// injecting or overriding `application_name` when `app_name` is non-empty.
+pub fn normalize_postgres_url_for_blood(conn_str: str, app_name: str) -> str {
+    let q_idx = std.text.find_byte_in(conn_str, 0u64, conn_str.len(), '?')
+    let hash_idx = if q_idx < conn_str.len() {
+        std.text.find_byte_in(conn_str, q_idx + 1u64, conn_str.len(), '#')
+    } else {
+        std.text.find_byte_in(conn_str, 0u64, conn_str.len(), '#')
+    }
+    let base_end = std.num.min<u64>(q_idx, hash_idx)
+    let base: view str = conn_str[0u64..base_end]
+    let query: view str = if q_idx < hash_idx { conn_str[(q_idx + 1u64)..hash_idx] } else { "" }
+    let frag: view str = if hash_idx < conn_str.len() { conn_str[hash_idx..conn_str.len()] } else { "" }
+
+    let out = std.bytes.Bytes.with_capacity(conn_str.len() + 64u64)
+    out.push_bytes(base)
+    let kept: u64 = 0u64
+    let has_app_name: bool = false
+    let pos: u64 = 0u64
+    let qlen = query.len()
+    while pos < qlen {
+        let amp = std.text.find_byte_in(query, pos, qlen, '&')
+        if amp > pos {
+            let eq = std.text.find_byte_in(query, pos, amp, '=')
+            let k: view str = query[pos..eq]
+            let v: view str = if eq < amp { query[(eq + 1u64)..amp] } else { "" }
+            if k == "sslmode" {
+                let mapped_v: str = if std.text.eq_ignore_ascii_case("$v", "verify-ca") || std.text.eq_ignore_ascii_case("$v", "verify-full") {
+                    "require"
+                } else if std.text.eq_ignore_ascii_case("$v", "allow") {
+                    "prefer"
+                } else {
+                    "$v"
+                }
+                out.push_byte(if kept == 0u64 { '?' } else { '&' })
+                out.push_str("sslmode=")
+                out.push_str(mapped_v)
+                kept += 1u64
+            } else if k == "connect_timeout" {
+                out.push_byte(if kept == 0u64 { '?' } else { '&' })
+                out.push_bytes(k)
+                if eq < amp {
+                    out.push_byte('=')
+                    out.push_bytes(v)
+                }
+                kept += 1u64
+            } else if k == "application_name" && app_name.is_empty() {
+                out.push_byte(if kept == 0u64 { '?' } else { '&' })
+                out.push_bytes(k)
+                if eq < amp {
+                    out.push_byte('=')
+                    out.push_bytes(v)
+                }
+                kept += 1u64
+                has_app_name = true
+            }
+        }
+        pos = amp + 1u64
+    }
+    if !app_name.is_empty() && !has_app_name {
+        out.push_byte(if kept == 0u64 { '?' } else { '&' })
+        out.push_str("application_name=")
+        out.push_str(app_name)
+    }
+    if frag.len() > 0u64 {
+        out.push_bytes(frag)
+    }
+    out.into_str_lossy()
+}
+
+/// Connects to PostgreSQL enforcing `PG_SSL_ROOT_CERT` + strict hostname verification (`Require`)
+/// whenever `PG_SSL_ROOT_CERT` is configured (mandatory in production).
+pub fn connect_postgres_with_pem(
+    conn_str: str,
+    ca_cert_pem: Option<str>,
+    app_name: str,
+) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { IndexerError } {
+    if trim_ws(conn_str).is_empty() {
+        fail IndexerError.Config("PG_CONNECTION_STRING must be set")
+    }
+    let norm_url = normalize_postgres_url_for_blood(conn_str, app_name)
+    let cfg = try { pg.Config.from_url(norm_url)? } catch {
+        e => fail IndexerError.Config("Invalid PostgreSQL URL: ${e}"),
+    }
+    if cfg.connect_timeout_ms == 0u64 {
+        cfg.connect_timeout_ms = 5_000u64
+    }
+    let conn = match ca_cert_pem {
+        .Some(pem) => {
+            cfg.sslmode = .Require
+            let roots = try { build_postgres_trust_store_from_pem(pem)? } catch {
+                e => fail IndexerError.Config("Invalid PG_SSL_ROOT_CERT: ${e}"),
+            }
+            try { pg.connect_with_roots(cfg, move roots)? } catch {
+                e => fail IndexerError.Db("PostgreSQL TLS connect failed: ${e}"),
+            }
+        }
+        .None => {
+            try { pg.connect(cfg)? } catch {
+                e => fail IndexerError.Db("PostgreSQL connect failed: ${e}"),
+            }
+        }
+    }
+    // Configure server-side TCP keepalives so half-open VPC sockets are detected promptly.
+    let _ = try conn.simple_query(
+        "SET tcp_keepalives_idle = 60; SET tcp_keepalives_interval = 10; SET tcp_keepalives_count = 3"
+    )
+    conn
+}
+
+pub fn connect_postgres_for_env(
+    conn_str: str,
+    env: EnvMap,
+    app_name: str,
+) -> pg.Conn needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { IndexerError } {
+    let pem = load_postgres_tls_pem(env)?
+    connect_postgres_with_pem(conn_str, pem, app_name)?
+}
+
+// ---------------------------------------------------------------------------
+// Explicit non-closure transaction & savepoint helpers (Blood 0.0.19 friendly)
+// ---------------------------------------------------------------------------
+
+pub fn pg_begin(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
+    try { let _ = c.simple_query("BEGIN")? } catch {
+        e => fail IndexerError.Db("BEGIN failed: ${e}"),
+    }
+}
+
+pub fn pg_begin_read_only(mut c: pg.Conn, statement_timeout_sec: u64) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
+    let sql = if statement_timeout_sec > 0u64 {
+        "BEGIN READ ONLY; SET LOCAL statement_timeout = '${statement_timeout_sec}s'"
+    } else {
+        "BEGIN READ ONLY"
+    }
+    try { let _ = c.simple_query(sql)? } catch {
+        e => fail IndexerError.Db("BEGIN READ ONLY failed: ${e}"),
+    }
+}
+
+pub fn pg_commit(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
+    let results = try { c.simple_query("COMMIT")? } catch {
+        e => {
+            pg_rollback_quiet(mut c)
+            fail IndexerError.Db("COMMIT failed: ${e}")
+        }
+    }
+    if results.len() != 1u64 || results[0u64].command_tag != "COMMIT" {
+        pg_rollback_quiet(mut c)
+        fail IndexerError.Db("COMMIT returned unexpected command tag (aborted transaction)")
+    }
+}
+
+pub fn pg_rollback_quiet(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    if c.is_closed() || (c.tx_status() is .Idle) {
+        return
+    }
+    let _ = try c.simple_query("ROLLBACK")
+}
+
+pub fn pg_savepoint(mut c: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
+    try { let _ = c.simple_query("SAVEPOINT ${name}")? } catch {
+        e => fail IndexerError.Db("SAVEPOINT ${name} failed: ${e}"),
+    }
+}
+
+pub fn pg_release_savepoint(mut c: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
+    try { let _ = c.simple_query("RELEASE SAVEPOINT ${name}")? } catch {
+        e => fail IndexerError.Db("RELEASE SAVEPOINT ${name} failed: ${e}"),
+    }
+}
+
+pub fn pg_rollback_to_savepoint_quiet(mut c: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } {
+    if c.is_closed() { return }
+    let _ = try c.simple_query("ROLLBACK TO SAVEPOINT ${name}")
+    let _ = try c.simple_query("RELEASE SAVEPOINT ${name}")
+}
+
+// ---------------------------------------------------------------------------
+// UTC ISO-8601 `TIMESTAMPTZ` formatting & parsing (Howard Hinnant civil-from-days)
+// ---------------------------------------------------------------------------
+
+priv fn push_2digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + ((v / 10u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+priv fn push_3digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + ((v / 100u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((v / 10u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+priv fn push_4digits(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + ((v / 1000u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((v / 100u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + ((v / 10u64) % 10u64)).to_u8())
+    out.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+/// Formats milliseconds since Unix epoch (`1970-01-01T00:00:00.000Z`) into ISO-8601 UTC string
+/// matching JavaScript `new Date(ms).toISOString()` and PostgreSQL `TIMESTAMPTZ` input.
+pub fn format_iso8601_utc_ms(epoch_ms: i64) -> str {
+    let day_ms: i64 = 86_400_000i64
+    let days: i64 = if epoch_ms >= 0i64 {
+        epoch_ms / day_ms
+    } else {
+        -(((-epoch_ms - 1i64) / day_ms) + 1i64)
+    }
+    let ms_of_day: u64 = (epoch_ms - (days * day_ms)).to_u64()
+
+    let z: i64 = days + 719_468i64
+    let era: i64 = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe: u64 = (z - era * 146_097i64).to_u64()
+    let yoe: u64 = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y_base: i64 = yoe.to_i64() + era * 400i64
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64
+    let d: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year: i64 = if m <= 2u64 { y_base + 1i64 } else { y_base }
+
+    let sec_of_day: u64 = ms_of_day / 1000u64
+    let millis: u64 = ms_of_day % 1000u64
+    let hour: u64 = sec_of_day / 3600u64
+    let minute: u64 = (sec_of_day % 3600u64) / 60u64
+    let second: u64 = sec_of_day % 60u64
+
+    let out = std.bytes.Bytes.with_capacity(28u64)
+    if year < 0i64 {
+        out.push_byte('-')
+        push_4digits(mut out, (-year).to_u64())
+    } else if year > 9999i64 {
+        out.push_byte('+')
+        out.push_u64(year.to_u64())
+    } else {
+        push_4digits(mut out, year.to_u64())
+    }
+    out.push_byte('-')
+    push_2digits(mut out, m)
+    out.push_byte('-')
+    push_2digits(mut out, d)
+    out.push_byte('T')
+    push_2digits(mut out, hour)
+    out.push_byte(':')
+    push_2digits(mut out, minute)
+    out.push_byte(':')
+    push_2digits(mut out, second)
+    out.push_byte('.')
+    push_3digits(mut out, millis)
+    out.push_byte('Z')
+    out.to_str() ?? "1970-01-01T00:00:00.000Z"
+}
+
+// ---------------------------------------------------------------------------
+// Typed PostgreSQL `pg.Param` constructors & cell decoders
+// ---------------------------------------------------------------------------
+
+pub fn param_i64(v: i64) -> pg.Param {
+    pg.Param.ext(pg.INT8, false, .Some(std.bytes.of_str(std.text.show(v))))
+}
+
+pub fn param_opt_i64(v: Option<i64>) -> pg.Param {
+    match v {
+        .Some(x) => param_i64(x),
+        .None => pg.Param.ext(pg.INT8, false, .None),
+    }
+}
+
+pub fn param_i32(v: i32) -> pg.Param {
+    pg.Param.ext(pg.INT4, false, .Some(std.bytes.of_str(std.text.show(v))))
+}
+
+pub fn param_opt_i32(v: Option<i32>) -> pg.Param {
+    match v {
+        .Some(x) => param_i32(x),
+        .None => pg.Param.ext(pg.INT4, false, .None),
+    }
+}
+
+pub fn param_i16(v: i16) -> pg.Param {
+    pg.Param.ext(pg.INT2, false, .Some(std.bytes.of_str(std.text.show(v))))
+}
+
+pub fn param_opt_i16(v: Option<i16>) -> pg.Param {
+    match v {
+        .Some(x) => param_i16(x),
+        .None => pg.Param.ext(pg.INT2, false, .None),
+    }
+}
+
+pub fn param_bool(v: bool) -> pg.Param {
+    pg.Param.ext(pg.BOOL, false, .Some(std.bytes.of_str(pg.encode_bool(v))))
+}
+
+pub fn param_text(v: str) -> pg.Param {
+    pg.Param.text(v)
+}
+
+pub fn param_opt_text(v: Option<str>) -> pg.Param {
+    match v {
+        .Some(s) => pg.Param.text(s),
+        .None => pg.Param.null(),
+    }
+}
+
+pub fn param_jsonb(json_str: str) -> pg.Param {
+    pg.Param.ext(pg.JSONB, false, .Some(std.bytes.of_str(json_str)))
+}
+
+pub fn param_bytea(bytes: [u8]) -> pg.Param {
+    pg.Param.ext(pg.BYTEA, false, .Some(std.bytes.of_str(pg.encode_bytea_hex(bytes))))
+}
+
+pub fn param_numeric_u256(v: uint.U256) -> pg.Param {
+    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(std.text.show(v))))
+}
+
+pub fn param_numeric_opt_u256(v: Option<uint.U256>) -> pg.Param {
+    match v {
+        .Some(x) => param_numeric_u256(x),
+        .None => pg.Param.ext(pg.NUMERIC, false, .None),
+    }
+}
+
+pub fn param_numeric_i256(v: abi.I256) -> pg.Param {
+    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(v.to_dec_str())))
+}
+
+pub fn param_numeric_i128(v: abi.I128) -> pg.Param {
+    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(v.to_dec_str())))
+}
+
+pub fn param_numeric_u128(v: uint.U128) -> pg.Param {
+    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(std.text.show(v))))
+}
+
+pub fn param_numeric_i64(v: i64) -> pg.Param {
+    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(std.text.show(v))))
+}
+
+pub fn param_numeric_dec_str(dec: str) -> pg.Param {
+    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(dec)))
+}
+
+pub fn param_timestamptz_ms(epoch_ms: i64) -> pg.Param {
+    pg.Param.ext(pg.TIMESTAMPTZ, false, .Some(std.bytes.of_str(format_iso8601_utc_ms(epoch_ms))))
+}
+
+pub fn param_opt_timestamptz_ms(epoch_ms: Option<i64>) -> pg.Param {
+    match epoch_ms {
+        .Some(ms) => param_timestamptz_ms(ms),
+        .None => pg.Param.ext(pg.TIMESTAMPTZ, false, .None),
+    }
+}
+
+pub fn param_timestamptz_sec(epoch_sec: u64) -> pg.Param {
+    param_timestamptz_ms((epoch_sec * 1000u64).to_i64())
+}
+
+pub fn param_text_array(items: [str]) -> pg.Param {
+    let opt_items: Vec<Option<str>> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        opt_items.push(.Some(items[i].clone()))
+    }
+    let enc = pg.encode_text_array(opt_items)
+    pg.Param.ext(pg.TEXT_ARRAY, false, .Some(std.bytes.of_str(enc)))
+}
+
+pub fn param_i64_array(items: [i64]) -> pg.Param {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 12u64 + 2u64)
+    out.push_byte('{')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_i64(items[i])
+    }
+    out.push_byte('}')
+    pg.Param.ext(pg.INT8_ARRAY, false, .Some(out.into_vec()))
+}
+
+pub fn param_f64(v: f64) -> pg.Param {
+    pg.Param.ext(pg.FLOAT8, false, .Some(std.bytes.of_str(std.text.show(v))))
+}
+
+// Row cell extraction helpers
+
+pub fn cell_opt_str(row: [Option<Vec<u8>>], idx: u64, label: str) -> Option<str> fails { IndexerError } {
+    if idx >= row.len() {
+        fail IndexerError.Db("missing column ${idx} (${label})")
+    }
+    match row[idx].clone() {
+        .None => .None,
+        .Some(bs) => {
+            let s = try { std.text.from_utf8(bs)? } catch {
+                std.Malformed { .. } => fail IndexerError.Db("invalid UTF-8 in column ${label}"),
+            }
+            .Some(move s)
+        }
+    }
+}
+
+pub fn cell_req_str(row: [Option<Vec<u8>>], idx: u64, label: str) -> str fails { IndexerError } {
+    match cell_opt_str(row, idx, label)? {
+        .Some(s) => s,
+        .None => fail IndexerError.Db("unexpected NULL in column ${label}"),
+    }
+}
+
+pub fn cell_req_i64(row: [Option<Vec<u8>>], idx: u64, label: str) -> i64 fails { IndexerError } {
+    let s = cell_req_str(row, idx, label)?
+    try { pg.decode_i64(s)? } catch {
+        e => fail IndexerError.Db("invalid i64 in ${label}: ${e}"),
+    }
+}
+
+pub fn cell_opt_i64(row: [Option<Vec<u8>>], idx: u64, label: str) -> Option<i64> fails { IndexerError } {
+    match cell_opt_str(row, idx, label)? {
+        .Some(s) => {
+            let v = try { pg.decode_i64(s)? } catch {
+                e => fail IndexerError.Db("invalid i64 in ${label}: ${e}"),
+            }
+            .Some(v)
+        }
+        .None => .None,
+    }
+}
+
+pub fn cell_req_i32(row: [Option<Vec<u8>>], idx: u64, label: str) -> i32 fails { IndexerError } {
+    let s = cell_req_str(row, idx, label)?
+    try { pg.decode_i32(s)? } catch {
+        e => fail IndexerError.Db("invalid i32 in ${label}: ${e}"),
+    }
+}
+
+pub fn cell_req_bool(row: [Option<Vec<u8>>], idx: u64, label: str) -> bool fails { IndexerError } {
+    let s = cell_req_str(row, idx, label)?
+    try { pg.decode_bool(s)? } catch {
+        e => fail IndexerError.Db("invalid bool in ${label}: ${e}"),
+    }
+}
+
+pub fn cell_req_f64(row: [Option<Vec<u8>>], idx: u64, label: str) -> f64 fails { IndexerError } {
+    let s = cell_req_str(row, idx, label)?
+    try { pg.decode_f64(s)? } catch {
+        e => fail IndexerError.Db("invalid f64 in ${label}: ${e}"),
+    }
+}
+
+pub fn cell_opt_f64(row: [Option<Vec<u8>>], idx: u64, label: str) -> Option<f64> fails { IndexerError } {
+    match cell_opt_str(row, idx, label)? {
+        .Some(s) => {
+            let v = try { pg.decode_f64(s)? } catch {
+                e => fail IndexerError.Db("invalid f64 in ${label}: ${e}"),
+            }
+            .Some(v)
+        }
+        .None => .None,
+    }
+}
+
+pub fn cell_req_u256(row: [Option<Vec<u8>>], idx: u64, label: str) -> uint.U256 fails { IndexerError } {
+    let s = cell_req_str(row, idx, label)?
+    try { uint.U256.parse(s)? } catch {
+        _e => fail IndexerError.Db("invalid U256 in ${label}: ${s}"),
+    }
+}
+
+pub fn cell_opt_u256(row: [Option<Vec<u8>>], idx: u64, label: str) -> Option<uint.U256> fails { IndexerError } {
+    match cell_opt_str(row, idx, label)? {
+        .Some(s) => {
+            let v = try { uint.U256.parse(s)? } catch {
+                _e => fail IndexerError.Db("invalid U256 in ${label}: ${s}"),
+            }
+            .Some(v)
+        }
+        .None => .None,
+    }
+}
+
+pub fn cell_req_i256(row: [Option<Vec<u8>>], idx: u64, label: str) -> abi.I256 fails { IndexerError } {
+    let s = cell_req_str(row, idx, label)?
+    try { abi.I256.parse_dec(s)? } catch {
+        _e => fail IndexerError.Db("invalid I256 in ${label}: ${s}"),
+    }
+}

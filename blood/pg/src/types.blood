@@ -1,0 +1,1019 @@
+/// Rich PostgreSQL value types and text/wire codecs built on `codec.blood` and `oid.blood`.
+namespace pg
+
+priv const JSONB_BINARY_VERSION: u8 = 1u8
+priv const MICROS_PER_SEC: i64 = 1_000_000i64
+priv const NANOS_PER_MICRO: i64 = 1_000i64
+priv const SECS_PER_DAY: i64 = 86_400i64
+priv const DATE_MIN_YEAR: i32 = 1i32
+priv const DATE_MAX_YEAR: i32 = 9999i32
+priv const MIN_UTC_SECS: i64 = -62_135_596_800i64
+priv const MAX_UTC_SECS: i64 = 253_402_300_799i64
+
+/// Validated PostgreSQL `jsonb` value holding RFC 8259 JSON text (no raw NUL bytes).
+@derive(Eq, Show)
+pub struct Jsonb {
+    priv raw: str,
+}
+
+priv fn validate_jsonb(bs: [u8]) fails { Error } {
+    if std.bytes.find_byte(bs, 0u64, bs.len(), 0u8) < bs.len() {
+        fail Error.Codec("NUL byte not allowed in jsonb")
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(bs)
+    try {
+        cur.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail Error.Codec("invalid JSON in jsonb")
+    }
+    if !cur.at_end() {
+        fail Error.Codec("trailing content in jsonb")
+    }
+}
+
+/// Validates RFC 8259 JSON syntax (rejecting trailing tokens and embedded NUL bytes) into `Jsonb`.
+pub fn Jsonb.parse(s: str) -> Jsonb fails { Error } {
+    validate_jsonb(s)?
+    Jsonb { raw: s.clone() }
+}
+
+/// Decodes a PostgreSQL binary-format `jsonb` payload (leading version byte `1` + UTF-8 JSON).
+pub fn Jsonb.from_binary(data: [u8]) -> Jsonb fails { Error } {
+    if data.len() < 2u64 || data[0u64] != JSONB_BINARY_VERSION {
+        fail Error.Codec("jsonb binary payload must start with version byte 1")
+    }
+    let text: str = try { std.bytes.to_str(data[1u64..])? } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid UTF-8 in jsonb binary payload")
+    }
+    validate_jsonb(text)?
+    Jsonb { raw: move text }
+}
+
+/// Returns the text-format JSON representation.
+pub fn Jsonb.to_text(j: Jsonb) -> str { j.raw.clone() }
+
+/// Encodes `j` in PostgreSQL binary `jsonb` format (version byte `1` followed by UTF-8 JSON).
+pub fn Jsonb.to_binary(j: Jsonb) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(j.raw.len() + 1u64)
+    out.push_byte(JSONB_BINARY_VERSION)
+    out.push_str(j.raw)
+    out
+}
+
+/// Encodes `j` as a text-format `Param` tagged with `pg.JSONB`.
+pub fn Jsonb.to_param(j: Jsonb) -> Param {
+    Param.ext(JSONB, false, .Some(std.bytes.of_str(j.raw)))
+}
+
+/// 128-bit PostgreSQL `uuid` stored in network byte order.
+@derive(Copy, Eq)
+pub struct Uuid {
+    pub bytes: [u8; 16],
+}
+
+/// The all-zero nil UUID (`00000000-0000-0000-0000-000000000000`).
+pub fn Uuid.nil() -> Uuid { Uuid { bytes: [0u8; 16] } }
+
+/// Wraps a 16-byte big-endian UUID array.
+pub fn Uuid.from_bytes(bytes: [u8; 16]) -> Uuid { Uuid { bytes } }
+
+@inline(always)
+priv fn uuid_to_std(u: Uuid) -> std.Uuid {
+    let b: [u8] = u.bytes
+    std.Uuid { hi: std.bytes.load_u64_be(b, 0u64), lo: std.bytes.load_u64_be(b, 8u64) }
+}
+
+/// Parses a UUID from either canonical hyphenated form (`8-4-4-4-12`) or 32 contiguous hex digits,
+/// accepting uppercase or lowercase hex. Rejects braces, misplaced hyphens, and wrong lengths.
+pub fn Uuid.parse(s: str) -> Uuid fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let out: [u8; 16] = [0u8; 16]
+    if n == 36u64 {
+        let su: std.Uuid = try { std.Uuid.parse(s)? } catch {
+            std.Malformed { .. } => {
+                if bs[8u64] != '-' || bs[13u64] != '-' || bs[18u64] != '-' || bs[23u64] != '-' {
+                    fail Error.Codec("invalid uuid hyphen placement")
+                }
+                fail Error.Codec("invalid hex digit in uuid")
+            }
+        }
+        std.bytes.store_u64_be_slice(mut out, 0u64, su.hi)
+        std.bytes.store_u64_be_slice(mut out, 8u64, su.lo)
+        return Uuid { bytes: out }
+    }
+    if n == 32u64 {
+        let bad: u8 = 0u8
+        for i in 0u64..16u64 {
+            let hi: u8 = std.enc.HEX_VALUES[bs[i << 1u64].to_u64()]
+            let lo: u8 = std.enc.HEX_VALUES[bs[(i << 1u64) + 1u64].to_u64()]
+            bad |= hi | lo
+            out[i] = ((hi & 15u8) << 4u8) | (lo & 15u8)
+        }
+        if bad >= 16u8 {
+            fail Error.Codec("invalid hex digit in uuid")
+        }
+        return Uuid { bytes: out }
+    }
+    fail Error.Codec("invalid uuid length")
+}
+
+/// Appends the canonical hyphenated lowercase UUID string to `out`.
+pub fn Uuid.push_text(u: Uuid, mut out: str) {
+    uuid_to_std(u).push_text(mut out)
+}
+
+/// Formats `u` as canonical lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+pub fn Uuid.to_text(u: Uuid) -> str {
+    uuid_to_std(u).text()
+}
+
+impl std.Show for Uuid {
+    fn show(x: Self, mut s: str) { x.push_text(mut s) }
+}
+
+/// Encodes `u` as a text-format `Param` tagged with `pg.UUID`.
+pub fn Uuid.to_param(u: Uuid) -> Param {
+    Param.ext(UUID, false, .Some(std.bytes.of_str(u.to_text())))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_ascii_digits(bs: [u8], pos: u64, count: u64, label: str) -> u64 fails { Error } {
+    if pos > bs.len() || bs.len() - pos < count {
+        fail Error.Codec("truncated ${label}")
+    }
+    let val: u64 = 0u64
+    for i in 0u64..count {
+        let d: u8 = bs[pos + i] - '0'
+        if d > 9u8 {
+            fail Error.Codec("invalid digit in ${label}")
+        }
+        val = val * 10u64 + d.to_u64()
+    }
+    val
+}
+
+@inline
+priv fn parse_civil_date_prefix(bs: [u8], label: str) -> std.time.Date fails { Error } {
+    let year_u: u64 = parse_ascii_digits(bs, 0u64, 4u64, label)?
+    if bs[4u64] != '-' { fail Error.Codec("expected '-' in ${label}") }
+    let month_u: u64 = parse_ascii_digits(bs, 5u64, 2u64, label)?
+    if bs[7u64] != '-' { fail Error.Codec("expected '-' in ${label}") }
+    let day_u: u64 = parse_ascii_digits(bs, 8u64, 2u64, label)?
+    if year_u == 0u64 {
+        fail Error.Codec("invalid year 0000 in ${label}")
+    }
+    if month_u < 1u64 || month_u > 12u64 {
+        fail Error.Codec("month out of range in ${label}")
+    }
+    if day_u < 1u64 || day_u > 31u64 {
+        fail Error.Codec("day out of range in ${label}")
+    }
+    let year: i32 = year_u.to_i32()
+    let month: std.time.Month = std.time.Month(month_u.to_u8())
+    let day: std.time.Day = std.time.Day(day_u.to_u8())
+    try {
+        std.time.date(year, month, day)?
+    } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid calendar date in ${label}")
+    }
+}
+
+/// PostgreSQL `date` represented as signed days since `1970-01-01`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Date {
+    pub days: i32,
+}
+
+/// Wraps a signed Unix epoch day count as `Date`.
+/// Values outside calendar years `1..=9999` format via `Date.to_text` as ISO-style
+/// `0000-MM-DD`, `-YYYY-MM-DD`, or `YYYYY-MM-DD` and do not round-trip through `Date.parse`;
+/// `Date.to_param` formats years `<= 0` with PostgreSQL's no-year-zero ` BC` suffix and years
+/// `>= 10000` without a leading sign.
+pub fn Date.from_days(days: i32) -> Date { Date { days } }
+
+/// Builds a validated `Date` from `(year, month, day)` for calendar years `1..=9999`
+/// (the strict 4-digit `YYYY-MM-DD` range accepted by `Date.parse`),
+/// rejecting invalid months/days. Use `Date.from_days` for raw `i32` Unix epoch-day
+/// offsets outside that range (those values do not round-trip through `Date.parse`).
+pub fn Date.from_ymd(year: i32, month: u8, day: u8) -> Date fails { Error } {
+    if year < DATE_MIN_YEAR || year > DATE_MAX_YEAR || month < 1u8 || month > 12u8 || day < 1u8 || day > 31u8 {
+        fail Error.Codec("date component out of range")
+    }
+    let d: std.time.Date = try {
+        std.time.date(year, std.time.Month(month), std.time.Day(day))?
+    } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid calendar date")
+    }
+    Date { days: std.time.days_from_civil(d).to_i32() }
+}
+
+/// Parses a strict `YYYY-MM-DD` PostgreSQL date with calendar validation (including leap years).
+pub fn Date.parse(s: str) -> Date fails { Error } {
+    let bs: [u8] = s
+    if bs.len() != 10u64 {
+        fail Error.Codec("date must be YYYY-MM-DD")
+    }
+    let d: std.time.Date = parse_civil_date_prefix(bs, "date")?
+    Date { days: std.time.days_from_civil(d).to_i32() }
+}
+
+/// Converts `d` to a `std.time.Date`.
+pub fn Date.to_std(d: Date) -> std.time.Date {
+    std.time.civil_from_days(d.days.to_i64())
+}
+
+/// Formats `d` as ISO 8601 via `std.time.format_date` (`YYYY-MM-DD` for `1..=9999`;
+/// `0000-MM-DD`, `-YYYY-MM-DD`, or `YYYYY-MM-DD` outside that range — values outside
+/// `1..=9999` do not round-trip through `Date.parse`; use `Date.to_param` for PostgreSQL BC
+/// wire formatting).
+pub fn Date.to_text(d: Date) -> str {
+    std.time.format_date(d.to_std())
+}
+
+impl std.Show for Date {
+    fn show(x: Self, mut s: str) { std.time.push_date(mut s, x.to_std()) }
+}
+
+/// Writes PostgreSQL wire date `YYYY-MM-DD` (no sign, zero-padded to 4 digits, using the
+/// no-year-zero BC year for astronomical years `<= 0`) and returns `true` for BC dates.
+priv fn push_pg_date(mut out: str, d: std.time.Date) -> bool {
+    let bc: bool = d.year <= 0i32
+    let mag: u64 = if bc {
+        (1i64 - d.year.to_i64()).to_u64()
+    } else {
+        d.year.to_i64().to_u64()
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    let p: u64 = if mag <= 9999u64 {
+        buf[0u64] = (48u64 + (mag / 1000u64) % 10u64).to_u8()
+        buf[1u64] = (48u64 + (mag / 100u64) % 10u64).to_u8()
+        buf[2u64] = (48u64 + (mag / 10u64) % 10u64).to_u8()
+        buf[3u64] = (48u64 + mag % 10u64).to_u8()
+        4u64
+    } else {
+        std.text.write_decimal(mut buf, 0u64, mag)
+    }
+    let m: u64 = d.month.to_u64()
+    let dd: u64 = d.day.to_u64()
+    buf[p] = '-'
+    buf[p + 1u64] = (48u64 + m / 10u64).to_u8()
+    buf[p + 2u64] = (48u64 + m % 10u64).to_u8()
+    buf[p + 3u64] = '-'
+    buf[p + 4u64] = (48u64 + dd / 10u64).to_u8()
+    buf[p + 5u64] = (48u64 + dd % 10u64).to_u8()
+    out.push(std.bytes.to_str_ascii(buf[0u64..p + 6u64]) ?? "")
+    bc
+}
+
+/// Encodes `d` as a text-format `Param` tagged with `pg.DATE` (`YYYY-MM-DD`, with a ` BC`
+/// suffix for astronomical years `<= 0`, no year zero).
+pub fn Date.to_param(d: Date) -> Param {
+    let out: str = std.text.with_capacity(24u64)
+    let bc: bool = push_pg_date(mut out, d.to_std())
+    if bc {
+        out.push(" BC")
+    }
+    Param.ext(DATE, false, .Some(std.bytes.of_str(out)))
+}
+
+/// PostgreSQL `timestamptz` stored as microseconds since `1970-01-01T00:00:00Z`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Timestamptz {
+    pub micros: i64,
+}
+
+/// Wraps a signed Unix epoch microsecond count as `Timestamptz`.
+pub fn Timestamptz.from_micros(micros: i64) -> Timestamptz { Timestamptz { micros } }
+
+/// Converts a `std.time.Timestamp` (nanoseconds) into `Timestamptz` using floor division toward
+/// negative infinity so sub-microsecond timestamps truncate consistently.
+pub fn Timestamptz.from_timestamp(ts: std.time.Timestamp) -> Timestamptz {
+    Timestamptz { micros: std.i64.div_floor(ts.ns, NANOS_PER_MICRO) }
+}
+
+/// Converts `t` into a `std.time.Timestamp` (nanoseconds), failing if out of `i64` ns range
+/// (roughly years 1677..2262).
+pub fn Timestamptz.to_timestamp(t: Timestamptz) -> std.time.Timestamp fails { Error } {
+    let ns: i64 = try { t.micros.checked_mul(NANOS_PER_MICRO)? } catch {
+        std.Overflow { .. } => fail Error.Codec("timestamptz out of nanosecond Timestamp range")
+    }
+    std.time.Timestamp { ns }
+}
+
+/// Parses RFC 3339 or PostgreSQL text-format `timestamptz` (`YYYY-MM-DD[ Tt]HH:MM:SS[.frac](Z|±HH[:MM[:SS]])`).
+/// Requires an explicit timezone suffix and rejects malformed dates, times, overflow, or a
+/// converted UTC year outside `0001..=9999`.
+pub fn Timestamptz.parse(s: str) -> Timestamptz fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n < 20u64 {
+        fail Error.Codec("timestamptz too short")
+    }
+    let d: std.time.Date = parse_civil_date_prefix(bs, "timestamptz")?
+    let sep: u8 = bs[10u64]
+    if sep != ' ' && sep != 'T' && sep != 't' {
+        fail Error.Codec("expected date/time separator in timestamptz")
+    }
+    let hour: u64 = parse_ascii_digits(bs, 11u64, 2u64, "timestamptz")?
+    if bs[13u64] != ':' { fail Error.Codec("expected ':' in timestamptz") }
+    let minute: u64 = parse_ascii_digits(bs, 14u64, 2u64, "timestamptz")?
+    if bs[16u64] != ':' { fail Error.Codec("expected ':' in timestamptz") }
+    let second: u64 = parse_ascii_digits(bs, 17u64, 2u64, "timestamptz")?
+    if hour > 23u64 || minute > 59u64 || second > 59u64 {
+        fail Error.Codec("time component out of range in timestamptz")
+    }
+    let at: u64 = 19u64
+    let frac_us: i64 = 0i64
+    if at < n && bs[at] == '.' {
+        at += 1u64
+        let start: u64 = at
+        while at < n && std.text.is_ascii_digit(bs[at]) {
+            at += 1u64
+        }
+        let digits: u64 = at - start
+        if digits == 0u64 {
+            fail Error.Codec("empty fractional seconds in timestamptz")
+        }
+        let kept: u64 = std.num.min<u64>(digits, 6u64)
+        let val: u64 = 0u64
+        for i in 0u64..kept {
+            val = val * 10u64 + (bs[start + i] - '0').to_u64()
+        }
+        for _i in kept..6u64 {
+            val = val * 10u64
+        }
+        frac_us = val.to_i64()
+    }
+    if at >= n {
+        fail Error.Codec("missing timezone offset in timestamptz")
+    }
+    let tz: u8 = bs[at]
+    let offset_secs: i64 = if tz == 'Z' || tz == 'z' {
+        at += 1u64
+        0i64
+    } else if tz == '+' || tz == '-' {
+        at += 1u64
+        let oh: u64 = parse_ascii_digits(bs, at, 2u64, "timestamptz offset")?
+        at += 2u64
+        let om: u64 = 0u64
+        let os: u64 = 0u64
+        if at < n && bs[at] == ':' {
+            at += 1u64
+            om = parse_ascii_digits(bs, at, 2u64, "timestamptz offset")?
+            at += 2u64
+            if at < n && bs[at] == ':' {
+                at += 1u64
+                os = parse_ascii_digits(bs, at, 2u64, "timestamptz offset")?
+                at += 2u64
+            }
+        }
+        if oh > 23u64 || om > 59u64 || os > 59u64 {
+            fail Error.Codec("timezone offset out of range in timestamptz")
+        }
+        let mag: i64 = (oh * 3600u64 + om * 60u64 + os).to_i64()
+        if tz == '-' { 0i64 - mag } else { mag }
+    } else {
+        fail Error.Codec("invalid timezone indicator in timestamptz")
+    }
+    if at != n {
+        fail Error.Codec("trailing characters in timestamptz")
+    }
+    let days: i64 = std.time.days_from_civil(d)
+    let tod: i64 = (hour * 3600u64 + minute * 60u64 + second).to_i64()
+    let total_secs: i64 = try {
+        days.checked_mul(SECS_PER_DAY)?.checked_add(tod)?.checked_sub(offset_secs)?
+    } catch {
+        std.Overflow { .. } => fail Error.Codec("timestamptz microsecond overflow")
+    }
+    if total_secs < MIN_UTC_SECS || total_secs > MAX_UTC_SECS {
+        fail Error.Codec("timestamptz UTC year out of range")
+    }
+    let micros: i64 = try {
+        if total_secs < 0i64 && frac_us > 0i64 {
+            (total_secs + 1i64).checked_mul(MICROS_PER_SEC)?.checked_sub(MICROS_PER_SEC - frac_us)?
+        } else {
+            total_secs.checked_mul(MICROS_PER_SEC)?.checked_add(frac_us)?
+        }
+    } catch {
+        std.Overflow { .. } => fail Error.Codec("timestamptz microsecond overflow")
+    }
+    Timestamptz { micros }
+}
+
+priv fn push_time_hms_frac(mut out: str, sep: u8, sod: u64, us: u64, suffix: str) {
+    let hh: u64 = sod / 3600u64
+    let mm: u64 = (sod % 3600u64) / 60u64
+    let ss: u64 = sod % 60u64
+    let tbuf: [u8; 16] = [0u8; 16]
+    tbuf[0u64] = sep
+    tbuf[1u64] = (48u64 + hh / 10u64).to_u8()
+    tbuf[2u64] = (48u64 + hh % 10u64).to_u8()
+    tbuf[3u64] = ':'
+    tbuf[4u64] = (48u64 + mm / 10u64).to_u8()
+    tbuf[5u64] = (48u64 + mm % 10u64).to_u8()
+    tbuf[6u64] = ':'
+    tbuf[7u64] = (48u64 + ss / 10u64).to_u8()
+    tbuf[8u64] = (48u64 + ss % 10u64).to_u8()
+    let len: u64 = 9u64
+    if us > 0u64 {
+        tbuf[9u64] = '.'
+        let v: u64 = us
+        let width: u64 = 6u64
+        while width > 1u64 && v % 10u64 == 0u64 {
+            v /= 10u64
+            width -= 1u64
+        }
+        let k: u64 = width
+        while k > 0u64 {
+            k -= 1u64
+            tbuf[10u64 + k] = (48u64 + v % 10u64).to_u8()
+            v /= 10u64
+        }
+        len = 10u64 + width
+    }
+    out.push(std.bytes.to_str_ascii(tbuf[0u64..len]) ?? "")
+    out.push(suffix)
+}
+
+/// Appends `t` formatted as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS[.frac]Z`, trimming trailing zeros).
+pub fn Timestamptz.push_text(t: Timestamptz, mut out: str) {
+    let secs: i64 = std.i64.div_floor(t.micros, MICROS_PER_SEC)
+    let us: u64 = std.i64.rem_floor(t.micros, MICROS_PER_SEC).to_u64()
+    let days: i64 = std.i64.div_floor(secs, SECS_PER_DAY)
+    let sod: u64 = std.i64.rem_floor(secs, SECS_PER_DAY).to_u64()
+    let d: std.time.Date = std.time.civil_from_days(days)
+    std.time.push_date(mut out, d)
+    push_time_hms_frac(mut out, 'T', sod, us, "Z")
+}
+
+/// Formats `t` as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS[.frac]Z`).
+pub fn Timestamptz.to_text(t: Timestamptz) -> str {
+    let out: str = std.text.with_capacity(27u64)
+    t.push_text(mut out)
+    out
+}
+
+impl std.Show for Timestamptz {
+    fn show(x: Self, mut s: str) { x.push_text(mut s) }
+}
+
+/// Encodes `t` as a text-format `Param` tagged with `pg.TIMESTAMPTZ`
+/// (`YYYY-MM-DDTHH:MM:SS[.frac]Z`, or `YYYY-MM-DD HH:MM:SS[.frac]+00 BC` for astronomical years `<= 0`).
+pub fn Timestamptz.to_param(t: Timestamptz) -> Param {
+    let secs: i64 = std.i64.div_floor(t.micros, MICROS_PER_SEC)
+    let us: u64 = std.i64.rem_floor(t.micros, MICROS_PER_SEC).to_u64()
+    let days: i64 = std.i64.div_floor(secs, SECS_PER_DAY)
+    let sod: u64 = std.i64.rem_floor(secs, SECS_PER_DAY).to_u64()
+    let d: std.time.Date = std.time.civil_from_days(days)
+    let out: str = std.text.with_capacity(32u64)
+    let bc: bool = push_pg_date(mut out, d)
+    if bc {
+        push_time_hms_frac(mut out, ' ', sod, us, "+00 BC")
+    } else {
+        push_time_hms_frac(mut out, 'T', sod, us, "Z")
+    }
+    Param.ext(TIMESTAMPTZ, false, .Some(std.bytes.of_str(out)))
+}
+
+/// Exact PostgreSQL `numeric` value stored as a validated canonical decimal string
+/// (no `f64` rounding; preserves fractional scale, normalizes sign, leading zeros, `NaN`, and `Infinity`).
+@derive(Eq)
+pub struct Numeric {
+    priv raw: str,
+}
+
+/// Parses and validates a PostgreSQL `numeric` literal (`[+-]?digits[.digits]`, `NaN`, `[+-]?Infinity`).
+/// Rejects empty strings, whitespace, multiple dots, exponents, and non-digit characters.
+pub fn Numeric.parse(s: str) -> Numeric fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        fail Error.Codec("empty numeric value")
+    }
+    if n == 3u64 && std.text.eq_ignore_ascii_case(s, "NaN") {
+        return Numeric { raw: "NaN" }
+    }
+    if n == 8u64 && std.text.eq_ignore_ascii_case(s, "Infinity") {
+        return Numeric { raw: "Infinity" }
+    }
+    if n == 9u64 {
+        if std.text.eq_ignore_ascii_case(s, "+Infinity") { return Numeric { raw: "Infinity" } }
+        if std.text.eq_ignore_ascii_case(s, "-Infinity") { return Numeric { raw: "-Infinity" } }
+    }
+    let pos: u64 = 0u64
+    let neg: bool = false
+    if bs[0u64] == '+' {
+        pos = 1u64
+    } else if bs[0u64] == '-' {
+        neg = true
+        pos = 1u64
+    }
+    if pos >= n {
+        fail Error.Codec("sign without digits in numeric")
+    }
+    let int_start: u64 = pos
+    while pos < n && std.text.is_ascii_digit(bs[pos]) {
+        pos += 1u64
+    }
+    let int_end: u64 = pos
+    let frac_start: u64 = pos
+    let frac_end: u64 = pos
+    if pos < n && bs[pos] == '.' {
+        pos += 1u64
+        frac_start = pos
+        while pos < n && std.text.is_ascii_digit(bs[pos]) {
+            pos += 1u64
+        }
+        frac_end = pos
+    }
+    if pos != n {
+        fail Error.Codec("invalid character in numeric")
+    }
+    let int_len: u64 = int_end - int_start
+    let frac_len: u64 = frac_end - frac_start
+    if int_len == 0u64 && frac_len == 0u64 {
+        fail Error.Codec("numeric requires at least one digit")
+    }
+    // Strip redundant leading zeros from the integer part, keeping at least one digit.
+    let trim: u64 = int_start
+    while trim < int_end && bs[trim] == '0' {
+        trim += 1u64
+    }
+    let all_zero: bool = trim == int_end
+    if all_zero {
+        for i in frac_start..frac_end {
+            if bs[i] != '0' {
+                all_zero = false
+                break
+            }
+        }
+    }
+    if bs[0u64] != '+' && int_len > 0u64 && (trim == int_start || int_len == 1u64)
+        && !(neg && all_zero) && (frac_len > 0u64 || int_end == n) {
+        return Numeric { raw: s.clone() }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 1u64)
+    if neg && !all_zero {
+        out.push_byte('-')
+    }
+    if trim == int_end {
+        out.push_byte('0')
+    } else {
+        out.push_bytes(bs[trim..int_end])
+    }
+    if frac_len > 0u64 {
+        out.push_byte('.')
+        out.push_bytes(bs[frac_start..frac_end])
+    }
+    let canonical: str = out.into_str() ?? "0"
+    Numeric { raw: canonical }
+}
+
+/// True when `n` is `NaN`.
+pub fn Numeric.is_nan(n: Numeric) -> bool { n.raw == "NaN" }
+
+/// True when `n` is `Infinity` or `-Infinity`.
+pub fn Numeric.is_infinite(n: Numeric) -> bool { n.raw == "Infinity" || n.raw == "-Infinity" }
+
+/// Returns the canonical decimal string representation.
+pub fn Numeric.to_text(n: Numeric) -> str { n.raw.clone() }
+
+impl std.Show for Numeric {
+    fn show(x: Self, mut s: str) { s.push(x.raw) }
+}
+
+/// Encodes `n` as a text-format `Param` tagged with `pg.NUMERIC`.
+pub fn Numeric.to_param(n: Numeric) -> Param {
+    Param.ext(NUMERIC, false, .Some(std.bytes.of_str(n.raw)))
+}
+
+/// Owned PostgreSQL `bytea` byte buffer with hex-format (`\x...`) text encoding.
+@derive(Eq, Show)
+pub struct Bytea {
+    pub bytes: Vec<u8>,
+}
+
+/// Wraps an owned `Vec<u8>` as `Bytea`.
+pub fn Bytea.new(move bytes: Vec<u8>) -> Bytea { Bytea { bytes } }
+
+/// Copies a byte slice into an owned `Bytea`.
+pub fn Bytea.from_slice(data: [u8]) -> Bytea { Bytea { bytes: copy_bytes_vec(data) } }
+
+/// Decodes a PostgreSQL text-format `bytea` literal (hex `\x...` or legacy octal/text format).
+pub fn Bytea.parse(s: str) -> Bytea fails { Error } {
+    Bytea { bytes: decode_bytea_text(s)? }
+}
+
+/// Encodes `b` in PostgreSQL hex `bytea` format (`\x...`).
+pub fn Bytea.to_text(b: Bytea) -> str { encode_bytea_hex(b.bytes.view_of()) }
+
+/// Encodes `b` as a text-format `Param` tagged with `pg.BYTEA`.
+pub fn Bytea.to_param(b: Bytea) -> Param {
+    Param.ext(BYTEA, false, .Some(std.bytes.of_str(b.to_text())))
+}
+
+/// Non-nullable 1-D PostgreSQL `bigint[]` (`int8[]`) array wrapper.
+@derive(Eq, Show)
+pub struct IntArray {
+    pub items: Vec<i64>,
+}
+
+/// Wraps `Vec<i64>` as `IntArray`.
+pub fn IntArray.new(move items: Vec<i64>) -> IntArray { IntArray { items } }
+
+/// Decodes a 1-D PostgreSQL integer array literal (`{1,-2,3}`), rejecting `NULL` and malformed elements.
+pub fn IntArray.parse(s: str) -> IntArray fails { Error } {
+    IntArray { items: decode_int_array(s)? }
+}
+
+/// Encodes `a` as a 1-D PostgreSQL integer array literal.
+pub fn IntArray.to_text(a: IntArray) -> str { encode_int_array(a.items.view_of()) }
+
+/// Encodes `a` as a text-format `Param` tagged with `pg.INT8_ARRAY`.
+pub fn IntArray.to_param(a: IntArray) -> Param {
+    Param.ext(INT8_ARRAY, false, .Some(std.bytes.of_str(a.to_text())))
+}
+
+/// Non-nullable 1-D PostgreSQL `text[]` array wrapper (reusing `codec.blood` quoting/parsing).
+@derive(Eq, Show)
+pub struct TextArray {
+    pub items: Vec<str>,
+}
+
+/// Wraps `Vec<str>` as `TextArray`.
+pub fn TextArray.new(move items: Vec<str>) -> TextArray { TextArray { items } }
+
+/// Decodes a 1-D PostgreSQL `text[]` literal, rejecting unquoted `NULL` elements while preserving
+/// quoted `"NULL"` and escaped commas/braces/quotes/backslashes.
+pub fn TextArray.parse(s: str) -> TextArray fails { Error } {
+    let parsed: Vec<Option<str>> = decode_text_array(s)?
+    let out: Vec<str> = Vec.with_capacity<str>(parsed.len())
+    for item in move parsed {
+        match move item {
+            .None => fail Error.Codec("unexpected NULL element in TextArray"),
+            .Some(v) => out.push(move v),
+        }
+    }
+    TextArray { items: out }
+}
+
+/// Encodes `a` as a 1-D PostgreSQL `text[]` literal, quoting `NULL`, empty strings, and delimiters.
+pub fn TextArray.to_text(a: TextArray) -> str {
+    encode_text_array_values(a.items.view_of())
+}
+
+/// Encodes `a` as a text-format `Param` tagged with `pg.TEXT_ARRAY`.
+pub fn TextArray.to_param(a: TextArray) -> Param {
+    Param.ext(TEXT_ARRAY, false, .Some(std.bytes.of_str(a.to_text())))
+}
+
+/// One endpoint of a PostgreSQL range value.
+@derive(Copy, Eq, Show)
+pub enum Bound<T> {
+    Unbounded,
+    Inclusive(T),
+    Exclusive(T),
+}
+
+/// PostgreSQL range value (`empty` or `[lower,upper)`).
+@derive(Copy, Eq, Show)
+pub enum Range<T> {
+    Empty,
+    Bounded { lower: Bound<T>, upper: Bound<T> },
+}
+
+priv fn parse_range_bound_raw(src: str, bs: [u8], mut pos: u64, limit: u64, stop_at_comma: bool) -> (str, bool) fails { Error } {
+    if pos < limit && bs[pos] == '"' {
+        pos += 1u64
+        let qstart: u64 = pos
+        let hit: u64 = std.bytes.find_byte2(bs, qstart, limit, '\\', '"')
+        if hit < limit && bs[hit] == '"' && !(hit + 1u64 < limit && bs[hit + 1u64] == '"') {
+            pos = hit + 1u64
+            if stop_at_comma {
+                if pos >= limit || bs[pos] != ',' {
+                    fail Error.Codec("expected ',' after quoted lower range bound")
+                }
+            } else if pos != limit {
+                fail Error.Codec("trailing characters after quoted upper range bound")
+            }
+            return (src[qstart..hit].clone(), true)
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity((hit - qstart) + 16u64)
+        if hit > qstart { buf.push_bytes(bs[qstart..hit]) }
+        pos = hit
+        let closed: bool = false
+        while pos < limit {
+            let b: u8 = bs[pos]
+            pos += 1u64
+            if b == '\\' {
+                if pos >= limit {
+                    fail Error.Codec("unterminated escape in range bound")
+                }
+                buf.push_byte(bs[pos])
+                pos += 1u64
+            } else if b == '"' {
+                if pos < limit && bs[pos] == '"' {
+                    buf.push_byte('"')
+                    pos += 1u64
+                } else {
+                    closed = true
+                    break
+                }
+            } else {
+                buf.push_byte(b)
+            }
+        }
+        if !closed {
+            fail Error.Codec("unterminated quoted range bound")
+        }
+        if stop_at_comma {
+            if pos >= limit || bs[pos] != ',' {
+                fail Error.Codec("expected ',' after quoted lower range bound")
+            }
+        } else if pos != limit {
+            fail Error.Codec("trailing characters after quoted upper range bound")
+        }
+        let s: str = try { buf.into_str()? } catch {
+            std.Malformed { .. } => fail Error.Codec("invalid UTF-8 in range bound")
+        }
+        return (s, true)
+    }
+    let ustart: u64 = pos
+    let has_esc: bool = false
+    while pos < limit {
+        let b: u8 = bs[pos]
+        if b == ',' {
+            if stop_at_comma { break }
+            fail Error.Codec("unexpected extra ',' in range")
+        }
+        if b == '"' || b == '(' || b == ')' || b == '[' || b == ']' {
+            fail Error.Codec("unexpected delimiter in unquoted range bound")
+        }
+        if b == '\\' {
+            has_esc = true
+            break
+        }
+        pos += 1u64
+    }
+    if !has_esc {
+        if stop_at_comma && (pos >= limit || bs[pos] != ',') {
+            fail Error.Codec("missing ',' in range")
+        }
+        return (src[ustart..pos].clone(), false)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity((pos - ustart) + 16u64)
+    if pos > ustart { buf.push_bytes(bs[ustart..pos]) }
+    while pos < limit {
+        let b: u8 = bs[pos]
+        if stop_at_comma && b == ',' {
+            break
+        }
+        if !stop_at_comma && b == ',' {
+            fail Error.Codec("unexpected extra ',' in range")
+        }
+        if b == '"' || b == '(' || b == ')' || b == '[' || b == ']' {
+            fail Error.Codec("unexpected delimiter in unquoted range bound")
+        }
+        pos += 1u64
+        if b == '\\' {
+            if pos >= limit {
+                fail Error.Codec("unterminated escape in range bound")
+            }
+            buf.push_byte(bs[pos])
+            pos += 1u64
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    if stop_at_comma && (pos >= limit || bs[pos] != ',') {
+        fail Error.Codec("missing ',' in range")
+    }
+    let s: str = try { buf.into_str()? } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid UTF-8 in range bound")
+    }
+    (s, false)
+}
+
+/// Decodes a PostgreSQL range literal (`empty` or `[a,b)`) into raw unescaped bound strings.
+/// Unquoted empty bounds become `Bound.Unbounded`; quoted `""` becomes a bounded empty string.
+pub fn decode_range_raw(s: str) -> Range<str> fails { Error } {
+    if std.text.eq_ignore_ascii_case(s, "empty") {
+        return .Empty
+    }
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n < 3u64 {
+        fail Error.Codec("invalid range literal")
+    }
+    let open: u8 = bs[0u64]
+    let close: u8 = bs[n - 1u64]
+    if (open != '[' && open != '(') || (close != ']' && close != ')') {
+        fail Error.Codec("range must be delimited by [ or ( and ] or )")
+    }
+    let pos: u64 = 1u64
+    let limit: u64 = n - 1u64
+    let (lo_raw, lo_quoted): (str, bool) = parse_range_bound_raw(s, bs, mut pos, limit, true)?
+    pos += 1u64
+    let (hi_raw, hi_quoted): (str, bool) = parse_range_bound_raw(s, bs, mut pos, limit, false)?
+    let lower: Bound<str> = if !lo_quoted && lo_raw.len() == 0u64 {
+        .Unbounded
+    } else if open == '[' {
+        .Inclusive(lo_raw)
+    } else {
+        .Exclusive(lo_raw)
+    }
+    let upper: Bound<str> = if !hi_quoted && hi_raw.len() == 0u64 {
+        .Unbounded
+    } else if close == ']' {
+        .Inclusive(hi_raw)
+    } else {
+        .Exclusive(hi_raw)
+    }
+    .Bounded { lower, upper }
+}
+
+@overflow(wrap)
+priv fn needs_range_quotes(val: str) -> bool {
+    let bs: [u8] = val
+    let n: u64 = bs.len()
+    if n == 0u64 { return true }
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let v_sp: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let v_cm: simd<u8, 32> = std.simd.u8x32.splat(',')
+        let v_qt: simd<u8, 32> = std.simd.u8x32.splat('"')
+        let v_bs: simd<u8, 32> = std.simd.u8x32.splat('\\')
+        let v_lp: simd<u8, 32> = std.simd.u8x32.splat('(')
+        let v_rp: simd<u8, 32> = std.simd.u8x32.splat(')')
+        let v_lb: simd<u8, 32> = std.simd.u8x32.splat('[')
+        let v_rb: simd<u8, 32> = std.simd.u8x32.splat(']')
+        let v_del: simd<u8, 32> = std.simd.u8x32.splat(0x7fu8)
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+            let m: u32 = (((v <= v_sp) | (v == v_cm))
+                | ((v == v_qt) | (v == v_bs))
+                | ((v == v_lp) | (v == v_rp))
+                | ((v == v_lb) | (v == v_rb))
+                | (v == v_del)).bitmask()
+            if m != 0u32 { return true }
+            i += 32u64
+        }
+        if i < n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, lim)
+            let m: u32 = (((v <= v_sp) | (v == v_cm))
+                | ((v == v_qt) | (v == v_bs))
+                | ((v == v_lp) | (v == v_rp))
+                | ((v == v_lb) | (v == v_rb))
+                | (v == v_del)).bitmask()
+            if m != 0u32 { return true }
+        }
+        return false
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == ',' || b == '"' || b == '\\' || b == '(' || b == ')' || b == '[' || b == ']' || b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_range_elem(mut out: str, val: str, quote: bool) {
+    if quote {
+        let bs: [u8] = val
+        let n: u64 = bs.len()
+        out.push("\"")
+        let at: u64 = 0u64
+        while at < n {
+            let hit: u64 = std.bytes.find_byte2(bs, at, n, '"', '\\')
+            if hit > at { out.push(val[at..hit]) }
+            if hit >= n { break }
+            out.push(if bs[hit] == '\\' { "\\\\" } else { "\\\"" })
+            at = hit + 1u64
+        }
+        out.push("\"")
+    } else {
+        out.push(val)
+    }
+}
+
+/// Encodes a `Range<str>` into PostgreSQL range text syntax (`empty` or `[a,b)`).
+/// Unbounded endpoints use `(` / `)` per PostgreSQL canonical output.
+pub fn encode_range_raw(r: Range<str>) -> str {
+    match r {
+        .Empty => "empty",
+        .Bounded { lower, upper } => {
+            let lo_q: bool = match lower {
+                .Unbounded => false,
+                .Inclusive(v) | .Exclusive(v) => needs_range_quotes(v),
+            }
+            let hi_q: bool = match upper {
+                .Unbounded => false,
+                .Inclusive(v) | .Exclusive(v) => needs_range_quotes(v),
+            }
+            let lo_len: u64 = match lower {
+                .Unbounded => 0u64,
+                .Inclusive(v) | .Exclusive(v) => v.len().saturating_add(if lo_q { 2u64 } else { 0u64 }),
+            }
+            let hi_len: u64 = match upper {
+                .Unbounded => 0u64,
+                .Inclusive(v) | .Exclusive(v) => v.len().saturating_add(if hi_q { 2u64 } else { 0u64 }),
+            }
+            let out: str = std.text.with_capacity(lo_len.saturating_add(hi_len).saturating_add(3u64))
+            match lower {
+                .Unbounded => out.push("("),
+                .Inclusive(v) => {
+                    out.push("[")
+                    push_range_elem(mut out, v, lo_q)
+                }
+                .Exclusive(v) => {
+                    out.push("(")
+                    push_range_elem(mut out, v, lo_q)
+                }
+            }
+            out.push(",")
+            match upper {
+                .Unbounded => out.push(")"),
+                .Inclusive(v) => {
+                    push_range_elem(mut out, v, hi_q)
+                    out.push("]")
+                }
+                .Exclusive(v) => {
+                    push_range_elem(mut out, v, hi_q)
+                    out.push(")")
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Decodes a PostgreSQL range literal into `Range<T>` using `parse_elem` for each present bound.
+@inline
+pub fn decode_range<T>(
+    s: str,
+    parse_elem: |str| -> T from {} fails E,
+) -> Range<T> fails { Error, E } {
+    match decode_range_raw(s)? {
+        .Empty => .Empty,
+        .Bounded { lower, upper } => {
+            let (lo_kind, lo_str): (u8, str) = match move lower {
+                .Unbounded => (0u8, ""),
+                .Inclusive(v) => (1u8, v),
+                .Exclusive(v) => (2u8, v),
+            }
+            let (hi_kind, hi_str): (u8, str) = match move upper {
+                .Unbounded => (0u8, ""),
+                .Inclusive(v) => (1u8, v),
+                .Exclusive(v) => (2u8, v),
+            }
+            let pair: [str; 2] = [lo_str, hi_str]
+            let lo_val: Option<T> = .None
+            let hi_val: Option<T> = .None
+            for side in 0u64..2u64 {
+                let k: u8 = if side == 0u64 { lo_kind } else { hi_kind }
+                if k != 0u8 {
+                    let parsed: T = parse_elem(pair[side])?
+                    if side == 0u64 { lo_val = .Some(move parsed) } else { hi_val = .Some(move parsed) }
+                }
+            }
+            let lo: Bound<T> = match move lo_val {
+                .None => .Unbounded,
+                .Some(v) => if lo_kind == 1u8 { .Inclusive(move v) } else { .Exclusive(move v) },
+            }
+            let hi: Bound<T> = match move hi_val {
+                .None => .Unbounded,
+                .Some(v) => if hi_kind == 1u8 { .Inclusive(move v) } else { .Exclusive(move v) },
+            }
+            .Bounded { lower: lo, upper: hi }
+        }
+    }
+}
+
+/// Encodes a `Range<T>` into PostgreSQL range text syntax using `fmt_elem` for each present bound.
+pub fn encode_range<T>(
+    r: Range<T>,
+    fmt_elem: |T| -> str from {},
+) -> str {
+    let raw: Range<str> = match r {
+        .Empty => .Empty,
+        .Bounded { lower, upper } => {
+            let lo: Bound<str> = match lower {
+                .Unbounded => .Unbounded,
+                .Inclusive(v) => .Inclusive(fmt_elem(v)),
+                .Exclusive(v) => .Exclusive(fmt_elem(v)),
+            }
+            let hi: Bound<str> = match upper {
+                .Unbounded => .Unbounded,
+                .Inclusive(v) => .Inclusive(fmt_elem(v)),
+                .Exclusive(v) => .Exclusive(fmt_elem(v)),
+            }
+            .Bounded { lower: lo, upper: hi }
+        }
+    }
+    encode_range_raw(raw)
+}

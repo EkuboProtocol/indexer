@@ -1,0 +1,7 @@
+Package {
+    name: "abi"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "uint", source: .Blood }
+    ]
+}

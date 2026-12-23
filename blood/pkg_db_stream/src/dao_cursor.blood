@@ -1,0 +1,404 @@
+/// Advisory locks, cursor & block DAO methods (`src/_shared/dao.ts` +
+/// `src/_shared/advisoryLockPoll.ts`), and internal query/exec helpers.
+namespace pkg_db_stream
+
+pub const ADVISORY_LOCK_INITIAL_DELAY_MS: u64 = 100u64
+pub const ADVISORY_LOCK_MAX_DELAY_MS: u64 = 1_000u64
+pub const ADVISORY_LOCK_LOG_INTERVAL_MS: u64 = 30_000u64
+
+/// Backoff step for advisory lock polling: `100 -> 200 -> 400 -> 800 -> 1000ms` cap.
+pub fn advisory_lock_next_delay_ms(current_ms: u64) -> u64 {
+    if current_ms == 0u64 {
+        return ADVISORY_LOCK_INITIAL_DELAY_MS
+    }
+    let doubled = current_ms * 2u64
+    if doubled > ADVISORY_LOCK_MAX_DELAY_MS {
+        ADVISORY_LOCK_MAX_DELAY_MS
+    } else {
+        doubled
+    }
+}
+
+/// Computes the exact `compute_event_id` packing (`block_number << 32 | tx_idx << 16 | ev_idx`)
+/// when needed client-side.
+pub fn dao_exec_checked(
+    mut conn: pg.Conn,
+    sql: str,
+    params: [pg.Param],
+    label: str,
+) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    try { conn.exec(sql, params, 0u64, .Auto)? } catch {
+        e => fail pkg_types.IndexerError.Db("${label} failed: ${e}"),
+    }
+}
+
+pub fn dao_query_checked(
+    mut conn: pg.Conn,
+    sql: str,
+    params: [pg.Param],
+    label: str,
+) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    try { conn.query(sql, params, 0u64, .Auto)? } catch {
+        e => fail pkg_types.IndexerError.Db("${label} failed: ${e}"),
+    }
+}
+
+pub fn dao_try_acquire_lock(
+    mut conn: pg.Conn,
+    chain_id: i64,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT pg_try_advisory_lock(hashtext('ekubo-indexer-' || $1::text)) AS acquired",
+        params,
+        "pg_try_advisory_lock",
+    )?
+    if res.rows.is_empty() {
+        return false
+    }
+    pkg_types.cell_req_bool(res.rows[0u64], 0u64, "acquired")?
+}
+
+pub fn dao_release_lock(
+    mut conn: pg.Conn,
+    chain_id: i64,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT pg_advisory_unlock(hashtext('ekubo-indexer-' || $1::text))",
+        params,
+        "pg_advisory_unlock",
+    )?
+    if res.rows.is_empty() {
+        fail pkg_types.IndexerError.Db("Failed to release lock for chain ID ${chain_id}")
+    }
+}
+
+pub fn dao_load_cursor(
+    mut conn: pg.Conn,
+    chain_id: i64,
+) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT order_key, unique_key FROM indexer_cursor WHERE chain_id = $1",
+        params,
+        "loadCursor",
+    )?
+    if res.rows.is_empty() {
+        return .None
+    }
+    let row = res.rows[0u64]
+    let order_key = pkg_types.cell_req_i64(row, 0u64, "order_key")?
+    let unique_key = pkg_types.cell_opt_u256(row, 1u64, "unique_key")?
+    .Some(pkg_types.IndexerCursor { order_key, unique_key })
+}
+
+pub fn dao_load_previous_block_cursor(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    before: i64,
+) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_i64(before)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT block_number, block_hash FROM blocks WHERE chain_id = $1 AND block_number < $2 ORDER BY block_number DESC LIMIT 1",
+        params,
+        "loadPreviousBlockCursor",
+    )?
+    if res.rows.is_empty() {
+        return .None
+    }
+    let row = res.rows[0u64]
+    let order_key = pkg_types.cell_req_i64(row, 0u64, "block_number")?
+    let block_hash = pkg_types.cell_req_u256(row, 1u64, "block_hash")?
+    .Some(pkg_types.IndexerCursor { order_key, unique_key: .Some(block_hash) })
+}
+
+pub fn dao_load_stored_block_hashes(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    from: i64,
+    to: i64,
+) -> Map<i64, uint.U256> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(from),
+        pkg_types.param_i64(to),
+    ]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT block_number, block_hash FROM blocks WHERE chain_id = $1 AND block_number BETWEEN $2 AND $3",
+        params,
+        "loadStoredBlockHashes",
+    )?
+    let out = Map.new<i64, uint.U256>()
+    for i in 0u64..res.rows.len() {
+        let row = res.rows[i]
+        let bn = pkg_types.cell_req_i64(row, 0u64, "block_number")?
+        let bh = pkg_types.cell_req_u256(row, 1u64, "block_hash")?
+        out.insert(bn, bh)
+    }
+    out
+}
+
+pub fn dao_load_finalized_cursor(
+    mut conn: pg.Conn,
+    chain_id: i64,
+) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT finalized_order_key, finalized_unique_key FROM indexer_cursor WHERE chain_id = $1 AND finalized_order_key IS NOT NULL AND finalized_order_key <= order_key",
+        params,
+        "loadFinalizedCursor",
+    )?
+    if res.rows.is_empty() {
+        return .None
+    }
+    let row = res.rows[0u64]
+    let .Some(order_key) = pkg_types.cell_opt_i64(row, 0u64, "finalized_order_key")? else {
+        return .None
+    }
+    let unique_key = pkg_types.cell_opt_u256(row, 1u64, "finalized_unique_key")?
+    .Some(pkg_types.IndexerCursor { order_key, unique_key })
+}
+
+pub fn dao_write_cursor(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    cursor: pkg_types.IndexerCursor,
+    expected_cursor: pkg_types.IndexerCursor,
+    head: Option<pkg_types.BlockHead>,
+) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let head_num: Option<i64> = match head { .Some(h) => .Some(h.number), .None => .None }
+    let head_hash: Option<uint.U256> = match head { .Some(h) => .Some(h.hash), .None => .None }
+    let head_time: Option<i64> = match head { .Some(h) => .Some(h.time_ms), .None => .None }
+    let head_base_fee: Option<uint.U256> = match head { .Some(h) => h.base_fee_per_gas, .None => .None }
+
+    let params: [pg.Param; 9] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(cursor.order_key),
+        pkg_types.param_numeric_opt_u256(cursor.unique_key),
+        pkg_types.param_opt_i64(head_num),
+        pkg_types.param_numeric_opt_u256(head_hash),
+        pkg_types.param_opt_timestamptz_ms(head_time),
+        pkg_types.param_numeric_opt_u256(head_base_fee),
+        pkg_types.param_i64(expected_cursor.order_key),
+        pkg_types.param_numeric_opt_u256(expected_cursor.unique_key),
+    ]
+    let sql = "INSERT INTO indexer_cursor (chain_id, order_key, unique_key, last_updated, head_block_number, head_block_hash, head_block_time, head_base_fee_per_gas) VALUES ($1, $2, $3, NOW(), $4, $5, $6, $7) ON CONFLICT (chain_id) DO UPDATE SET order_key = excluded.order_key, unique_key = excluded.unique_key, last_updated = NOW(), finalized_order_key = CASE WHEN indexer_cursor.finalized_order_key > excluded.order_key THEN NULL ELSE indexer_cursor.finalized_order_key END, finalized_unique_key = CASE WHEN indexer_cursor.finalized_order_key > excluded.order_key THEN NULL ELSE indexer_cursor.finalized_unique_key END, head_block_number = excluded.head_block_number, head_block_hash = excluded.head_block_hash, head_block_time = excluded.head_block_time, head_base_fee_per_gas = CASE WHEN excluded.head_block_number IS NULL THEN NULL ELSE COALESCE(excluded.head_base_fee_per_gas, indexer_cursor.head_base_fee_per_gas) END WHERE indexer_cursor.order_key = $8 AND indexer_cursor.unique_key IS NOT DISTINCT FROM $9 RETURNING order_key, unique_key"
+    let res = dao_query_checked(mut conn, sql, params, "writeCursor")?
+    if res.rows.is_empty() {
+        let desc = pkg_types.IndexerCursor.describe(.Some(expected_cursor))
+        fail pkg_types.IndexerError.Db("Refused to overwrite cursor because database state differed from expected (expected: ${desc})")
+    }
+    cursor
+}
+
+pub fn dao_update_finalized_cursor(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    expected_cursor: pkg_types.IndexerCursor,
+    finalized_cursor: pkg_types.IndexerCursor,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 5] = [
+        pkg_types.param_i64(finalized_cursor.order_key),
+        pkg_types.param_numeric_opt_u256(finalized_cursor.unique_key),
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(expected_cursor.order_key),
+        pkg_types.param_numeric_opt_u256(expected_cursor.unique_key),
+    ]
+    let sql = "UPDATE indexer_cursor SET finalized_order_key = $1, finalized_unique_key = $2, last_updated = NOW() WHERE chain_id = $3 AND order_key = $4 AND unique_key IS NOT DISTINCT FROM $5"
+    let count = dao_exec_checked(mut conn, sql, params, "updateFinalizedCursor")?
+    if count == 0i64 {
+        let exp_desc = pkg_types.IndexerCursor.describe(.Some(expected_cursor))
+        let fin_desc = pkg_types.IndexerCursor.describe(.Some(finalized_cursor))
+        fail pkg_types.IndexerError.Db("Failed to update finalized cursor, expected cursor: ${exp_desc}, finalized: ${fin_desc}")
+    }
+}
+
+pub fn dao_delete_old_block_numbers(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    invalidated_block_number: i64,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 2] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(invalidated_block_number),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "DELETE FROM blocks WHERE chain_id = $1 AND block_number >= $2",
+        params,
+        "deleteOldBlockNumbers",
+    )?
+}
+
+/// Inserts a `blocks` row only when `num_events != 0` (migration `00122`).
+pub fn dao_insert_block(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    number: i64,
+    hash: uint.U256,
+    time_ms: i64,
+    num_events: i32,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    if num_events == 0i32 {
+        return
+    }
+    let params: [pg.Param; 5] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(number),
+        pkg_types.param_numeric_u256(hash),
+        pkg_types.param_timestamptz_ms(time_ms),
+        pkg_types.param_i32(num_events),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events) VALUES ($1, $2, $3, $4, $5)",
+        params,
+        "insertBlock",
+    )?
+}
+
+/// Inserts a `blocks` row with `ON CONFLICT DO NOTHING`, no-oping when `num_events == 0`.
+pub fn dao_insert_block_if_absent(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    number: i64,
+    hash: uint.U256,
+    time_ms: i64,
+    num_events: i32,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    if num_events == 0i32 {
+        return
+    }
+    let params: [pg.Param; 5] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(number),
+        pkg_types.param_numeric_u256(hash),
+        pkg_types.param_timestamptz_ms(time_ms),
+        pkg_types.param_i32(num_events),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (chain_id, block_number) DO NOTHING",
+        params,
+        "insertBlockIfAbsent",
+    )?
+}
+
+pub fn dao_refresh_pool_states_swapped_in(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    block_number: i64,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_i64(block_number)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT DISTINCT pool_key_id FROM swaps WHERE chain_id = $1 AND block_number = $2",
+        params,
+        "refreshPoolStatesSwappedIn(select)",
+    )?
+    let out: Vec<str> = []
+    for i in 0u64..res.rows.len() {
+        let pk_id = pkg_types.cell_req_i64(res.rows[i], 0u64, "pool_key_id")?
+        let rparams: [pg.Param; 1] = [pkg_types.param_i64(pk_id)]
+        let _ = dao_query_checked(
+            mut conn,
+            "SELECT refresh_pool_state($1::int8)",
+            rparams,
+            "refresh_pool_state",
+        )?
+        out.push(std.text.show(pk_id))
+    }
+    out
+}
+
+pub fn dao_pool_states_snapshot(
+    mut conn: pg.Conn,
+    chain_id: i64,
+) -> Map<str, str> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT ps.pool_key_id, concat_ws(',', ps.sqrt_ratio, ps.tick, ps.liquidity, ps.last_event_id, ps.last_position_update_event_id) AS state FROM pool_states ps JOIN pool_keys pk USING (pool_key_id) WHERE pk.chain_id = $1",
+        params,
+        "poolStatesSnapshot",
+    )?
+    let out = Map.new<str, str>()
+    for i in 0u64..res.rows.len() {
+        let row = res.rows[i]
+        let pk_id = pkg_types.cell_req_str(row, 0u64, "pool_key_id")?
+        let state = pkg_types.cell_req_str(row, 1u64, "state")?
+        out.insert(move pk_id, move state)
+    }
+    out
+}
+
+pub fn dao_rows_referencing_block(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    block_number: i64,
+) -> Map<str, i64> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT DISTINCT cl.relname AS table_name FROM pg_constraint c JOIN pg_class cl ON cl.oid = c.conrelid JOIN pg_namespace ns ON ns.oid = cl.relnamespace WHERE c.contype = 'f' AND c.confrelid = 'public.blocks'::regclass AND ns.nspname = 'public'",
+        [],
+        "rowsReferencingBlock(tables)",
+    )?
+    let out = Map.new<str, i64>()
+    for i in 0u64..res.rows.len() {
+        let table_name = pkg_types.cell_req_str(res.rows[i], 0u64, "table_name")?
+        let quoted = try { pg.quote_ident(table_name)? } catch {
+            e => fail pkg_types.IndexerError.Db("invalid table identifier ${table_name}: ${e}"),
+        }
+        let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_i64(block_number)]
+        let cnt_res = dao_query_checked(
+            mut conn,
+            "SELECT count(*) AS n FROM ${quoted} WHERE chain_id = $1 AND block_number = $2",
+            params,
+            "rowsReferencingBlock(${table_name})",
+        )?
+        if !cnt_res.rows.is_empty() {
+            let n = pkg_types.cell_req_i64(cnt_res.rows[0u64], 0u64, "n")?
+            if n > 0i64 {
+                out.insert(move table_name, n)
+            }
+        }
+    }
+    out
+}
+
+pub fn dao_load_discovered_addresses(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    source: pkg_types.DiscoveredAddressSource,
+) -> Vec<abi.Address20> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    match source.kind {
+        .ZeroSeedLaunchToken => {
+            let params: [pg.Param; 2] = [
+                pkg_types.param_i64(chain_id),
+                pkg_types.param_numeric_u256(source.address.to_u256()),
+            ]
+            let res = dao_query_checked(
+                mut conn,
+                "SELECT token FROM zero_seed_launch_created WHERE chain_id = $1 AND emitter = $2",
+                params,
+                "loadDiscoveredAddresses",
+            )?
+            let out: Vec<abi.Address20> = []
+            for i in 0u64..res.rows.len() {
+                let tok = pkg_types.cell_req_u256(res.rows[i], 0u64, "token")?
+                let addr = try { abi.Address20.from_u256(tok)? } catch {
+                    std.Overflow { .. } => fail pkg_types.IndexerError.Db("zero_seed_launch_created.token overflows Address20"),
+                }
+                out.push(addr)
+            }
+            out
+        }
+    }
+}

@@ -1,0 +1,605 @@
+/// Unit tests for `pkg_db_stream` ported from `blockStream.test.ts`, `blockSnapshot.test.ts`,
+/// `blockStreamOutage.test.ts`, `rollbackGuard.test.ts`, `streamEndpoints.test.ts`,
+/// `advisoryLockPoll.test.ts`, migration runner parsing, and `drain_limit_order_levels`.
+namespace pkg_db_stream
+
+priv fn u256_of(v: u64) -> uint.U256 {
+    uint.U256.from_u64(v)
+}
+
+priv fn mk_head(number: i64, hash_val: u64, ts_ms: i64) -> pkg_types.ChainHead {
+    let h = u256_of(hash_val)
+    pkg_types.ChainHead {
+        number,
+        hash_hex: abi.format_hex_u256(h),
+        hash: h,
+        timestamp_ms: ts_ms,
+        base_fee_per_gas: .None,
+    }
+}
+
+priv fn mk_digest(hash_val: u64, log_count: u64) -> pkg_types.BlockDigest {
+    let h = u256_of(hash_val)
+    pkg_types.BlockDigest {
+        hash_hex: abi.format_hex_u256(h),
+        hash: h,
+        log_count,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Migrations
+// ---------------------------------------------------------------------------
+
+test "migration filename filtering and display names" {
+    assert(is_migration_filename("00001_chain_tables"))
+    assert(is_migration_filename("00139_mev-capture_v21.sql"))
+    assert(!is_migration_filename("0001_too_short"))
+    assert(!is_migration_filename("README.md"))
+    assert(!is_migration_filename("abcde_not_digits"))
+    assert(migration_display_name("00001_chain_tables") == "chain_tables")
+    assert(migration_display_name("00042_add-pool_fee-index") == "add pool_fee index")
+}
+
+test "migration entries sort and validate sequential ids" {
+    let entries: Vec<std.sys.DirEntry> = [
+        std.sys.DirEntry { name: "00002_second-step", kind: .Dir, hidden: false },
+        std.sys.DirEntry { name: "README.md", kind: .File, hidden: false },
+        std.sys.DirEntry { name: "00001_first_step", kind: .Dir, hidden: false },
+        std.sys.DirEntry { name: "00003_third.sql", kind: .File, hidden: false },
+    ]
+    let parsed = parse_migration_entries("/app/migrations", entries)?
+    assert(parsed.len() == 3u64)
+    assert(parsed[0u64].migration_id == 1i32)
+    assert(parsed[0u64].name == "first_step")
+    assert(parsed[0u64].path == "/app/migrations/00001_first_step")
+    assert(parsed[0u64].is_dir)
+    assert(parsed[1u64].migration_id == 2i32)
+    assert(parsed[1u64].name == "second step")
+    assert(parsed[2u64].migration_id == 3i32)
+    assert(!parsed[2u64].is_dir)
+}
+
+test "migration numbering rejects gaps" {
+    let entries: Vec<std.sys.DirEntry> = [
+        std.sys.DirEntry { name: "00001_a", kind: .Dir, hidden: false },
+        std.sys.DirEntry { name: "00002_b", kind: .Dir, hidden: false },
+        std.sys.DirEntry { name: "00004_d", kind: .Dir, hidden: false },
+    ]
+    let failed = false
+    let _ = try { parse_migration_entries("/m", entries)? } catch {
+        pkg_types.IndexerError.Validation(msg) => {
+            assert(msg.contains("Inconsistency in migration numbering at: 2"))
+            failed = true
+            let empty: Vec<MigrationEntry> = []
+            empty
+        }
+        _ => {
+            assert(false)
+            let empty: Vec<MigrationEntry> = []
+            empty
+        }
+    }
+    assert(failed)
+}
+
+// ---------------------------------------------------------------------------
+// Advisory lock backoff
+// ---------------------------------------------------------------------------
+
+test "advisory lock backoff doubles to 1000ms cap" {
+    assert(advisory_lock_next_delay_ms(0u64) == 100u64)
+    assert(advisory_lock_next_delay_ms(100u64) == 200u64)
+    assert(advisory_lock_next_delay_ms(200u64) == 400u64)
+    assert(advisory_lock_next_delay_ms(400u64) == 800u64)
+    assert(advisory_lock_next_delay_ms(800u64) == 1_000u64)
+    assert(advisory_lock_next_delay_ms(1_000u64) == 1_000u64)
+}
+
+// ---------------------------------------------------------------------------
+// Limit order draining
+// ---------------------------------------------------------------------------
+
+test "drain limit order levels multi level and insufficient depth" {
+    let levels: Vec<LimitOrderLevelRow> = [
+        LimitOrderLevelRow { level: 100i32, depth: u256_of(40u64) },
+        LimitOrderLevelRow { level: 105i32, depth: u256_of(60u64) },
+        LimitOrderLevelRow { level: 110i32, depth: u256_of(50u64) },
+    ]
+    let deltas = drain_limit_order_levels(levels, false, u256_of(75u64), 100i32, 110i32)?
+    assert(deltas.len() == 2u64)
+    assert(deltas[0u64].level == 100i32)
+    assert(deltas[0u64].depth_delta.to_dec_str() == "-40")
+    assert(deltas[1u64].level == 105i32)
+    assert(deltas[1u64].depth_delta.to_dec_str() == "-35")
+    assert(!deltas[0u64].is_token1)
+
+    let zero_deltas = drain_limit_order_levels(levels, true, uint.U256.ZERO, 110i32, 100i32)?
+    assert(zero_deltas.is_empty())
+
+    let failed = false
+    let _ = try { drain_limit_order_levels(levels, true, u256_of(200u64), 110i32, 100i32)? } catch {
+        pkg_types.IndexerError.Validation(msg) => {
+            assert(msg.contains("drained 150 of 200"))
+            failed = true
+            let empty: Vec<pkg_types.EvmLimitOrderLevelDeltaInsert> = []
+            empty
+        }
+        _ => {
+            assert(false)
+            let empty: Vec<pkg_types.EvmLimitOrderLevelDeltaInsert> = []
+            empty
+        }
+    }
+    assert(failed)
+}
+
+// ---------------------------------------------------------------------------
+// Rollback guard
+// ---------------------------------------------------------------------------
+
+test "parse max reorg depth strictly" {
+    let r_none = parse_max_reorg_depth(.None)?
+    assert(r_none is .None)
+    let r_blank = parse_max_reorg_depth(.Some("   "))?
+    assert(r_blank is .None)
+    let r_128 = parse_max_reorg_depth(.Some("128"))?
+    assert(r_128 == .Some(128i64))
+
+    let bad: [str; 5] = ["0", "-1", "1.5", "abc", "1e400"]
+    for i in 0u64..bad.len() {
+        let threw = false
+        let _ = try { parse_max_reorg_depth(.Some(bad[i].clone()))? } catch {
+            pkg_types.IndexerError.Config(msg) => {
+                assert(msg.contains("MAX_REORG_DEPTH"))
+                threw = true
+                .None
+            }
+            _ => { assert(false); .None }
+        }
+        assert(threw)
+    }
+}
+
+test "rollback guard refusal message and depth checks" {
+    let refusal = RollbackRefusal {
+        reason: .ExceedsMaxReorgDepth,
+        from_block: 1000i64,
+        to_block: .Some(0i64),
+        depth: 1000i64,
+        finalized_block: .None,
+        failed_finalized_block: .None,
+        max_reorg_depth: .Some(64i64),
+    }
+    let expected = "Refusing rollback (exceeds_max_reorg_depth) from block 1000 to block 0, depth at least 1000; finalized block unknown, MAX_REORG_DEPTH 64. Nothing was deleted. Check the RPC endpoint before any manual recovery."
+    assert(format_rollback_refusal(refusal) == expected)
+
+    let cursor = pkg_types.IndexerCursor { order_key: 1000i64, unique_key: .Some(u256_of(1000u64)) }
+    let ok = try {
+        assert_rollback_depth_allowed(1i64, cursor, 0i64, .None)?
+        assert_rollback_depth_allowed(1i64, cursor, 936i64, .Some(64i64))?
+        true
+    } catch { _ => false }
+    assert(ok)
+
+    let refused = false
+    let _ = try { assert_rollback_depth_allowed(1i64, cursor, 935i64, .Some(64i64))? } catch {
+        pkg_types.IndexerError.RollbackRefused(msg) => {
+            assert(msg.contains("exceeds_max_reorg_depth"))
+            assert(msg.contains("depth at least 65"))
+            refused = true
+        }
+        _ => assert(false),
+    }
+    assert(refused)
+
+    let fin_refused = false
+    let _ = try { check_recovery_walk_allowed(1i64, cursor, 900i64, .Some(900i64), .None)? } catch {
+        pkg_types.IndexerError.RollbackRefused(msg) => {
+            assert(msg.contains("finalized_history_not_canonical"))
+            fin_refused = true
+        }
+        _ => assert(false),
+    }
+    assert(fin_refused)
+
+    let before_above_ok = try {
+        check_recovery_walk_allowed(1i64, cursor, 1001i64, .Some(900i64), .Some(1i64))?
+        true
+    } catch { _ => false }
+    assert(before_above_ok)
+}
+
+// ---------------------------------------------------------------------------
+// Stream endpoints & RPC records
+// ---------------------------------------------------------------------------
+
+test "stream endpoints validation and alchemy cap" {
+    let single = require_starknet_rpc_url(.Some(" https://rpc.example/v2/key "))?
+    assert(single == "https://rpc.example/v2/key")
+
+    let list = require_evm_rpc_urls(.Some("https://a.example/v2/k, https://b.example/?dkey=d"))?
+    assert(list.len() == 2u64)
+    assert(list[0u64] == "https://a.example/v2/k")
+    assert(list[1u64] == "https://b.example/?dkey=d")
+
+    let dup_failed = false
+    let _ = try { require_evm_rpc_urls(.Some("https://a.example,https://a.example"))? } catch {
+        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("twice")); dup_failed = true; let empty: Vec<str> = []; empty }
+        _ => { assert(false); let empty: Vec<str> = []; empty }
+    }
+    assert(dup_failed)
+
+    let secret_url = "wss://rpc.example/secret-token-123"
+    let leaked = false
+    let scheme_failed = false
+    let _ = try { require_starknet_rpc_url(.Some(secret_url))? } catch {
+        pkg_types.IndexerError.Config(msg) => {
+            scheme_failed = true
+            if msg.contains("secret-token-123") { leaked = true }
+            ""
+        }
+        _ => { assert(false); "" }
+    }
+    assert(scheme_failed && !leaked)
+
+    assert(is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/abc"))
+    assert(is_alchemy_rpc_url("https://alchemyapi.io/v2/abc"))
+    assert(!is_alchemy_rpc_url("https://rpc.example/v2/abc"))
+
+    let alchemy_urls: Vec<str> = ["https://eth-mainnet.g.alchemy.com/v2/abc"]
+    let ok_cap = try { assert_alchemy_log_range(alchemy_urls, 10_000i64, "GET_LOGS_RANGE_SIZE")?; true } catch { _ => false }
+    assert(ok_cap)
+
+    let over_cap = false
+    let _ = try { assert_alchemy_log_range(alchemy_urls, 10_001i64, "GET_LOGS_RANGE_SIZE")? } catch {
+        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("10000")); over_cap = true }
+        _ => assert(false),
+    }
+    assert(over_cap)
+}
+
+test "rpc record validation and representable index" {
+    let idx0 = require_representable_index(0i64, 10i64, "log index")?
+    assert(idx0 == 0i64)
+    let idx_max = require_representable_index(65_535i64, 10i64, "log index")?
+    assert(idx_max == 65_535i64)
+    let bad_idx = false
+    let _ = try { require_representable_index(65_536i64, 10i64, "log index")? } catch {
+        pkg_types.IndexerError.Validation(_) => { bad_idx = true; 0i64 }
+        _ => 0i64
+    }
+    assert(bad_idx)
+
+    let seen_tok = Set.new<str>()
+    let tok_ok = try {
+        check_continuation_token(.None, mut seen_tok)?
+        check_continuation_token(.Some("p1"), mut seen_tok)?
+        true
+    } catch { _ => false }
+    assert(tok_ok)
+    let tok_dup = false
+    let _ = try { check_continuation_token(.Some("p1"), mut seen_tok)? } catch {
+        pkg_types.IndexerError.Rpc(_) => { tok_dup = true }
+        _ => ()
+    }
+    assert(tok_dup)
+
+    let seen_ev = Map.new<str, str>()
+    let ev_ok = try {
+        record_event_identity(mut seen_ev, 10i64, u256_of(0xaau64), "0:0")?
+        record_event_identity(mut seen_ev, 10i64, u256_of(0xaau64), "0:1")?
+        true
+    } catch { _ => false }
+    assert(ev_ok)
+    let mixed = false
+    let _ = try { record_event_identity(mut seen_ev, 10i64, u256_of(0xbbu64), "0:2")? } catch {
+        pkg_types.IndexerError.Rpc(msg) => { assert(msg.contains("Mixed")); mixed = true }
+        _ => ()
+    }
+    assert(mixed)
+    let dup_pos = false
+    let _ = try { record_event_identity(mut seen_ev, 10i64, u256_of(0xaau64), "0:1")? } catch {
+        pkg_types.IndexerError.Rpc(msg) => { assert(msg.contains("Duplicate")); dup_pos = true }
+        _ => ()
+    }
+    assert(dup_pos)
+}
+
+// ---------------------------------------------------------------------------
+// BlockStreamState pure state machine
+// ---------------------------------------------------------------------------
+
+test "block stream rate observation and window anchoring" {
+    let opts = block_stream_defaults()
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .None }, opts, 0i64)?
+    // Before rate is measured, window width is max_log_range_blocks / 2 = 500
+    assert(reorg_window_blocks_for(st, opts) == 500i64)
+    observe_block_rate(mut st, 100i64, 1_000_000i64)
+    assert(st.block_rate is .None)
+    // Less than 30s elapsed: still no rate
+    observe_block_rate(mut st, 110i64, 1_020_000i64)
+    assert(st.block_rate is .None)
+    // Full 30s baseline: 60 blocks / 30s = 2.0 blk/s -> 240 blocks for 120s window
+    observe_block_rate(mut st, 160i64, 1_030_000i64)
+    assert(reorg_window_blocks_for(st, opts) == 240i64)
+    // Rise-only under 30s: 15 blocks in 5s = 3.0 blk/s raises rate (sample stays at 160, 1030)
+    observe_block_rate(mut st, 175i64, 1_035_000i64)
+    assert(reorg_window_blocks_for(st, opts) == 360i64)
+    // Halt (0 advanced over 40s from sample at 160, 1030) preserves trusted rate rather than setting 0
+    observe_block_rate(mut st, 160i64, 1_070_000i64)
+    assert(reorg_window_blocks_for(st, opts) == 360i64)
+
+    // Window never starts above cursor_block + 1 even if finalized overtook cursor
+    st.finalized = .Some(mk_head(150i64, 150u64, 0i64))
+    let w = window_for(st, 200i64, opts)
+    assert(w.from == 101i64)
+    assert(w.to == 200i64)
+}
+
+test "block stream poll interval drain ceiling and backoff" {
+    let opts = BlockStreamOptions {
+        poll_interval_ms: 2_000i64,
+        max_poll_interval_ms: 30_000i64,
+        quiet_polls_before_backoff: 3i64,
+        max_log_range_blocks: 1_000i64,
+        reorg_window_seconds: 120i64,
+        finalized_refresh_interval_ms: 30_000i64,
+        heartbeat_interval_ms: 10_000i64,
+        provider_outage_budget_ms: 600_000i64,
+    }
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 10i64, unique_key: .None }, opts, 0i64)?
+    assert(poll_interval_for(st, opts) == 2_000i64)
+    st.quiet_polls = 4i64
+    assert(poll_interval_for(st, opts) == 4_000i64)
+    // Huge quiet_polls must not overflow and must clamp to ceiling
+    st.quiet_polls = 100_000i64
+    assert(poll_interval_for(st, opts) == 30_000i64)
+
+    // Drain ceiling caps interval: rate=100 blk/s, window=500, drain=500 => 5000ms
+    st.block_rate = .Some(100.0)
+    assert(poll_interval_for(st, opts) == 5_000i64)
+}
+
+test "block stream seed gap rollback and finality ordering" {
+    let opts = block_stream_defaults()
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(u256_of(100u64)) }, opts, 1_000i64)?
+    let digests = Map.new<i64, pkg_types.BlockDigest>()
+    digests.insert(95i64, mk_digest(95u64, 1u64))
+    digests.insert(98i64, mk_digest(98u64, 2u64))
+    digests.insert(101i64, mk_digest(101u64, 1u64))
+    assert(reconcile_window(mut st, digests, 90i64, 105i64) is .None)
+    assert(st.seeded)
+    assert(st.emitted.len() == 2u64)
+
+    // One-sided gap check finds block 98 missing from store
+    let stored = Map.new<i64, uint.U256>()
+    stored.insert(95i64, u256_of(95u64))
+    assert(first_unstored_block(digests, stored, 90i64, 100i64) == .Some(98i64))
+
+    // Rollback preserves landing block hash when recorded
+    let next_digests = Map.new<i64, pkg_types.BlockDigest>()
+    next_digests.insert(95i64, mk_digest(95u64, 1u64))
+    next_digests.insert(98i64, mk_digest(999u64, 2u64))
+    let inv = reconcile_window(mut st, next_digests, 90i64, 100i64)
+    assert(inv is .Some(pkg_types.IndexerCursor { order_key: 97i64, unique_key: .None }))
+    assert(st.cursor_block == 97i64)
+
+    // Reorg at 96 lands on recorded 95 with its hash
+    let inv2 = rollback_to(mut st, 96i64)
+    assert(inv2.order_key == 95i64)
+    assert(inv2.unique_key == .Some(u256_of(95u64)))
+
+    // Backwards finalized is ignored; forward finalized held back until cursor reaches it
+    assert(record_pending_finalized(mut st, mk_head(98i64, 98u64, 2_000i64), 2_000i64))
+    assert(!record_pending_finalized(mut st, mk_head(90i64, 90u64, 3_000i64), 3_000i64))
+    assert(can_accept_pending_finalized(st, 98i64) is .None)
+    finish_tick(mut st, 98i64, u256_of(98u64), opts)
+    let ready = can_accept_pending_finalized(st, 98i64)
+    assert(ready is .Some(_))
+    let bad_fin = false
+    let _ = try { accept_pending_finalized(mut st, u256_of(123u64))? } catch {
+        pkg_types.IndexerError.Rpc(_) => { bad_fin = true }
+        _ => ()
+    }
+    assert(bad_fin)
+    let ok_fin = try { accept_pending_finalized(mut st, u256_of(98u64))?; true } catch { _ => false }
+    assert(ok_fin)
+    let fin_msg = finalize_if_due(mut st)
+    assert(fin_msg == .Some(pkg_types.IndexerCursor { order_key: 98i64, unique_key: .Some(u256_of(98u64)) }))
+    assert(finalize_if_due(mut st) is .None)
+
+    // Tail empty head emitted only when anchor > cursor_block and no fresh block at anchor
+    let tail = tail_empty_head(st, .Some(97i64), mk_head(102i64, 102u64, 4_000i64))
+    assert(tail is .Some(_))
+    assert(tail_empty_head(st, .Some(102i64), mk_head(102i64, 102u64, 4_000i64)) is .None)
+}
+
+test "block stream outage backoff stale snapshots and recovery helpers" {
+    let opts = BlockStreamOptions {
+        poll_interval_ms: 10i64,
+        max_poll_interval_ms: 40i64,
+        quiet_polls_before_backoff: 5i64,
+        max_log_range_blocks: 100i64,
+        reorg_window_seconds: 120i64,
+        finalized_refresh_interval_ms: 10i64,
+        heartbeat_interval_ms: 100i64,
+        provider_outage_budget_ms: 100i64,
+    }
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 50i64, unique_key: .None }, opts, 0i64)?
+    let d1 = try { backoff_after_read_failure(mut st, opts, false, 1_000i64, "503")? } catch { _ => 0i64 }
+    let d2 = try { backoff_after_read_failure(mut st, opts, false, 1_010i64, "503")? } catch { _ => 0i64 }
+    let d3 = try { backoff_after_read_failure(mut st, opts, false, 1_030i64, "503")? } catch { _ => 0i64 }
+    assert(d1 == 10i64 && d2 == 20i64 && d3 == 40i64)
+
+    record_range_failure_cap(mut st, 90i64)
+    record_range_failure_cap(mut st, 80i64)
+    record_range_failure_cap(mut st, 95i64)
+    assert(st.range_cap == .Some(80i64))
+    on_endpoint_switched(mut st)
+    assert(st.range_cap is .None)
+    assert(!st.last_read_failed)
+    assert(st.failed_reads == 3u64)
+
+    // Outage budget exceeded fails Timeout
+    let timed_out = false
+    let _ = try { backoff_after_read_failure(mut st, opts, false, 1_200i64, "503")? } catch {
+        pkg_types.IndexerError.Timeout(_) => { timed_out = true; 0i64 }
+        _ => 0i64
+    }
+    assert(timed_out)
+
+    clear_read_failures(mut st)
+    assert(st.failed_reads == 0u64)
+    assert(st.failing_since_ms is .None)
+
+    // Stale snapshots allowed up to MAX_STALE_SNAPSHOTS
+    for _i in 0u64..MAX_STALE_SNAPSHOTS {
+        assert(record_stale_snapshot(mut st))
+    }
+    assert(!record_stale_snapshot(mut st))
+    clear_stale_snapshots(mut st)
+    assert(st.stale_snapshots == 0u64)
+
+    // Recovery candidate & finalized_above
+    let cand = pkg_types.IndexerCursor { order_key: 20i64, unique_key: .Some(u256_of(0x14u64)) }
+    let verified = verify_recovery_candidate(cand, .Some(mk_head(20i64, 0x14u64, 1_000i64)), 1000i64)?
+    assert(verified == .Some(cand))
+    let jumped = maybe_finalized_above(
+        cand,
+        1000i64,
+        .Some(mk_head(960i64, 0x3c0u64, 1_000i64)),
+        .Some(mk_head(960i64, 0x3c0u64, 1_000i64)),
+    )
+    assert(jumped.order_key == 960i64)
+    assert(jumped.unique_key == .Some(u256_of(0x3c0u64)))
+    let stayed = maybe_finalized_above(
+        cand,
+        1000i64,
+        .Some(mk_head(960i64, 0x3c0u64, 1_000i64)),
+        .Some(mk_head(960i64, 0xbadu64, 1_000i64)),
+    )
+    assert(stayed == cand)
+}
+
+test "run_migrations disables worker io_timeout_ms during slow DDL and restores it afterwards" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (_, nonce) = std.sys.Fs.temp_seed("mig")
+        let tmp_dir = "/tmp/ekubo-mig-timeout-test-${nonce}"
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        let sql_bytes = std.bytes.of_str("SELECT 1;")
+        std.sys.Fs.write("${tmp_dir}/00001_slow-ddl.sql", sql_bytes)?
+
+        let lo = std.sys.Ipv4Addr.from_bits(0x7f000001u32)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(lo, 0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let ok_client = false
+        scope {
+            let server = fork {
+                let acc = try { std.sys.Net.accept(listener)? }
+                if move acc is .Ok(client_in) {
+                    let client = move client_in
+                    let rx = std.bytes.Bytes.with_capacity(512u64)
+
+                    // 0. Startup -> AuthenticationOk + ReadyForQuery('I')
+                    let _ = try std.sys.Net.recv_upto(client, mut rx, 512u64)
+                    let auth_ready: [u8; 15] = [
+                        'R', 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'I',
+                    ]
+                    let _ = try std.sys.Net.send(client, auth_ready)
+
+                    // 1. SELECT to_regclass('public.migrations') -> DataRow("migrations") + CommandComplete + ReadyForQuery('I')
+                    rx.clear()
+                    let _ = try std.sys.Net.recv_upto(client, mut rx, 512u64)
+                    let reg_reply: [u8; 41] = [
+                        'D', 0u8, 0u8, 0u8, 20u8, 0u8, 1u8, 0u8, 0u8, 0u8, 10u8,
+                        'm', 'i', 'g', 'r', 'a', 't', 'i', 'o', 'n', 's',
+                        'C', 0u8, 0u8, 0u8, 13u8, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'I',
+                    ]
+                    let _ = try std.sys.Net.send(client, reg_reply)
+
+                    // 2. select migration_id as id ... -> 0 rows + CommandComplete + ReadyForQuery('I')
+                    rx.clear()
+                    let _ = try std.sys.Net.recv_upto(client, mut rx, 512u64)
+                    let cur_reply: [u8; 20] = [
+                        'C', 0u8, 0u8, 0u8, 13u8, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '0', 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'I',
+                    ]
+                    let _ = try std.sys.Net.send(client, cur_reply)
+
+                    // 3. BEGIN -> CommandComplete("BEGIN") + ReadyForQuery('T')
+                    rx.clear()
+                    let _ = try std.sys.Net.recv_upto(client, mut rx, 512u64)
+                    let begin_reply: [u8; 17] = [
+                        'C', 0u8, 0u8, 0u8, 10u8, 'B', 'E', 'G', 'I', 'N', 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'T',
+                    ]
+                    let _ = try std.sys.Net.send(client, begin_reply)
+
+                    // 4. Slow migration SQL ("SELECT 1;") -> sleep 350ms (3.5x client's 100ms io_timeout_ms!)
+                    rx.clear()
+                    let _ = try std.sys.Net.recv_upto(client, mut rx, 512u64)
+                    std.sys.Clock.sleep(std.time.Duration { ns: 350_000_000i64 })
+                    let mig_reply: [u8; 20] = [
+                        'C', 0u8, 0u8, 0u8, 13u8, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'T',
+                    ]
+                    let _ = try std.sys.Net.send(client, mig_reply)
+
+                    // 5. Extended exec: insert into migrations -> ParseComplete + BindComplete + CommandComplete("INSERT 0 1") + ReadyForQuery('T')
+                    rx.clear()
+                    let _ = try std.sys.Net.recv_upto(client, mut rx, 512u64)
+                    let ins_reply: [u8; 32] = [
+                        '1', 0u8, 0u8, 0u8, 4u8,
+                        '2', 0u8, 0u8, 0u8, 4u8,
+                        'C', 0u8, 0u8, 0u8, 15u8, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ', '1', 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'T',
+                    ]
+                    let _ = try std.sys.Net.send(client, ins_reply)
+
+                    // 6. COMMIT -> CommandComplete("COMMIT") + ReadyForQuery('I')
+                    rx.clear()
+                    let _ = try std.sys.Net.recv_upto(client, mut rx, 512u64)
+                    let commit_reply: [u8; 18] = [
+                        'C', 0u8, 0u8, 0u8, 11u8, 'C', 'O', 'M', 'M', 'I', 'T', 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'I',
+                    ]
+                    let _ = try std.sys.Net.send(client, commit_reply)
+
+                    std.sys.Net.close_quiet(move client)
+                }
+            }
+
+            let client_opt: Option<()> = try {
+                let cfg = pg.Config {
+                    host: "127.0.0.1",
+                    port,
+                    user: "postgres",
+                    database: "postgres",
+                    sslmode: .Disable,
+                    connect_timeout_ms: 2_000u64,
+                    io_timeout_ms: 100u64,
+                }
+                let conn = pg.connect(cfg)?
+                defer conn.close()
+                assert(conn.io_timeout_ms() == 100u64)
+                let applied = run_migrations_quiet(mut conn, tmp_dir)?
+                assert(applied == 1u64)
+                // Caller's worker io_timeout_ms is restored after migrations finish!
+                assert(conn.io_timeout_ms() == 100u64)
+            }
+
+            let _ = std.tasks.Task.join_ok<()>(move server)
+            ok_client = client_opt is .Some(())
+        }
+        let _ = try std.sys.Fs.remove_tree(tmp_dir)
+        assert(ok_client)
+    }
+}

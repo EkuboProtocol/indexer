@@ -1,0 +1,67 @@
+namespace pg
+
+test "silent PostgreSQL peer mid-query fails closed on io_timeout_ms instead of hanging" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lo = std.sys.Ipv4Addr.from_bits(0x7f000001u32)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(lo, 0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server = fork {
+                let acc_res = try { std.sys.Net.accept(listener)? }
+                if move acc_res is .Ok(client_in) {
+                    let client = move client_in
+                    let rx = std.bytes.Bytes.with_capacity(512u64)
+                    // Read StartupMessage from client
+                    let _ = try std.sys.Net.recv_upto(client, mut rx, 512u64)
+                    // Reply AuthenticationOk ('R', len=8, auth_type=0) + ReadyForQuery ('Z', len=5, 'I')
+                    let auth_and_ready: [u8; 15] = [
+                        'R', 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'I',
+                    ]
+                    let _ = try std.sys.Net.send(client, auth_and_ready)
+                    // Accept the client's simple query ('Q' frame), then stay silent until client times out and closes!
+                    let qbuf = std.bytes.Bytes.with_capacity(256u64)
+                    let _ = try std.sys.Net.recv_upto(client, mut qbuf, 256u64)
+                    // Hold socket open silently for 400ms (simulating dropped NAT/VPC flow)
+                    std.sys.Clock.sleep(std.time.Duration { ns: 400_000_000i64 })
+                    std.sys.Net.close_quiet(move client)
+                }
+            }
+
+            let cfg = Config {
+                host: "127.0.0.1",
+                port,
+                user: "postgres",
+                database: "postgres",
+                sslmode: .Disable,
+                connect_timeout_ms: 2_000u64,
+                io_timeout_ms: 150u64,
+            }
+            let client_chk = try {
+                let conn = connect(cfg)?
+                assert(conn.io_timeout_ms() == 150u64)
+
+                let t0 = std.sys.Clock.now()
+                let qres = try { conn.simple_query("SELECT 1")? }
+                let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+                assert(qres is .Err(_))
+                if qres is .Err(err) {
+                    let msg = std.text.show(err)
+                    assert(msg.contains("PostgreSQL read timed out"))
+                }
+                assert(conn.is_closed())
+                assert(elapsed_ms >= 100u64 && elapsed_ms < 2_000u64)
+                conn.close()
+            }
+
+            let _ = std.tasks.Task.join_ok<()>(move server)
+            client_chk?
+        }
+    }
+}

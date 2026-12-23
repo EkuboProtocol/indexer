@@ -1,0 +1,650 @@
+/// CoinGecko quota gate, credit verdict projection, off-host quota reporter,
+/// and workstation log-rule parity mirroring `src/price-sync/{quotaReport.ts,fetchers/coingeckoQuota.ts}`
+/// and `scripts/coingeckoQuotaRules.ts`.
+namespace pkg_price_monitor
+
+pub const LOW_PCT: f64 = 5.0
+pub const PACE_GRACE_MS: i64 = 48i64 * 3_600_000i64
+pub const PACE_ALERT_FRACTION: f64 = 0.95
+pub const COINGECKO_QUOTA_PAUSE_MS: i64 = 6i64 * 60i64 * 60i64 * 1_000i64
+pub const COINGECKO_CREDITS_CHECK_INTERVAL_MS: i64 = 60i64 * 60i64 * 1_000i64
+pub const COINGECKO_REOPEN_MIN_REMAINING: i64 = 1_000i64
+pub const QUOTA_REPORT_TIMEOUT_MS: u64 = 15_000u64
+
+pub const QUOTA_EXHAUSTED_MARKER: str = "COINGECKO_QUOTA_EXHAUSTED"
+pub const QUOTA_RESTORED_MARKER: str = "COINGECKO_QUOTA_RESTORED"
+pub const CREDITS_MARKER: str = "COINGECKO_CREDITS"
+
+@derive(Copy, Eq, Show)
+pub struct MonthProjection {
+    pub elapsed_ms: i64
+    pub per_day: f64
+    pub projected: f64
+    pub next_reset_ms: i64
+}
+
+pub fn project_month_end_ms(used: f64, at_ms: i64) -> MonthProjection {
+    let ym = civil_year_month_from_ms(at_ms)
+    let month_start = utc_ms(ym.year, ym.month, 1i64, 0i64, 0i64, 0i64)
+    let next_year = if ym.month == 12i64 { ym.year + 1i64 } else { ym.year }
+    let next_month = if ym.month == 12i64 { 1i64 } else { ym.month + 1i64 }
+    let next_reset = utc_ms(next_year, next_month, 1i64, 0i64, 0i64, 0i64)
+    let elapsed_ms = at_ms - month_start
+    if elapsed_ms <= 0i64 {
+        return MonthProjection {
+            elapsed_ms,
+            per_day: 1.0e308,
+            projected: 1.0e308,
+            next_reset_ms: next_reset,
+        }
+    }
+    let elapsed_f = elapsed_ms.to_f64()
+    let month_len_f = (next_reset - month_start).to_f64()
+    MonthProjection {
+        elapsed_ms,
+        per_day: (used * 86_400_000.0) / elapsed_f,
+        projected: (used * month_len_f) / elapsed_f,
+        next_reset_ms: next_reset,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CreditReading {
+    pub limit: Option<f64> = .None
+    pub used: Option<f64> = .None
+    pub remaining: Option<f64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuotaVerdict {
+    pub exhausted: bool = false
+    pub low: bool = false
+    pub pace: bool = false
+}
+
+@derive(Eq, Show)
+pub struct QuotaReportBody {
+    pub kind: str
+    pub ok: bool
+    pub exhausted: bool
+    pub low: bool
+    pub pace: bool
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && v != (1.0 / 0.0) && v != (-1.0 / 0.0)
+}
+
+priv fn on_pace(reading: CreditReading, at_ms: i64) -> bool {
+    let .Some(limit) = reading.limit else { return false }
+    let .Some(used) = reading.used else { return false }
+    if !is_finite_f64(limit) || !is_finite_f64(used) || limit <= 0.0 {
+        return false
+    }
+    let proj = project_month_end_ms(used, at_ms)
+    proj.elapsed_ms >= PACE_GRACE_MS && proj.projected > PACE_ALERT_FRACTION * limit
+}
+
+pub fn assess_credits(reading: CreditReading, gate_open: bool, at_ms: i64) -> QuotaVerdict {
+    let low = match (reading.limit, reading.remaining) {
+        (.Some(limit), .Some(rem)) => {
+            if is_finite_f64(limit) && limit > 0.0 && is_finite_f64(rem) {
+                (rem / limit) * 100.0 < LOW_PCT
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+    let rem_zero = match reading.remaining {
+        .Some(rem) => is_finite_f64(rem) && rem <= 0.0,
+        .None => false,
+    }
+    QuotaVerdict {
+        exhausted: !gate_open || rem_zero,
+        low,
+        pace: on_pace(reading, at_ms),
+    }
+}
+
+pub fn quota_report_body(v: QuotaVerdict) -> QuotaReportBody {
+    QuotaReportBody {
+        kind: "coingecko-quota",
+        ok: !(v.exhausted || v.low || v.pace),
+        exhausted: v.exhausted,
+        low: v.low,
+        pace: v.pace,
+    }
+}
+
+pub fn encode_quota_report_json(body: QuotaReportBody) -> str {
+    let ok_s = if body.ok { "true" } else { "false" }
+    let ex_s = if body.exhausted { "true" } else { "false" }
+    let lo_s = if body.low { "true" } else { "false" }
+    let pa_s = if body.pace { "true" } else { "false" }
+    "{\"kind\":\"coingecko-quota\",\"ok\":${ok_s},\"exhausted\":${ex_s},\"low\":${lo_s},\"pace\":${pa_s}}"
+}
+
+/// Checks if a `PriceSyncError` message matches `^429\b` and `"error_code"\s*:\s*10006\b`.
+pub fn is_monthly_quota_error_msg(msg: str) -> bool {
+    if !msg.starts_with("429") {
+        return false
+    }
+    if msg.len() > 3u64 {
+        let ch = msg.byte(3u64)
+        let is_word = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+        if is_word { return false }
+    }
+    contains_error_code_10006(msg)
+}
+
+pub fn contains_error_code_10006(msg: str) -> bool {
+    let needle = "\"error_code\""
+    let n = msg.len()
+    let i: u64 = 0u64
+    while i + needle.len() < n {
+        if msg[i..(i + needle.len())] == needle {
+            let p = i + needle.len()
+            while p < n && (msg.byte(p) == ' ' || msg.byte(p) == '\t' || msg.byte(p) == '\r' || msg.byte(p) == '\n') {
+                p += 1u64
+            }
+            if p < n && msg.byte(p) == ':' {
+                p += 1u64
+                while p < n && (msg.byte(p) == ' ' || msg.byte(p) == '\t' || msg.byte(p) == '\r' || msg.byte(p) == '\n') {
+                    p += 1u64
+                }
+                if p + 5u64 <= n && msg[p..(p + 5u64)] == "10006" {
+                    if p + 5u64 == n { return true }
+                    let nxt = msg.byte(p + 5u64)
+                    let is_word = (nxt >= 'a' && nxt <= 'z') || (nxt >= 'A' && nxt <= 'Z') || (nxt >= '0' && nxt <= '9') || nxt == '_'
+                    if !is_word { return true }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn is_monthly_quota_error(e: PriceSyncError) -> bool {
+    is_monthly_quota_error_msg(e.message)
+}
+
+// ---------------------------------------------------------------------------
+// QuotaReporter (`src/price-sync/quotaReport.ts`)
+// ---------------------------------------------------------------------------
+
+pub struct QuotaReporter {
+    pub url: Option<str>
+    pub token: Option<str>
+    pub last: std.sync.Shared<std.sync.Mutex<QuotaVerdict>>
+}
+
+pub fn QuotaReporter.new(url: Option<str>, token: Option<str>) -> QuotaReporter {
+    QuotaReporter {
+        url: url.clone(),
+        token: token.clone(),
+        last: std.sync.Shared.new_mutex<QuotaVerdict>(QuotaVerdict {}),
+    }
+}
+
+pub fn QuotaReporter.clone_handle(r: QuotaReporter) -> QuotaReporter {
+    QuotaReporter {
+        url: r.url.clone(),
+        token: r.token.clone(),
+        last: std.sync.Shared.share<std.sync.Mutex<QuotaVerdict>>(r.last),
+    }
+}
+
+pub fn QuotaReporter.release(move r: QuotaReporter) {
+    let QuotaReporter { last, .. } = move r
+    std.sync.Shared.release_mutex<QuotaVerdict>(move last)
+}
+
+pub fn QuotaReporter.record_credits(r: QuotaReporter, reading: CreditReading, gate_open: bool, at_ms: i64) -> Option<QuotaReportBody> {
+    let verdict = assess_credits(reading, gate_open, at_ms)
+    std.sync.Shared.with_mutex<QuotaVerdict, ()>(r.last, |mut st: QuotaVerdict| {
+        st.exhausted = verdict.exhausted
+        st.low = verdict.low
+        st.pace = verdict.pace
+    })
+    match (r.url, r.token) {
+        (.Some(u), .Some(t)) => if !u.is_empty() && !t.is_empty() { .Some(quota_report_body(verdict)) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn QuotaReporter.record_exhausted(r: QuotaReporter) -> Option<QuotaReportBody> {
+    let verdict = std.sync.Shared.with_mutex<QuotaVerdict, QuotaVerdict>(r.last, |mut st: QuotaVerdict| -> QuotaVerdict {
+        st.exhausted = true
+        st
+    })
+    match (r.url, r.token) {
+        (.Some(u), .Some(t)) => if !u.is_empty() && !t.is_empty() { .Some(quota_report_body(verdict)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Posts a JSON report body with `Authorization: Bearer <token>`, 15s timeout,
+/// and single-hop `ClientFetch` (never following redirects!). Never fails caller.
+pub fn post_json_report_single_hop(
+    url: str,
+    token: str,
+    json_body: str,
+    log_prefix: str,
+) -> Option<u16> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let timeout = http.ClientTimeout {
+        connect_ms: QUOTA_REPORT_TIMEOUT_MS,
+        headers_ms: QUOTA_REPORT_TIMEOUT_MS,
+        total_ms: QUOTA_REPORT_TIMEOUT_MS,
+        idle_ms: QUOTA_REPORT_TIMEOUT_MS,
+    }
+    let req_opt: Option<http.ClientRequest> = try {
+        let r = http.ClientRequest.post(url)
+            .with_header("Content-Type", "application/json")?
+            .with_bearer(token)?
+            .with_json_body(json_body)
+            .with_timeout(timeout)
+        .Some(move r)
+    } catch {
+        _e => .None,
+    }
+    let .Some(req) = req_opt else {
+        std.sys.Stdio.eprintln("${log_prefix}_FAILED error=InvalidHeader")
+        return .None
+    }
+    let cfg = pkg_types.default_http_fetch_config()
+    let resp_opt: Option<http.ClientResponse> = try {
+        let res = provide { http.DnsLookup, http.ClientFetch(cfg) } {
+            http.Client.execute(req)?
+        }
+        .Some(move res)
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("${log_prefix}_FAILED error=${err}")
+            .None
+        }
+    }
+    match resp_opt {
+        .Some(resp) => {
+            let status = resp.status
+            if status == 202u16 {
+                let _ = try std.sys.Stdio.write_out("${log_prefix} status=${status}\n")
+            } else {
+                std.sys.Stdio.eprintln("${log_prefix}_FAILED status=${status}")
+            }
+            .Some(status)
+        }
+        .None => .None,
+    }
+}
+
+pub fn QuotaReporter.send_credits(
+    r: QuotaReporter,
+    reading: CreditReading,
+    gate_open: bool,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let at_ms = now_epoch_ms()
+    if r.record_credits(reading, gate_open, at_ms) is .Some(body) {
+        if r.url is .Some(u) {
+            if r.token is .Some(t) {
+                let json = encode_quota_report_json(body)
+                let _ = post_json_report_single_hop(u, t, json, "COINGECKO_QUOTA_REPORT ok=${body.ok}")
+            }
+        }
+    }
+}
+
+pub fn QuotaReporter.send_exhausted(
+    r: QuotaReporter,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    if r.record_exhausted() is .Some(body) {
+        if r.url is .Some(u) {
+            if r.token is .Some(t) {
+                let json = encode_quota_report_json(body)
+                let _ = post_json_report_single_hop(u, t, json, "COINGECKO_QUOTA_REPORT ok=${body.ok}")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CoinGeckoQuotaGate (`src/price-sync/fetchers/coingeckoQuota.ts`)
+// ---------------------------------------------------------------------------
+
+pub struct QuotaGateState {
+    pub paused_until_ms: i64
+}
+
+pub struct CoinGeckoQuotaGate {
+    pub pause_ms: i64
+    pub state: std.sync.Shared<std.sync.Mutex<QuotaGateState>>
+    pub reporter: Option<QuotaReporter>
+}
+
+pub fn CoinGeckoQuotaGate.new(pause_ms: i64, move reporter: Option<QuotaReporter>) -> CoinGeckoQuotaGate {
+    CoinGeckoQuotaGate {
+        pause_ms,
+        state: std.sync.Shared.new_mutex<QuotaGateState>(QuotaGateState { paused_until_ms: 0i64 }),
+        reporter: move reporter,
+    }
+}
+
+pub fn CoinGeckoQuotaGate.clone_handle(g: CoinGeckoQuotaGate) -> CoinGeckoQuotaGate {
+    CoinGeckoQuotaGate {
+        pause_ms: g.pause_ms,
+        state: std.sync.Shared.share<std.sync.Mutex<QuotaGateState>>(g.state),
+        reporter: match g.reporter {
+            .Some(r) => .Some(r.clone_handle()),
+            .None => .None,
+        },
+    }
+}
+
+pub fn CoinGeckoQuotaGate.release(move g: CoinGeckoQuotaGate) {
+    let CoinGeckoQuotaGate { state, reporter, .. } = move g
+    std.sync.Shared.release_mutex<QuotaGateState>(move state)
+    if move reporter is .Some(r) {
+        r.release()
+    }
+}
+
+pub fn CoinGeckoQuotaGate.is_open_at(g: CoinGeckoQuotaGate, now_ms: i64) -> bool {
+    std.sync.Shared.with_mutex<QuotaGateState, bool>(g.state, |mut st: QuotaGateState| -> bool {
+        now_ms >= st.paused_until_ms
+    })
+}
+
+pub fn CoinGeckoQuotaGate.is_open(g: CoinGeckoQuotaGate) -> bool needs { std.sys.Clock } {
+    g.is_open_at(now_epoch_ms())
+}
+
+/// Trips the gate if currently open. Returns `true` if this call performed the trip.
+pub fn CoinGeckoQuotaGate.trip_at(g: CoinGeckoQuotaGate, now_ms: i64) -> bool {
+    let until = now_ms + g.pause_ms
+    std.sync.Shared.with_mutex<QuotaGateState, bool>(g.state, |mut st: QuotaGateState| -> bool {
+        if now_ms >= st.paused_until_ms {
+            st.paused_until_ms = until
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub fn CoinGeckoQuotaGate.trip_and_report(
+    g: CoinGeckoQuotaGate,
+    err: PriceSyncError,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let now = now_epoch_ms()
+    if g.trip_at(now) {
+        let until_iso = pkg_types.format_iso8601_utc_ms(now + g.pause_ms)
+        std.sys.Stdio.eprintln("${QUOTA_EXHAUSTED_MARKER} monthly credit limit reached (error_code 10006) by ${err.source} ${err.operation}; pausing every CoinGecko job paused_until=${until_iso}")
+        if g.reporter is .Some(rep) {
+            rep.send_exhausted()
+        }
+    }
+}
+
+/// Reopens the gate if currently paused. Returns `true` if it was paused.
+pub fn CoinGeckoQuotaGate.reopen_at(g: CoinGeckoQuotaGate, now_ms: i64) -> bool {
+    std.sync.Shared.with_mutex<QuotaGateState, bool>(g.state, |mut st: QuotaGateState| -> bool {
+        let was_paused = now_ms < st.paused_until_ms
+        st.paused_until_ms = 0i64
+        was_paused
+    })
+}
+
+pub fn CoinGeckoQuotaGate.reopen(g: CoinGeckoQuotaGate, reason: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if g.reopen_at(now_epoch_ms()) {
+        let _ = try std.sys.Stdio.write_out("${QUOTA_RESTORED_MARKER} ${reason}\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Log-rule evaluator parity (`scripts/coingeckoQuotaRules.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct QuotaLogLine {
+    pub at: str
+    pub at_ms: i64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct QuotaLogFinding {
+    pub kind: str
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct QuotaMonitorState {
+    pub last_quota_alert_ms: Option<i64> = .None
+    pub last_recovery_ms: Option<i64> = .None
+    pub last_credits_ms: Option<i64> = .None
+    pub last_low_alert_ms: Option<i64> = .None
+    pub last_low_alert_pct: Option<f64> = .None
+    pub last_pace_alert_ms: Option<i64> = .None
+    pub last_stale_alert_ms: Option<i64> = .None
+}
+
+pub fn parse_quota_log_lines(output: str) -> Vec<QuotaLogLine> {
+    let out: Vec<QuotaLogLine> = []
+    let lines = output.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let sp1 = std.text.find_byte_in(line, 0u64, line.len(), ' ')
+        if sp1 == 0u64 || sp1 + 1u64 >= line.len() { continue }
+        let sp2 = std.text.find_byte_in(line, sp1 + 1u64, line.len(), ' ')
+        if sp2 >= line.len() { continue }
+        let ts_view: view str = line[(sp1 + 1u64)..sp2]
+        let ts_str = "$ts_view"
+        if parse_iso8601_utc_ms(ts_str) is .Some(ms) {
+            let txt_view: view str = line[(sp2 + 1u64)..line.len()]
+            out.push(QuotaLogLine { at: pkg_types.format_iso8601_utc_ms(ms), at_ms: ms, text: "$txt_view" })
+        }
+    }
+    out
+}
+
+priv fn extract_kv_field(text: str, name: str) -> Option<str> {
+    let pat = "${name}="
+    let n = text.len()
+    let i: u64 = 0u64
+    while i + pat.len() <= n {
+        let boundary_ok = if i == 0u64 {
+            true
+        } else {
+            let prev = text.byte(i - 1u64)
+            !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_')
+        }
+        if boundary_ok && text[i..(i + pat.len())] == pat {
+            let vs = i + pat.len()
+            let ve = vs
+            while ve < n && text.byte(ve) != ' ' && text.byte(ve) != '\t' && text.byte(ve) != '\r' && text.byte(ve) != '\n' {
+                ve += 1u64
+            }
+            if ve > vs {
+                let sv: view str = text[vs..ve]
+                return .Some("$sv")
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_opt_f64(s: Option<str>) -> Option<f64> {
+    let .Some(raw) = s else { return .None }
+    try {
+        let v = std.num.parse_f64(raw)?
+        if is_finite_f64(v) { .Some(v) } else { .None }
+    } catch {
+        _e => .None,
+    }
+}
+
+priv fn is_credits_reading_line(text: str) -> bool {
+    text.contains("COINGECKO_CREDITS ") && !text.contains("COINGECKO_CREDITS_CHECK_FAILED")
+}
+
+pub fn evaluate_quota_log_rules(
+    lines: [QuotaLogLine],
+    state_in: QuotaMonitorState,
+    now_ms: i64,
+    low_pct: f64,
+    stale_ms: i64,
+) -> (Vec<QuotaLogFinding>, QuotaMonitorState) {
+    let state = QuotaMonitorState {
+        last_quota_alert_ms: state_in.last_quota_alert_ms,
+        last_recovery_ms: state_in.last_recovery_ms,
+        last_credits_ms: state_in.last_credits_ms,
+        last_low_alert_ms: state_in.last_low_alert_ms,
+        last_low_alert_pct: state_in.last_low_alert_pct,
+        last_pace_alert_ms: state_in.last_pace_alert_ms,
+        last_stale_alert_ms: state_in.last_stale_alert_ms,
+    }
+    let realert_ms: i64 = 24i64 * 3_600_000i64
+    let stale_realert_ms: i64 = 6i64 * 3_600_000i64
+    let findings: Vec<QuotaLogFinding> = []
+
+    // Track recovery
+    let last_rec_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        let txt = lines[i].text
+        let recovered = if txt.contains(QUOTA_RESTORED_MARKER) {
+            true
+        } else if is_credits_reading_line(txt) {
+            match parse_opt_f64(extract_kv_field(txt, "remaining")) {
+                .Some(rem) => rem > 0.0,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if recovered { last_rec_idx = .Some(i) }
+    }
+    if last_rec_idx is .Some(ri) {
+        let rec_ms = lines[ri].at_ms
+        match state.last_recovery_ms {
+            .Some(prev) => { if rec_ms >= prev { state.last_recovery_ms = .Some(rec_ms) } }
+            .None => { state.last_recovery_ms = .Some(rec_ms) }
+        }
+    }
+
+    // quota_exhausted
+    let exh_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if lines[i].text.contains(QUOTA_EXHAUSTED_MARKER) {
+            exh_idx = .Some(i)
+        }
+    }
+    if exh_idx is .None {
+        for i in 0u64..lines.len() {
+            let t = lines[i].text
+            if t.contains("Price sync job ") && t.contains(" failed:") && t.contains("\"error_code\":10006") {
+                exh_idx = .Some(i)
+            }
+        }
+    }
+    if exh_idx is .Some(ei) {
+        let ex = lines[ei]
+        let due = match state.last_quota_alert_ms {
+            .None => true,
+            .Some(last_ms) => {
+                if ex.at_ms <= last_ms {
+                    false
+                } else {
+                    let time_due = ex.at_ms >= last_ms + realert_ms
+                    let new_outage = match state.last_recovery_ms {
+                        .Some(rec_ms) => rec_ms > last_ms && rec_ms <= ex.at_ms,
+                        .None => false,
+                    }
+                    time_due || new_outage
+                }
+            }
+        }
+        if due {
+            state.last_quota_alert_ms = .Some(ex.at_ms)
+            let end_d = std.num.min<u64>(300u64, ex.text.len())
+            let snippet: view str = ex.text[0u64..end_d]
+            findings.push(QuotaLogFinding { kind: "quota_exhausted", detail: "${ex.at} ${snippet}" })
+        }
+    }
+
+    // Credit lines & latest reading
+    let credit_indices: Vec<u64> = []
+    let latest_reading_idx: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        let t = lines[i].text
+        if t.contains("COINGECKO_CREDITS_CHECK_FAILED") || is_credits_reading_line(t) {
+            credit_indices.push(i)
+            if is_credits_reading_line(t) {
+                latest_reading_idx = .Some(i)
+            }
+        }
+    }
+    if latest_reading_idx is .Some(li) {
+        let lr = lines[li]
+        match state.last_credits_ms {
+            .Some(prev) => { if lr.at_ms >= prev { state.last_credits_ms = .Some(lr.at_ms) } }
+            .None => { state.last_credits_ms = .Some(lr.at_ms) }
+        }
+        let used_opt = parse_opt_f64(extract_kv_field(lr.text, "used"))
+        let limit_opt = parse_opt_f64(extract_kv_field(lr.text, "limit"))
+        let pct_opt = parse_opt_f64(extract_kv_field(lr.text, "remaining_pct"))
+
+        match (used_opt, limit_opt) {
+            (.Some(used), .Some(limit)) => {
+                if limit > 0.0 {
+                    let proj = project_month_end_ms(used, lr.at_ms)
+                    let last_pace = state.last_pace_alert_ms ?? 0i64
+                    if proj.elapsed_ms >= PACE_GRACE_MS && proj.projected > PACE_ALERT_FRACTION * limit && (now_ms - last_pace >= realert_ms) {
+                        state.last_pace_alert_ms = .Some(now_ms)
+                        findings.push(QuotaLogFinding { kind: "credits_pace", detail: "used ${used}/${limit} at ${lr.at}" })
+                    }
+                }
+            }
+            _ => (),
+        }
+        if pct_opt is .Some(pct) {
+            if pct < low_pct {
+                let last_low = state.last_low_alert_ms ?? 0i64
+                let prev_pct = state.last_low_alert_pct ?? 100.0
+                let due_again = now_ms - last_low >= realert_ms
+                let much_lower = pct < low_pct / 4.0 && prev_pct >= low_pct / 4.0
+                if due_again || much_lower {
+                    state.last_low_alert_ms = .Some(now_ms)
+                    state.last_low_alert_pct = .Some(pct)
+                    findings.push(QuotaLogFinding { kind: "credits_low", detail: "remaining ${pct}% at ${lr.at}, below ${low_pct}%" })
+                }
+            }
+        }
+    }
+
+    // Stale check (suppressed if newest credit line failed with 10006)
+    let suppressed = if credit_indices.is_empty() {
+        false
+    } else {
+        let last_t = lines[credit_indices[credit_indices.len() - 1u64]].text
+        last_t.contains("COINGECKO_CREDITS_CHECK_FAILED") && last_t.contains("\"error_code\":10006")
+    }
+    if !suppressed {
+        let failing_checks = credit_indices.len() >= 2u64
+            && lines[credit_indices[credit_indices.len() - 1u64]].text.contains("COINGECKO_CREDITS_CHECK_FAILED")
+            && lines[credit_indices[credit_indices.len() - 2u64]].text.contains("COINGECKO_CREDITS_CHECK_FAILED")
+        let stale = match state.last_credits_ms {
+            .Some(ms) => now_ms - ms > stale_ms,
+            .None => false,
+        }
+        let last_stale = state.last_stale_alert_ms ?? 0i64
+        if (stale || failing_checks) && (now_ms - last_stale >= stale_realert_ms) {
+            state.last_stale_alert_ms = .Some(now_ms)
+            findings.push(QuotaLogFinding { kind: "credits_stale", detail: if failing_checks { "last two credit checks failed" } else { "credits reading stale" } })
+        }
+    }
+
+    (move findings, move state)
+}

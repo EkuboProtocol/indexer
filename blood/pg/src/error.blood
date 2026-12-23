@@ -1,0 +1,137 @@
+/// Structured PostgreSQL server diagnostics and client error taxonomy.
+namespace pg
+
+/// Fields decoded from a PostgreSQL `ErrorResponse` (`'E'`) or `NoticeResponse` (`'N'`).
+@derive(Eq, Show)
+pub struct ServerError {
+    pub severity: str = "",
+    pub code: str = "",
+    pub message: str = "",
+    pub detail: str = "",
+    pub hint: str = "",
+    pub position: u32 = 0u32,
+    pub schema: str = "",
+    pub table: str = "",
+    pub column: str = "",
+    pub constraint: str = "",
+}
+
+/// True when the SQLSTATE is `23505` (`unique_violation`).
+pub fn ServerError.is_unique(e: ServerError) -> bool { e.code == "23505" }
+
+/// True when the SQLSTATE is `23503` (`foreign_key_violation`).
+pub fn ServerError.is_foreign_key(e: ServerError) -> bool { e.code == "23503" }
+
+/// True when the SQLSTATE is `23502` (`not_null_violation`).
+pub fn ServerError.is_not_null(e: ServerError) -> bool { e.code == "23502" }
+
+/// True when the SQLSTATE is `23514` (`check_violation`).
+pub fn ServerError.is_check(e: ServerError) -> bool { e.code == "23514" }
+
+/// True when the SQLSTATE is `40001` (`serialization_failure`).
+pub fn ServerError.is_serialization_failure(e: ServerError) -> bool { e.code == "40001" }
+
+/// True when the SQLSTATE is `40P01` (`deadlock_detected`).
+pub fn ServerError.is_deadlock(e: ServerError) -> bool { e.code == "40P01" }
+
+/// True when the SQLSTATE is `28P01` (`invalid_password`).
+pub fn ServerError.is_invalid_password(e: ServerError) -> bool { e.code == "28P01" }
+
+/// Uniform error type returned by `pkg/pg` operations.
+@derive(Eq, Show)
+pub enum Error {
+    Config(str),
+    Io(str),
+    Protocol(str),
+    Auth(str),
+    Tls(str),
+    Server(ServerError),
+    Codec(str),
+    Closed,
+    Unsupported(str),
+}
+
+@inline
+priv fn read_cstr_span(body: [u8], mut pos: u64, label: str) -> (u64, u64) fails { Error } {
+    let n: u64 = body.len()
+    if pos >= n {
+        fail Error.Protocol("unterminated C-string in ${label}")
+    }
+    let start: u64 = pos
+    let hit: u64 = std.bytes.find_byte(body, start, n, 0u8)
+    pos = hit
+    if hit >= n {
+        fail Error.Protocol("unterminated C-string in ${label}")
+    }
+    (start, hit)
+}
+
+@inline
+priv fn skip_cstr_utf8(body: [u8], mut pos: u64, label: str) fails { Error } {
+    let (s0, s1): (u64, u64) = read_cstr_span(body, mut pos, label)?
+    if !std.bytes.is_valid_utf8(body[s0..s1]) {
+        fail Error.Protocol("invalid UTF-8 in ${label}")
+    }
+    pos = s1 + 1u64
+}
+
+/// Reads a NUL-terminated UTF-8 string starting at `pos`, advancing `pos` past the `0u8`.
+priv fn read_cstr(body: [u8], mut pos: u64, label: str) -> str fails { Error } {
+    let (start, hit): (u64, u64) = read_cstr_span(body, mut pos, label)?
+    let s: str = try { std.bytes.to_str(body[start..hit])? } catch {
+        std.Malformed { .. } => fail Error.Protocol("invalid UTF-8 in ${label}")
+    }
+    pos = hit + 1u64
+    s
+}
+
+/// Parses the body of an `ErrorResponse` or `NoticeResponse`, preferring the non-localized
+/// `'V'` severity over localized `'S'` whenever present.
+priv fn parse_server_error(body: [u8]) -> ServerError fails { Error } {
+    let n: u64 = body.len()
+    let pos: u64 = 0u64
+    let err: ServerError = ServerError {}
+    let sev_local: str = ""
+    let has_nonlocal: bool = false
+    while pos < n {
+        let kind: u8 = body[pos]
+        pos += 1u64
+        if kind == 0u8 {
+            if pos != n {
+                fail Error.Protocol("trailing bytes after ErrorResponse terminator")
+            }
+            if !has_nonlocal {
+                err.severity = sev_local
+            }
+            return err
+        }
+        match kind {
+            'V' => { err.severity = read_cstr(body, mut pos, "ErrorResponse field")?; has_nonlocal = true },
+            'S' => {
+                if has_nonlocal {
+                    skip_cstr_utf8(body, mut pos, "ErrorResponse field")?
+                } else {
+                    sev_local = read_cstr(body, mut pos, "ErrorResponse field")?
+                }
+            },
+            'C' => { err.code = read_cstr(body, mut pos, "ErrorResponse field")? },
+            'M' => { err.message = read_cstr(body, mut pos, "ErrorResponse field")? },
+            'D' => { err.detail = read_cstr(body, mut pos, "ErrorResponse field")? },
+            'H' => { err.hint = read_cstr(body, mut pos, "ErrorResponse field")? },
+            'P' => {
+                let val: str = read_cstr(body, mut pos, "ErrorResponse field")?
+                let parsed: u32 = try { std.num.parse_u32(val)? } catch {
+                    std.Malformed { .. } => fail Error.Protocol("invalid ErrorResponse position"),
+                    std.Overflow { .. } => fail Error.Protocol("ErrorResponse position overflow"),
+                }
+                err.position = parsed
+            },
+            's' => { err.schema = read_cstr(body, mut pos, "ErrorResponse field")? },
+            't' => { err.table = read_cstr(body, mut pos, "ErrorResponse field")? },
+            'c' => { err.column = read_cstr(body, mut pos, "ErrorResponse field")? },
+            'n' => { err.constraint = read_cstr(body, mut pos, "ErrorResponse field")? },
+            _ => { skip_cstr_utf8(body, mut pos, "ErrorResponse field")? },
+        }
+    }
+    fail Error.Protocol("missing ErrorResponse terminator")
+}

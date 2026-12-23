@@ -17,6 +17,7 @@ jobs:
       contents: read
       packages: write
     env:
+      BLOOD_VERSION: "0.0.19"
       DOCTL_VERSION: 1.177.0
       IMAGE_REPOSITORY: ghcr.io/ekuboprotocol/indexer
       IMAGE_TAG: ${{ github.sha }}
@@ -25,6 +26,30 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun ci
       - run: bun test --timeout 15000
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          curl -fsSL "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Blood typecheck, release unit tests, and PostgreSQL 18 differential parity gate
+        run: |
+          set -euo pipefail
+          (
+            cd blood
+            blood pkg fetch
+            blood check --all-errors
+            blood test --release --all-reaching
+            mkdir -p bin
+            blood build --release ekubo_indexer.main -o bin/ekubo-indexer
+          )
+          bun parity-harness/verifyFilterCompleteness.ts ./blood/bin/ekubo-indexer
+          bun parity-harness/run.ts --blood-bin "$PWD/blood/bin/ekubo-indexer"
+          bun parity-harness/verifyLiveChainParity.ts --blood-bin "$PWD/blood/bin/ekubo-indexer" --bench-runs 1
 
       # Pinned: with `latest` the action asks the GitHub API for the newest
       # release and silently falls back to v1.98.1 when that call fails, which
@@ -71,14 +96,12 @@ jobs:
           sudo chmod +x /usr/local/bin/envsubst
 
       # Fails closed on any secret the spec references that is unset or empty.
-      # An empty DRPC_API_KEY is the dangerous one: dRPC answers `dkey=` with
-      # its free tier rather than an error (EKU-523). The rendered spec holds
-      # every key, so it goes to a file that is never printed and is removed.
+      # The rendered spec holds every key, so it goes to a file that is never
+      # printed and is removed on exit.
       - name: Deploy App
         env:
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
           COINGECKO_API_KEY: ${{ secrets.COINGECKO_API_KEY }}
-          DRPC_API_KEY: ${{ secrets.DRPC_API_KEY }}
           PG_CONNECTION_STRING: ${{ secrets.PRIVATE_PG_CONNECTION_STRING }}
           VPC_ID: ${{ secrets.VPC_ID }}
           MONITOR_PG_CONNECTION_STRING: ${{ secrets.MONITOR_PG_CONNECTION_STRING }}
@@ -88,8 +111,4 @@ jobs:
           spec="$RUNNER_TEMP/app.yaml"
           trap 'rm -f "$spec"' EXIT
           envsubst -no-unset -no-empty -i .do/app.yaml -o "$spec"
-          if lines=$(grep -nE 'dkey=($|[&"'"'"'[:space:],])' "$spec" | cut -d: -f1 | paste -sd, -); [ -n "$lines" ]; then
-            echo "::error::rendered spec has an empty dkey= on line(s) $lines"
-            exit 1
-          fi
           doctl apps create --spec "$spec" --upsert

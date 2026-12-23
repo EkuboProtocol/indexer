@@ -1,0 +1,168 @@
+/// Pure-Blood RFC 1321 MD5 digest for legacy PostgreSQL `AuthenticationMD5Password` (`'R'` code 5).
+namespace pg
+
+priv const MD5_K: [u32; 64] = [
+    0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32,
+    0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+    0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32,
+    0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+    0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32,
+    0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+    0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32,
+    0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+    0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32,
+    0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+    0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32,
+    0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+    0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32,
+    0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+    0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32,
+    0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+]
+
+priv const MD5_S: [u32; 64] = [
+    7u32, 12u32, 17u32, 22u32,  7u32, 12u32, 17u32, 22u32,
+    7u32, 12u32, 17u32, 22u32,  7u32, 12u32, 17u32, 22u32,
+    5u32,  9u32, 14u32, 20u32,  5u32,  9u32, 14u32, 20u32,
+    5u32,  9u32, 14u32, 20u32,  5u32,  9u32, 14u32, 20u32,
+    4u32, 11u32, 16u32, 23u32,  4u32, 11u32, 16u32, 23u32,
+    4u32, 11u32, 16u32, 23u32,  4u32, 11u32, 16u32, 23u32,
+    6u32, 10u32, 15u32, 21u32,  6u32, 10u32, 15u32, 21u32,
+    6u32, 10u32, 15u32, 21u32,  6u32, 10u32, 15u32, 21u32,
+]
+
+priv const MD5_HEX: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+@inline @overflow(wrap)
+priv fn md5_load_u32_le(block: [u8], off: u64) -> u32 {
+    block[off].to_u32()
+        | (block[off + 1u64].to_u32() << 8u32)
+        | (block[off + 2u64].to_u32() << 16u32)
+        | (block[off + 3u64].to_u32() << 24u32)
+}
+
+@inline @overflow(wrap)
+priv fn md5_store_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xffu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn md5_compress_block(mut state: [u32; 4], block: [u8]) {
+    let m: [u32; 16] = [0u32; 16]
+    for j in 0u64..16u64 {
+        m[j] = md5_load_u32_le(block, j * 4u64)
+    }
+    let a: u32 = state[0]
+    let b: u32 = state[1]
+    let c: u32 = state[2]
+    let d: u32 = state[3]
+
+    for i in 0u64..64u64 {
+        let f: u32 = 0u32
+        let g: u64 = 0u64
+        if i < 16u64 {
+            f = (b & c) | ((b ^ 0xffff_ffffu32) & d)
+            g = i
+        } else if i < 32u64 {
+            f = (d & b) | ((d ^ 0xffff_ffffu32) & c)
+            g = (5u64 * i + 1u64) & 15u64
+        } else if i < 48u64 {
+            f = b ^ c ^ d
+            g = (3u64 * i + 5u64) & 15u64
+        } else {
+            f = c ^ (b | (d ^ 0xffff_ffffu32))
+            g = (7u64 * i) & 15u64
+        }
+        let tmp: u32 = d
+        d = c
+        c = b
+        let sum: u32 = a + f + MD5_K[i] + m[g]
+        let s: u32 = MD5_S[i]
+        let rot: u32 = (sum << s) | (sum >> (32u32 - s))
+        b = b + rot
+        a = tmp
+    }
+
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+}
+
+/// Computes the 16-byte RFC 1321 MD5 digest of `data`.
+@overflow(wrap)
+pub fn md5_digest(data: [u8]) -> [u8; 16] {
+    let state: [u32; 4] = [0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32]
+    let n: u64 = data.len()
+    let off: u64 = 0u64
+    while n - off >= 64u64 {
+        md5_compress_block(mut state, data[off..(off + 64u64)])
+        off += 64u64
+    }
+
+    let tail: [u8; 128] = [0u8; 128]
+    let rem: u64 = n - off
+    for i in 0u64..rem {
+        tail[i] = data[off + i]
+    }
+    tail[rem] = 0x80u8
+    let pad_blocks: u64 = if rem < 56u64 { 1u64 } else { 2u64 }
+    let len_pos: u64 = pad_blocks * 64u64 - 8u64
+    let bit_len: u64 = n * 8u64
+    for b in 0u64..8u64 {
+        tail[len_pos + b] = ((bit_len >> (b * 8u64)) & 0xffu64).to_u8()
+    }
+    md5_compress_block(mut state, tail[0u64..64u64])
+    if pad_blocks == 2u64 {
+        md5_compress_block(mut state, tail[64u64..128u64])
+    }
+
+    let out: [u8; 16] = [0u8; 16]
+    md5_store_u32_le(mut out, 0u64, state[0])
+    md5_store_u32_le(mut out, 4u64, state[1])
+    md5_store_u32_le(mut out, 8u64, state[2])
+    md5_store_u32_le(mut out, 12u64, state[3])
+    out
+}
+
+priv fn md5_hex_into(digest: [u8; 16], mut dst: [u8], off: u64) {
+    for i in 0u64..16u64 {
+        let b: u8 = digest[i]
+        dst[off + i * 2u64] = MD5_HEX[(b >> 4u8).to_u64()]
+        dst[off + i * 2u64 + 1u64] = MD5_HEX[(b & 0x0fu8).to_u64()]
+    }
+}
+
+/// Computes the 35-character PostgreSQL `AuthenticationMD5Password` response:
+/// `"md5" || hex(md5(hex(md5(password || user)) || salt))`.
+pub fn pg_md5_password(user: str, password: str, salt: [u8; 4]) -> str {
+    let pw_bs: [u8] = password
+    let usr_bs: [u8] = user
+    let inner_in = std.bytes.Bytes.with_capacity(pw_bs.len() + usr_bs.len())
+    inner_in.push_bytes(pw_bs)
+    inner_in.push_bytes(usr_bs)
+    let inner_sum: [u8; 16] = md5_digest(inner_in.view_of())
+
+    let outer_in: [u8; 36] = [0u8; 36]
+    md5_hex_into(inner_sum, mut outer_in, 0u64)
+    outer_in[32] = salt[0]
+    outer_in[33] = salt[1]
+    outer_in[34] = salt[2]
+    outer_in[35] = salt[3]
+    let outer_sum: [u8; 16] = md5_digest(outer_in)
+
+    let resp_buf: [u8; 35] = [0u8; 35]
+    resp_buf[0] = 'm'
+    resp_buf[1] = 'd'
+    resp_buf[2] = '5'
+    md5_hex_into(outer_sum, mut resp_buf, 3u64)
+    let out = std.bytes.Bytes.with_capacity(35u64)
+    out.push_bytes(resp_buf)
+    out.into_str_lossy()
+}

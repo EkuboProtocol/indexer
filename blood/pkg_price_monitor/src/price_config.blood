@@ -1,0 +1,693 @@
+/// Price sync configuration, job descriptors, validation, launch spacing, and
+/// UTC calendar helpers mirroring `src/price-sync/{config.ts,errors.ts,validatePriceSyncJobs.ts,launchSpacer.ts,fetchers/types.ts,fetchers/utils.ts}`
+/// and `src/_shared/evmNativeTokenAliases.ts`.
+namespace pkg_price_monitor
+
+pub const DEFAULT_PRICE_SYNC_INTERVAL_MS: i64 = 60_000i64
+pub const DEFAULT_CHAINLINK_CATALOG_REFRESH_INTERVAL_MS: i64 = 3_600_000i64
+pub const DEFAULT_QUOTER_BASE_URL: str = "https://prod-api-quoter.ekubo.org"
+pub const DEFAULT_SUSHISWAP_BASE_URL: str = "https://api.sushi.com/price/v1"
+pub const DEFAULT_COINGECKO_BASE_URL: str = "https://pro-api.coingecko.com/api/v3"
+pub const DEFAULT_MAX_QUOTER_RPM: i64 = 60i64
+pub const STARKNET_MAINNET_CHAIN_ID: i64 = 23_448_594_291_968_334i64
+
+/// Sentinel value representing disabled Chainlink catalog refresh (`Number.POSITIVE_INFINITY` in TS).
+pub const CATALOG_REFRESH_DISABLED_MS: i64 = 9_223_372_036_854_775_807i64
+
+@derive(Eq, Show)
+pub struct PriceSyncError {
+    pub source: str
+    pub operation: str
+    pub message: str
+}
+
+pub fn PriceSyncError.new(source: str, operation: str, message: str) -> PriceSyncError {
+    PriceSyncError { source: source.clone(), operation: operation.clone(), message: message.clone() }
+}
+
+pub fn PriceSyncError.format(e: PriceSyncError) -> str {
+    "PriceSyncError(${e.source} ${e.operation}): ${e.message}"
+}
+
+@derive(Copy, Eq, Show)
+pub struct PriceUpdate {
+    pub chain_id: i64
+    pub token_address: uint.U256
+    pub timestamp_ms: i64
+    pub usd_price: f64
+    pub valid_until_ms: Option<i64> = .None
+}
+
+/// Exact parity with `defaultPriceValidityMs(intervalMs) = Math.max(intervalMs * 3, 60_000)`.
+pub fn default_price_validity_ms(interval_ms: i64) -> i64 {
+    let tripled = if interval_ms > 3_074_457_345_618_258_602i64 {
+        CATALOG_REFRESH_DISABLED_MS
+    } else {
+        interval_ms * 3i64
+    }
+    if tripled > 60_000i64 { tripled } else { 60_000i64 }
+}
+
+/// Exact parity with `firstLaunchDelayMs(lastRunAtMs, nowMs, intervalMs)`.
+pub fn first_launch_delay_ms(last_run_at_ms: Option<i64>, now_ms: i64, interval_ms: i64) -> i64 {
+    let .Some(last) = last_run_at_ms else { return 0i64 }
+    let due = if last > 0i64 && interval_ms > 9_223_372_036_854_775_807i64 - last {
+        CATALOG_REFRESH_DISABLED_MS
+    } else {
+        last + interval_ms
+    }
+    let rem = due - now_ms
+    if rem <= 0i64 {
+        0i64
+    } else if rem > interval_ms {
+        interval_ms
+    } else {
+        rem
+    }
+}
+
+/// Exact parity with `src/_shared/evmNativeTokenAliases.ts`.
+pub fn is_evm_native_token_alias(addr: uint.U256) -> bool {
+    if addr.is_zero() { return true }
+    // 0x455448 ("ETH")
+    if addr.limbs[0u64] == 0x455448u64 && addr.limbs[1u64] == 0u64 && addr.limbs[2u64] == 0u64 && addr.limbs[3u64] == 0u64 {
+        return true
+    }
+    // 0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+    addr.limbs[0u64] == 0xeeeeeeeeeeeeeeeeu64
+        && addr.limbs[1u64] == 0xeeeeeeeeeeeeeeeeu64
+        && addr.limbs[2u64] == 0x00000000eeeeeeeeu64
+        && addr.limbs[3u64] == 0u64
+}
+
+/// Minimal lowercase `0x` hex token address matching `toHexTokenAddress`.
+pub fn to_hex_token_address(addr: uint.U256) -> str {
+    abi.format_hex_u256(addr)
+}
+
+/// Zero-padded lowercase `0x` hex address (`hex_digits` = 40 for EVM, 64 for Starknet).
+pub fn to_padded_hex_address(addr: uint.U256, hex_digits: u64) -> str {
+    let raw = addr.to_hex_bytes_lower()
+    let skip: u64 = if hex_digits >= 64u64 { 0u64 } else { 64u64 - hex_digits }
+    let out = std.bytes.Bytes.with_capacity(2u64 + hex_digits)
+    out.push_str("0x")
+    out.push_bytes(raw[skip..64u64])
+    out.to_str() ?? "0x0"
+}
+
+/// Parses either `0x` hex or decimal integer into `uint.U256`.
+pub fn parse_token_address_u256(raw: str) -> Option<uint.U256> {
+    let t = pkg_types.trim_ws(raw)
+    if t.is_empty() { return .None }
+    try { .Some(uint.U256.parse(t)?) } catch {
+        _e => .None,
+    }
+}
+
+/// Strips trailing `/` characters from a base URL.
+pub fn trim_trailing_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0u64 && url.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let sub: view str = url[0u64..end]
+    "$sub"
+}
+
+/// Parses an HTTP(S) URL and validates scheme (`http://` or `https://`) and non-empty host.
+pub fn is_valid_http_url(raw: str) -> bool {
+    let u = try { http.parse_url(raw)? } catch {
+        _e => return false,
+    }
+    match u.scheme {
+        .Http => u.host.len() > 0u64,
+        .Https => u.host.len() > 0u64,
+    }
+}
+
+/// Returns current wall-clock Unix epoch time in milliseconds.
+pub fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+// ---------------------------------------------------------------------------
+// UTC calendar / timestamp utilities (shared by quota report & tests)
+// ---------------------------------------------------------------------------
+
+pub fn is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || (year % 400i64 == 0i64)
+}
+
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let m_adj = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+pub fn utc_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+    let days = days_from_civil(year, month, day)
+    days * 86_400_000i64 + ((hour * 3600i64 + minute * 60i64 + second) * 1000i64)
+}
+
+pub struct YearMonth {
+    pub year: i64
+    pub month: i64
+}
+
+pub fn civil_year_month_from_ms(epoch_ms: i64) -> YearMonth {
+    let day_ms: i64 = 86_400_000i64
+    let days: i64 = if epoch_ms >= 0i64 {
+        epoch_ms / day_ms
+    } else {
+        -(((-epoch_ms - 1i64) / day_ms) + 1i64)
+    }
+    let z = days + 719_468i64
+    let era = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y_base = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y_base + 1i64 } else { y_base }
+    YearMonth { year, month: m }
+}
+
+/// Parses ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) into Unix epoch milliseconds.
+pub fn parse_iso8601_utc_ms(s: str) -> Option<i64> {
+    let t = pkg_types.trim_ws(s)
+    if t.len() < 19u64 { return .None }
+    if t.byte(4u64) != '-' || t.byte(7u64) != '-' { return .None }
+    let sep = t.byte(10u64)
+    if sep != 'T' && sep != ' ' { return .None }
+    if t.byte(13u64) != ':' || t.byte(16u64) != ':' { return .None }
+    let y = parse_ascii_uint(t, 0u64, 4u64)?
+    let mo = parse_ascii_uint(t, 5u64, 7u64)?
+    let d = parse_ascii_uint(t, 8u64, 10u64)?
+    let h = parse_ascii_uint(t, 11u64, 13u64)?
+    let mi = parse_ascii_uint(t, 14u64, 16u64)?
+    let sec = parse_ascii_uint(t, 17u64, 19u64)?
+    if mo < 1u64 || mo > 12u64 || d < 1u64 || d > 31u64 || h > 23u64 || mi > 59u64 || sec > 60u64 {
+        return .None
+    }
+    let ms_part: i64 = 0i64
+    let idx: u64 = 19u64
+    if idx < t.len() && t.byte(idx) == '.' {
+        idx += 1u64
+        let digits: u64 = 0u64
+        let scale: i64 = 100i64
+        while idx < t.len() && t.byte(idx) >= '0' && t.byte(idx) <= '9' {
+            if digits < 3u64 {
+                ms_part += (t.byte(idx) - '0').to_i64() * scale
+                scale = scale / 10i64
+            }
+            digits += 1u64
+            idx += 1u64
+        }
+    }
+    let tz_offset_ms: i64 = 0i64
+    if idx < t.len() {
+        let tc = t.byte(idx)
+        if tc == 'Z' || tc == 'z' {
+            tz_offset_ms = 0i64
+        } else if tc == '+' || tc == '-' {
+            let sign: i64 = if tc == '+' { 1i64 } else { -1i64 }
+            let oh = parse_ascii_uint(t, idx + 1u64, idx + 3u64) ?? 0u64
+            let om: u64 = if idx + 5u64 < t.len() && t.byte(idx + 3u64) == ':' {
+                parse_ascii_uint(t, idx + 4u64, idx + 6u64) ?? 0u64
+            } else if idx + 4u64 < t.len() {
+                parse_ascii_uint(t, idx + 3u64, idx + 5u64) ?? 0u64
+            } else {
+                0u64
+            }
+            tz_offset_ms = sign * (oh.to_i64() * 3_600_000i64 + om.to_i64() * 60_000i64)
+        }
+    }
+    .Some(utc_ms(y.to_i64(), mo.to_i64(), d.to_i64(), h.to_i64(), mi.to_i64(), sec.to_i64()) + ms_part - tz_offset_ms)
+}
+
+priv fn parse_ascii_uint(s: str, start: u64, end: u64) -> Option<u64> {
+    if end > s.len() || start >= end { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+// ---------------------------------------------------------------------------
+// Chainlink config types & strict JSON parser (`chainlinkFeeds.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ChainlinkFeedConfig {
+    pub token_address: abi.Address20
+    pub feed_address: abi.Address20
+    pub max_age_seconds: i64
+}
+
+@derive(Eq, Show)
+pub struct ChainlinkChainConfig {
+    pub chain_id: i64
+    pub rpc_urls: Vec<str>
+    pub feeds: Vec<ChainlinkFeedConfig>
+    pub catalog_url: Option<str> = .None
+    pub multicall_address: Option<abi.Address20> = .None
+    pub exclude_tokens: Vec<abi.Address20> = []
+}
+
+pub fn ChainlinkChainConfig.clone_val(c: ChainlinkChainConfig) -> ChainlinkChainConfig {
+    let urls: Vec<str> = []
+    for i in 0u64..c.rpc_urls.len() { urls.push(c.rpc_urls[i].clone()) }
+    let feeds: Vec<ChainlinkFeedConfig> = []
+    for i in 0u64..c.feeds.len() { feeds.push(c.feeds[i]) }
+    let excl: Vec<abi.Address20> = []
+    for i in 0u64..c.exclude_tokens.len() { excl.push(c.exclude_tokens[i]) }
+    ChainlinkChainConfig {
+        chain_id: c.chain_id,
+        rpc_urls: move urls,
+        feeds: move feeds,
+        catalog_url: c.catalog_url.clone(),
+        multicall_address: c.multicall_address,
+        exclude_tokens: move excl,
+    }
+}
+
+priv fn parse_strict_evm_addr(raw: str, label: str) -> abi.Address20 fails { PriceSyncError } {
+    let t = pkg_types.trim_ws(raw)
+    if t.len() != 42u64 || t.byte(0u64) != '0' || (t.byte(1u64) != 'x' && t.byte(1u64) != 'X') {
+        fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${label} must be a valid EVM address")
+    }
+    let .Some(u) = pkg_types.parse_hex_u256_strict(t) else {
+        fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${label} must be a valid EVM address")
+    }
+    try { abi.Address20.from_u256(u)? } catch {
+        _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${label} must be a valid EVM address"),
+    }
+}
+
+priv fn is_positive_decimal_int_str(s: str) -> bool {
+    if s.is_empty() || s.byte(0u64) == '0' { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn parse_chainlink_rpc_urls_cursor(mut cur: std.json.Cursor, label: str) -> Vec<str> fails { PriceSyncError } {
+    let out: Vec<str> = []
+    let idx: u64 = 0u64
+    while true {
+        let elem_opt = try { cur.next_elem()? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${label} must be a non-empty array"),
+        }
+        let .Some(elem) = elem_opt else { break }
+        let u = try { elem.as_str()? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${label}[${idx}] must be an HTTP(S) URL"),
+        }
+        if !is_valid_http_url(u) {
+            fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${label}[${idx}] must be an HTTP(S) URL")
+        }
+        out.push(move u)
+        idx += 1u64
+    }
+    if out.is_empty() {
+        fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${label} must be a non-empty array")
+    }
+    out
+}
+
+/// Parses `CHAINLINK_TOKEN_PRICE_CONFIG` JSON object keyed by positive decimal chain IDs.
+pub fn parse_chainlink_price_config(raw: str) -> Vec<ChainlinkChainConfig> fails { PriceSyncError } {
+    let trimmed = pkg_types.trim_ws(raw)
+    if trimmed.is_empty() {
+        return []
+    }
+    if trimmed.byte(0u64) != '{' {
+        fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "CHAINLINK_TOKEN_PRICE_CONFIG must be valid JSON")
+    }
+    let root = std.json.Cursor.new(trimmed)
+    let out: Vec<ChainlinkChainConfig> = []
+    while true {
+        let field_opt = try { root.next_field()? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "CHAINLINK_TOKEN_PRICE_CONFIG must be valid JSON"),
+        }
+        let .Some(field) = field_opt else { break }
+        let chain_key = try { field.key_str()? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "CHAINLINK_TOKEN_PRICE_CONFIG must be valid JSON"),
+        }
+        if !is_positive_decimal_int_str(chain_key) {
+            fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink chain ID ${chain_key} must be a positive integer")
+        }
+        let chain_id = try { std.num.parse_i64(chain_key)? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink chain ID ${chain_key} must be a positive integer"),
+        }
+        let chain_cur = field.value
+        let chain_label = "Chainlink config for chain ${chain_key}"
+        let rpc_opt = try { chain_cur.opt_field("rpcUrls")? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${chain_label} must be an object"),
+        }
+        let .Some(rpc_cur) = rpc_opt else {
+            fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink RPC URLs for chain ${chain_key} must be a non-empty array")
+        }
+        let rpc_urls = parse_chainlink_rpc_urls_cursor(mut rpc_cur, "Chainlink RPC URLs for chain ${chain_key}")?
+
+        let feeds: Vec<ChainlinkFeedConfig> = []
+        let seen_tokens = Map.new<str, bool>()
+        let feeds_opt = try { chain_cur.opt_field("feeds")? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink feeds for chain ${chain_key} must be an array"),
+        }
+        if feeds_opt is .Some(feeds_cur) {
+            let f_idx: u64 = 0u64
+            while true {
+                let fe_opt = try { feeds_cur.next_elem()? } catch {
+                    _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink feeds for chain ${chain_key} must be an array"),
+                }
+                let .Some(fe) = fe_opt else { break }
+                let flabel = "Chainlink feed ${chain_key}[${f_idx}]"
+                let ta_raw = try { fe.field("tokenAddress")?.as_str()? } catch {
+                    _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${flabel}.tokenAddress must be a valid EVM address"),
+                }
+                let token_address = parse_strict_evm_addr(ta_raw, "${flabel}.tokenAddress")?
+                let fa_raw = try { fe.field("feedAddress")?.as_str()? } catch {
+                    _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${flabel}.feedAddress must be a valid EVM address"),
+                }
+                let feed_address = parse_strict_evm_addr(fa_raw, "${flabel}.feedAddress")?
+                let max_age_seconds = try { fe.field("maxAgeSeconds")?.as_i64()? } catch {
+                    _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${flabel}.maxAgeSeconds must be a positive integer"),
+                }
+                if max_age_seconds <= 0i64 {
+                    fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "${flabel}.maxAgeSeconds must be a positive integer")
+                }
+                let tkey = token_address.to_hex_lower()
+                if seen_tokens.contains(tkey) {
+                    fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink config for chain ${chain_key} has duplicate token ${token_address.to_checksum()}")
+                }
+                seen_tokens.insert(move tkey, true)
+                feeds.push(ChainlinkFeedConfig { token_address, feed_address, max_age_seconds })
+                f_idx += 1u64
+            }
+        }
+
+        let catalog_url: Option<str> = .None
+        let cat_opt = try { chain_cur.opt_field("catalogUrl")? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink catalog URL for chain ${chain_key} must be an HTTP(S) URL"),
+        }
+        if cat_opt is .Some(cat_cur) {
+            let cu = try { cat_cur.as_str()? } catch {
+                _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink catalog URL for chain ${chain_key} must be an HTTP(S) URL"),
+            }
+            if !is_valid_http_url(cu) {
+                fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink catalog URL for chain ${chain_key} must be an HTTP(S) URL")
+            }
+            catalog_url = .Some(move cu)
+        }
+
+        if catalog_url is .None && feeds.is_empty() {
+            fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink config for chain ${chain_key} requires catalogUrl or feeds")
+        }
+
+        let exclude_tokens: Vec<abi.Address20> = []
+        let exc_opt = try { chain_cur.opt_field("excludeTokens")? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink excluded tokens for chain ${chain_key} must be an array"),
+        }
+        if exc_opt is .Some(exc_cur) {
+            let e_idx: u64 = 0u64
+            while true {
+                let ee_opt = try { exc_cur.next_elem()? } catch {
+                    _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink excluded tokens for chain ${chain_key} must be an array"),
+                }
+                let .Some(ee) = ee_opt else { break }
+                let eraw = try { ee.as_str()? } catch {
+                    _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink excluded tokens for chain ${chain_key}[${e_idx}] must be a valid EVM address"),
+                }
+                exclude_tokens.push(parse_strict_evm_addr(eraw, "Chainlink excluded tokens for chain ${chain_key}[${e_idx}]")?)
+                e_idx += 1u64
+            }
+        }
+
+        let multicall_address: Option<abi.Address20> = .None
+        let mc_opt = try { chain_cur.opt_field("multicallAddress")? } catch {
+            _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink multicall address for chain ${chain_key} must be a valid EVM address"),
+        }
+        if mc_opt is .Some(mc_cur) {
+            let mraw = try { mc_cur.as_str()? } catch {
+                _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink multicall address for chain ${chain_key} must be a valid EVM address"),
+            }
+            multicall_address = .Some(parse_strict_evm_addr(mraw, "Chainlink multicall address for chain ${chain_key}")?)
+        }
+
+        out.push(ChainlinkChainConfig {
+            chain_id,
+            rpc_urls: move rpc_urls,
+            feeds: move feeds,
+            catalog_url: move catalog_url,
+            multicall_address,
+            exclude_tokens: move exclude_tokens,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PriceSyncConfig (`src/price-sync/config.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct PriceSyncConfig {
+    pub pg_connection_string: str
+    pub default_interval_ms: i64
+    pub coingecko_interval_ms: i64
+    pub coingecko_native_interval_ms: i64
+    pub chainlink_interval_ms: i64
+    pub chainlink_config: Vec<ChainlinkChainConfig>
+    pub chainlink_catalog_refresh_interval_ms: i64
+    pub coingecko_api_key: Option<str>
+    pub coingecko_base_url: str
+    pub quoter_base_url: str
+    pub quoter_min_time_ms: i64
+    pub sushiswap_base_url: str
+    pub monitor_report_url: Option<str>
+    pub monitor_report_token: Option<str>
+}
+
+priv fn read_positive_i64(env: pkg_types.EnvMap, name: str, fallback: i64) -> i64 fails { PriceSyncError } {
+    match env.get(name) {
+        .None => fallback,
+        .Some(raw) => {
+            if raw.is_empty() { return fallback }
+            let v = try { std.num.parse_i64(raw)? } catch {
+                _e => fail PriceSyncError.new("config", "read ${name}", "${name} must be a positive integer"),
+            }
+            if v <= 0i64 {
+                fail PriceSyncError.new("config", "read ${name}", "${name} must be a positive integer")
+            }
+            v
+        }
+    }
+}
+
+priv fn read_non_negative_i64(env: pkg_types.EnvMap, name: str, fallback: i64) -> i64 fails { PriceSyncError } {
+    match env.get(name) {
+        .None => fallback,
+        .Some(raw) => {
+            if raw.is_empty() { return fallback }
+            let v = try { std.num.parse_i64(raw)? } catch {
+                _e => fail PriceSyncError.new("config", "read ${name}", "${name} must be a non-negative integer"),
+            }
+            if v < 0i64 {
+                fail PriceSyncError.new("config", "read ${name}", "${name} must be a non-negative integer")
+            }
+            v
+        }
+    }
+}
+
+/// Exact parity with `src/price-sync/config.ts::loadPriceSyncConfig()`, plus optional
+/// `COINGECKO_BASE_URL` and `SUSHISWAP_API_BASE_URL` test overrides.
+pub fn load_price_sync_config(env: pkg_types.EnvMap) -> PriceSyncConfig fails { PriceSyncError } {
+    let .Some(pg_conn) = env.get("PG_CONNECTION_STRING") else {
+        fail PriceSyncError.new("config", "read PG_CONNECTION_STRING", "PG_CONNECTION_STRING is required")
+    }
+    if pkg_types.trim_ws(pg_conn).is_empty() {
+        fail PriceSyncError.new("config", "read PG_CONNECTION_STRING", "PG_CONNECTION_STRING is required")
+    }
+
+    let default_interval_ms = read_positive_i64(env, "TOKEN_PRICE_SYNC_INTERVAL_MS", DEFAULT_PRICE_SYNC_INTERVAL_MS)?
+    let coingecko_seconds = read_non_negative_i64(env, "COINGECKO_TOKEN_PRICE_SYNC_INTERVAL_SECONDS", 0i64)?
+    let coingecko_native_seconds = read_non_negative_i64(env, "COINGECKO_NATIVE_PRICE_SYNC_INTERVAL_SECONDS", coingecko_seconds)?
+    let chainlink_seconds = read_non_negative_i64(env, "CHAINLINK_TOKEN_PRICE_SYNC_INTERVAL_SECONDS", 0i64)?
+    let catalog_seconds = read_non_negative_i64(env, "CHAINLINK_FEED_CATALOG_REFRESH_INTERVAL_SECONDS", 3_600i64)?
+    let rpm = read_positive_i64(env, "MAX_QUOTER_REQUESTS_PER_MINUTE", DEFAULT_MAX_QUOTER_RPM)?
+
+    let raw_cl = env.get("CHAINLINK_TOKEN_PRICE_CONFIG") ?? ""
+    let chainlink_config = parse_chainlink_price_config(raw_cl)?
+
+    let catalog_refresh_ms = if catalog_seconds == 0i64 {
+        CATALOG_REFRESH_DISABLED_MS
+    } else {
+        catalog_seconds * 1_000i64
+    }
+
+    let quoter_raw = match env.get_non_empty("EKUBO_QUOTER_URL") {
+        .Some(v) => v,
+        .None => DEFAULT_QUOTER_BASE_URL,
+    }
+    let cg_raw = match env.get_non_empty("COINGECKO_BASE_URL") {
+        .Some(v) => v,
+        .None => DEFAULT_COINGECKO_BASE_URL,
+    }
+    let sushi_raw = match env.get_non_empty("SUSHISWAP_API_BASE_URL") {
+        .Some(v) => v,
+        .None => DEFAULT_SUSHISWAP_BASE_URL,
+    }
+
+    // Integer ceiling division: ceil(60_000 / rpm)
+    let quoter_min_time_ms = (60_000i64 + rpm - 1i64) / rpm
+
+    let cg_key: Option<str> = match env.get("COINGECKO_API_KEY") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+    let mr_url: Option<str> = match env.get("MONITOR_REPORT_URL") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+    let mr_tok: Option<str> = match env.get("MONITOR_REPORT_TOKEN") {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+        .None => .None,
+    }
+
+    PriceSyncConfig {
+        pg_connection_string: pg_conn,
+        default_interval_ms,
+        coingecko_interval_ms: coingecko_seconds * 1_000i64,
+        coingecko_native_interval_ms: coingecko_native_seconds * 1_000i64,
+        chainlink_interval_ms: chainlink_seconds * 1_000i64,
+        chainlink_config: move chainlink_config,
+        chainlink_catalog_refresh_interval_ms: catalog_refresh_ms,
+        coingecko_api_key: cg_key,
+        coingecko_base_url: trim_trailing_slashes(cg_raw),
+        quoter_base_url: trim_trailing_slashes(quoter_raw),
+        quoter_min_time_ms,
+        sushiswap_base_url: trim_trailing_slashes(sushi_raw),
+        monitor_report_url: mr_url,
+        monitor_report_token: mr_tok,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Job identity & validation (`validatePriceSyncJobs.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct PriceSyncJobMeta {
+    pub chain_ids: Vec<i64>
+    pub source: str
+    pub interval_ms: i64
+    pub resume_from_last_run: bool = false
+}
+
+pub fn price_sync_job_id(chain_ids: [i64], source: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(chain_ids.len() * 10u64 + 8u64)
+    for i in 0u64..chain_ids.len() {
+        if i > 0u64 { out.push_byte('+') }
+        out.push_i64(chain_ids[i])
+    }
+    out.push_byte(':')
+    out.push_str(source)
+    out.to_str() ?? source
+}
+
+pub fn validate_price_sync_jobs(jobs: [PriceSyncJobMeta]) fails { PriceSyncError } {
+    let claimed = Map.new<str, bool>()
+    for i in 0u64..jobs.len() {
+        let j = jobs[i]
+        let jid = price_sync_job_id(j.chain_ids, j.source)
+        if j.source.len() != 3u64 {
+            fail PriceSyncError.new("config", "validate price sync jobs", "Price sync job ${jid} must use a three-character source identifier")
+        }
+        if j.chain_ids.is_empty() {
+            fail PriceSyncError.new("config", "validate price sync jobs", "Price sync job ${jid} must price at least one chain")
+        }
+        if j.interval_ms < 0i64 {
+            fail PriceSyncError.new("config", "validate price sync jobs", "Price sync job ${jid} must use a non-negative integer interval")
+        }
+        let seen_local = Map.new<i64, bool>()
+        for k in 0u64..j.chain_ids.len() {
+            let cid = j.chain_ids[k]
+            if cid <= 0i64 {
+                fail PriceSyncError.new("config", "validate price sync jobs", "Price sync job ${jid} must use positive chain IDs")
+            }
+            if seen_local.contains(cid) {
+                fail PriceSyncError.new("config", "validate price sync jobs", "Price sync job ${jid} repeats a chain ID")
+            }
+            seen_local.insert(cid, true)
+            let key = "${cid}:${j.source}"
+            if claimed.contains(key) {
+                fail PriceSyncError.new("config", "validate price sync jobs", "Duplicate price sync job: ${key}")
+            }
+            claimed.insert(move key, true)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe LaunchSpacer (`src/price-sync/launchSpacer.ts`)
+// ---------------------------------------------------------------------------
+
+pub struct LaunchSpacerState {
+    pub next_launch_at_ms: i64
+}
+
+pub struct LaunchSpacer {
+    pub min_time_ms: i64
+    pub state: std.sync.Shared<std.sync.Mutex<LaunchSpacerState>>
+}
+
+pub fn LaunchSpacer.new(min_time_ms: i64) -> LaunchSpacer {
+    LaunchSpacer {
+        min_time_ms,
+        state: std.sync.Shared.new_mutex<LaunchSpacerState>(LaunchSpacerState { next_launch_at_ms: 0i64 }),
+    }
+}
+
+pub fn LaunchSpacer.clone_handle(s: LaunchSpacer) -> LaunchSpacer {
+    LaunchSpacer {
+        min_time_ms: s.min_time_ms,
+        state: std.sync.Shared.share<std.sync.Mutex<LaunchSpacerState>>(s.state),
+    }
+}
+
+pub fn LaunchSpacer.release(move s: LaunchSpacer) {
+    let LaunchSpacer { state, .. } = move s
+    std.sync.Shared.release_mutex<LaunchSpacerState>(move state)
+}
+
+/// Pure slot reservation used both by `acquire` and deterministic unit tests.
+/// Returns the wait duration in milliseconds before the caller may launch.
+pub fn LaunchSpacer.reserve_slot(s: LaunchSpacer, now_ms: i64) -> i64 {
+    let min_ms = s.min_time_ms
+    std.sync.Shared.with_mutex<LaunchSpacerState, i64>(s.state, |mut st: LaunchSpacerState| -> i64 {
+        let scheduled_at = if now_ms > st.next_launch_at_ms { now_ms } else { st.next_launch_at_ms }
+        st.next_launch_at_ms = scheduled_at + min_ms
+        if scheduled_at > now_ms { scheduled_at - now_ms } else { 0i64 }
+    })
+}
+
+/// Reserves a launch slot across concurrent callers and sleeps outside the mutex
+/// so concurrency is NOT capped while the launch rate IS capped.
+pub fn LaunchSpacer.acquire(s: LaunchSpacer) needs { std.sys.Clock } {
+    let now = now_epoch_ms()
+    let wait_ms = s.reserve_slot(now)
+    if wait_ms > 0i64 {
+        std.sys.Clock.sleep(std.time.millis(wait_ms))
+    }
+}

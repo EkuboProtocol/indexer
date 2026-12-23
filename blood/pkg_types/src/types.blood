@@ -1,0 +1,805 @@
+/// Canonical shared domain and DAO insert data types for the Ekubo Indexer Blood migration.
+/// Mirrors `src/types.ts`, `src/_shared/eventKey.ts`, `src/_shared/blockStream.ts`, and `src/_shared/dao.ts`.
+namespace pkg_types
+
+@derive(Copy, Eq, Show)
+pub enum NetworkType {
+    Evm
+    Starknet
+}
+
+pub fn NetworkType.as_str(t: NetworkType) -> str {
+    match t {
+        .Evm => "evm",
+        .Starknet => "starknet",
+    }
+}
+
+pub fn NetworkType.parse(s: str) -> Option<NetworkType> {
+    if s == "evm" { return .Some(.Evm) }
+    if s == "starknet" { return .Some(.Starknet) }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum IndexerError {
+    Config(str)
+    Db(str)
+    Rpc(str)
+    StaleSnapshot(str)
+    NonCanonicalCursor(str)
+    RollbackRefused(str)
+    Decode(str)
+    Validation(str)
+    Timeout(str)
+    Io(str)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EventKey {
+    pub block_number: i64
+    pub transaction_index: i32
+    pub event_index: i32
+    pub emitter: uint.U256
+    pub transaction_hash: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct IndexerCursor {
+    pub order_key: i64
+    pub unique_key: Option<uint.U256> = .None
+}
+
+pub fn IndexerCursor.describe(c: Option<IndexerCursor>) -> str {
+    match c {
+        .None => "null",
+        .Some(cur) => {
+            let uk = match cur.unique_key {
+                .None => "null",
+                .Some(v) => abi.format_hex_u256(v),
+            }
+            "{orderKey: ${cur.order_key}, uniqueKey: ${uk}}"
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlockHead {
+    pub number: i64
+    pub hash: uint.U256
+    /// Milliseconds since Unix epoch (`Date.getTime()`).
+    pub time_ms: i64
+    pub base_fee_per_gas: Option<uint.U256> = .None
+}
+
+@derive(Eq, Show)
+pub struct ChainHead {
+    pub number: i64
+    /// Canonical lowercase hex (`0x` + 64 hex chars on Starknet / EVM block hash).
+    pub hash_hex: str
+    pub hash: uint.U256
+    /// Milliseconds since Unix epoch.
+    pub timestamp_ms: i64
+    pub base_fee_per_gas: Option<uint.U256> = .None
+}
+
+pub fn ChainHead.clone_val(h: ChainHead) -> ChainHead {
+    ChainHead {
+        number: h.number,
+        hash_hex: h.hash_hex.clone(),
+        hash: h.hash,
+        timestamp_ms: h.timestamp_ms,
+        base_fee_per_gas: h.base_fee_per_gas,
+    }
+}
+
+pub fn ChainHead.to_block_head(h: ChainHead) -> BlockHead {
+    BlockHead {
+        number: h.number,
+        hash: h.hash,
+        time_ms: h.timestamp_ms,
+        base_fee_per_gas: h.base_fee_per_gas,
+    }
+}
+
+@derive(Eq, Show)
+pub struct BlockDigest {
+    pub hash_hex: str
+    pub hash: uint.U256
+    pub log_count: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiscoveredSourceKind {
+    ZeroSeedLaunchToken
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiscoveredAddressSource {
+    pub kind: DiscoveredSourceKind
+    pub address: abi.Address20
+    pub topic0: uint.U256
+    pub topic_index: u64
+}
+
+pub fn DiscoveredAddressSource.source_key(s: DiscoveredAddressSource) -> str {
+    let k = match s.kind {
+        .ZeroSeedLaunchToken => "zero_seed_launch_token",
+    }
+    let addr = s.address.to_hex_lower()
+    "${k}:${addr}"
+}
+
+// ---------------------------------------------------------------------------
+// DAO Insert Data Types (1:1 parity with `src/_shared/dao.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct NonfungibleTokenTransfer {
+    pub id: uint.U256
+    pub from_addr: uint.U256
+    pub to_addr: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionMintedWithReferrerInsert {
+    pub token_id: uint.U256
+    pub referrer: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoundsDescriptor {
+    pub lower: i32
+    pub upper: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionUpdateParams {
+    pub salt: uint.U256
+    pub bounds: BoundsDescriptor
+    /// Signed 128/256-bit liquidity delta (`int128` on EVM/Starknet).
+    pub liquidity_delta: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionUpdatedInsert {
+    pub locker: uint.U256
+    pub pool_id: uint.U256
+    pub params: PositionUpdateParams
+    pub delta0: abi.I256
+    pub delta1: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionKeyDescriptor {
+    pub owner: uint.U256
+    pub salt: uint.U256
+    pub bounds: BoundsDescriptor
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionFeesCollectedInsert {
+    pub pool_id: uint.U256
+    pub position_key: PositionKeyDescriptor
+    /// Signed or unsigned amount (`insertPositionFeesCollectedEvent` stores `-amount0`, `-amount1`).
+    pub amount0: abi.I256
+    pub amount1: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub enum PoolConfigKind {
+    Concentrated
+    Stableswap
+}
+
+pub fn PoolConfigKind.as_str(k: PoolConfigKind) -> str {
+    match k {
+        .Concentrated => "concentrated",
+        .Stableswap => "stableswap",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolKeyInsert {
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub fee: uint.U256
+    pub tick_spacing: Option<i32>
+    pub extension: uint.U256
+    pub pool_config: Option<uint.U256> = .None
+    pub pool_config_type: PoolConfigKind = .Concentrated
+    pub stableswap_center_tick: Option<i32> = .None
+    pub stableswap_amplification: Option<i16> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolInitializedInsert {
+    pub pool_id: uint.U256
+    pub pool_key: PoolKeyInsert
+    pub tick: i32
+    pub sqrt_ratio: uint.U256
+    pub fee_denominator: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtocolFeesWithdrawnInsert {
+    pub recipient: uint.U256
+    pub token: uint.U256
+    pub amount: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtocolFeesPaidInsert {
+    pub pool_id: uint.U256
+    pub locker: uint.U256
+    pub salt: uint.U256
+    pub bounds: BoundsDescriptor
+    pub delta0: abi.I256
+    pub delta1: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionFeesWithheldInsert {
+    pub pool_id: uint.U256
+    pub locker: uint.U256
+    pub salt: uint.U256
+    pub bounds: BoundsDescriptor
+    pub amount0: abi.I256
+    pub amount1: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionWithdrawalFeesWithheldInsert {
+    pub pool_id: uint.U256
+    pub locker: uint.U256
+    pub salt: uint.U256
+    pub bounds: BoundsDescriptor
+    pub amount0: abi.I256
+    pub amount1: abi.I256
+    pub withdrawal_protocol_fee_divisor: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExtensionRegisteredInsert {
+    pub extension: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct StarknetExtensionCallPointsInsert {
+    pub extension: uint.U256
+    pub call_points: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct FeesAccumulatedInsert {
+    pub pool_id: uint.U256
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct SwapEventInsert {
+    pub locker: uint.U256
+    pub pool_id: uint.U256
+    pub delta0: abi.I256
+    pub delta1: abi.I256
+    pub sqrt_ratio_after: uint.U256
+    pub tick_after: i32
+    pub liquidity_after: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct TwammOrderKeyInsert {
+    pub sell_token: uint.U256
+    pub buy_token: uint.U256
+    pub fee: uint.U256
+    /// Seconds since Unix epoch (`startTime * 1000` -> `TIMESTAMPTZ`).
+    pub start_time_sec: u64
+    pub end_time_sec: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct TwammOrderUpdatedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub order_key: TwammOrderKeyInsert
+    pub sale_rate_delta: abi.I256
+    pub owner: uint.U256
+    pub salt: uint.U256
+    pub is_selling_token1: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct TwammOrderProceedsWithdrawnInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub order_key: TwammOrderKeyInsert
+    pub amount: uint.U256
+    pub owner: uint.U256
+    pub salt: uint.U256
+    pub is_selling_token1: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct TwammVirtualOrdersExecutedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub sale_rate_token0: uint.U256
+    pub sale_rate_token1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoostedFeesDonatedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub donate_rate0: uint.U256
+    pub donate_rate1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoostedFeesPoolBoostedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub start_time_sec: u64
+    pub end_time_sec: u64
+    pub rate0: uint.U256
+    pub rate1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct AuctionKeyInsert {
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub config: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct AuctionCompletedInsert {
+    pub token_id: uint.U256
+    pub auction_key: AuctionKeyInsert
+    pub creator_amount: uint.U256
+    pub boost_amount: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct AuctionFundsAddedInsert {
+    pub token_id: uint.U256
+    pub auction_key: AuctionKeyInsert
+    pub sale_rate: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct AuctionBoostStartedInsert {
+    pub auction_key: AuctionKeyInsert
+    pub boost_rate: uint.U256
+    pub boost_end_time_sec: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CreatorProceedsCollectedInsert {
+    pub token_id: uint.U256
+    pub auction_key: AuctionKeyInsert
+    pub recipient: uint.U256
+    pub amount: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct OracleSnapshotInsert {
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub timestamp: uint.U256
+    pub seconds_per_liquidity_cumulative: Option<uint.U256>
+    pub tick_cumulative: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct IncentivesKeyDescriptor {
+    pub owner: uint.U256
+    pub token: uint.U256
+    pub root: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct IncentivesRefundedInsert {
+    pub key: IncentivesKeyDescriptor
+    pub refund_amount: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct IncentivesFundedInsert {
+    pub key: IncentivesKeyDescriptor
+    pub amount_next: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct TokenWrapperDeployedInsert {
+    pub token_wrapper: uint.U256
+    pub underlying_token: uint.U256
+    pub unlock_time: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct StakeDescriptor {
+    pub id: uint.U256
+    pub salt: uint.U256
+    pub end_time_sec: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ve33StakeChangedInsert {
+    pub owner: uint.U256
+    pub stake: StakeDescriptor
+    pub delta: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ve33VoteWeightAppliedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub owner: uint.U256
+    pub stake: StakeDescriptor
+    pub weight: uint.U256
+    pub voted_swap_fee: uint.U256
+    pub swap_fee: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ve33PoolFeesAccountedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ve33PoolFeesClaimedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub owner: uint.U256
+    pub stake: StakeDescriptor
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ve33EmissionsScheduledInsert {
+    pub funder: uint.U256
+    pub start_time_sec: u64
+    pub end_time_sec: u64
+    pub reward_rate: uint.U256
+    pub amount: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ve33PoolEmissionsAccruedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub amount: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ve33RewardsClaimedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub owner: uint.U256
+    pub position_id: uint.U256
+    pub salt: uint.U256
+    pub bounds: BoundsDescriptor
+    pub amount: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub enum ZeroSeedTokenEventKind {
+    Transfer
+    Approval
+}
+
+pub fn ZeroSeedTokenEventKind.as_str(k: ZeroSeedTokenEventKind) -> str {
+    match k {
+        .Transfer => "transfer",
+        .Approval => "approval",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZeroSeedLaunchTokenEventInsert {
+    pub kind: ZeroSeedTokenEventKind
+    pub from_or_owner: uint.U256
+    pub to_or_spender: uint.U256
+    pub value: uint.U256
+}
+
+@derive(Eq, Show)
+pub struct ZeroSeedLaunchCreatedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub token: uint.U256
+    pub controller: uint.U256
+    pub quote_token: uint.U256
+    pub position_id: uint.U256
+    pub liquidity: uint.U256
+    pub requested_supply: uint.U256
+    pub name_word: uint.U256
+    pub symbol_word: uint.U256
+    pub name: Option<str>
+    pub symbol: Option<str>
+    pub logo_url_bytes: Vec<u8>
+    pub logo_url: Option<str>
+    pub ask_tick: i32
+    pub upper_tick: i32
+    pub tick_spacing: i32
+    pub aligned_ask_tick: i32
+    pub aligned_upper_tick: i32
+    pub trading_start: uint.U256
+    pub decay_rate_x32: uint.U256
+    pub initial_fee: uint.U256
+    pub final_fee: uint.U256
+    pub salt: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZeroSeedLaunchSwappedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub locker: uint.U256
+    pub delta0: abi.I256
+    pub delta1: abi.I256
+    pub fee_rate: uint.U256
+    pub fee_amount: uint.U256
+    pub fee_is_token1: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZeroSeedLaunchFeesClaimedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub controller: uint.U256
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZeroSeedLaunchOwnerChangedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub extension: uint.U256
+    pub previous_owner: uint.U256
+    pub new_owner: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct ZeroSeedLaunchFeesPaidInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub extension: uint.U256
+    pub owner: uint.U256
+    pub recipient: uint.U256
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct MevCaptureV21GateFailedInsert {
+    pub core_address: uint.U256
+    pub pool_id: uint.U256
+    pub l_obs: i32
+    pub e_ref: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct MevCaptureV21ConfigData {
+    pub half_life: i32
+    pub slope_k: i32
+    pub segment_exp: i32
+    pub segment_width_multiplier: i32
+    pub j_lin: i32
+    pub max_fee: uint.U256
+    pub clamp_ticks: i32
+    pub m_gate: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct MevCaptureV21AnchorData {
+    pub last_update_time: i64
+    pub l_ref_time: i64
+    pub last_pos_time: i64
+    pub l_ref_bits: i32
+    pub snap_bits: i32
+    pub l_ref_raise_time: i64
+    pub anchor_x16: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct MevCaptureV21PoolRef {
+    pub pool_key_id: i64
+    pub pool_id: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct TokenRegistrationInsert {
+    pub address: uint.U256
+    pub name: uint.U256
+    pub symbol: uint.U256
+    pub decimals: i32
+    pub total_supply: uint.U256
+}
+
+@derive(Eq, Show)
+pub struct TokenRegistrationV3Insert {
+    pub address: uint.U256
+    pub name: str
+    pub symbol: str
+    pub decimals: i32
+    pub total_supply: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct StakerStakedInsert {
+    pub from_addr: uint.U256
+    pub amount: uint.U256
+    pub delegate: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct StakerWithdrawnInsert {
+    pub from_addr: uint.U256
+    pub amount: uint.U256
+    pub recipient: uint.U256
+    pub delegate: uint.U256
+}
+
+@derive(Eq, Show)
+pub struct GovernorCallInsert {
+    pub to_addr: uint.U256
+    pub selector: uint.U256
+    pub calldata: Vec<uint.U256>
+}
+
+@derive(Eq, Show)
+pub struct GovernorProposedInsert {
+    pub proposal_id: uint.U256
+    pub proposer: uint.U256
+    pub config_version: Option<uint.U256>
+    pub calls: Vec<GovernorCallInsert>
+}
+
+@derive(Copy, Eq, Show)
+pub struct GovernorCanceledInsert {
+    pub proposal_id: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct GovernorVotedInsert {
+    pub proposal_id: uint.U256
+    pub voter: uint.U256
+    pub weight: uint.U256
+    pub yea: bool
+}
+
+@derive(Eq, Show)
+pub struct GovernorExecutedInsert {
+    pub proposal_id: uint.U256
+    pub results: Vec<Vec<uint.U256>>
+}
+
+@derive(Eq, Show)
+pub struct GovernorProposalDescribedInsert {
+    pub proposal_id: uint.U256
+    pub description: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct GovernorReconfiguredInsert {
+    pub version: uint.U256
+    pub voting_start_delay: uint.U256
+    pub voting_period: uint.U256
+    pub voting_weight_smoothing_duration: uint.U256
+    pub quorum: uint.U256
+    pub proposal_creation_threshold: uint.U256
+    pub execution_delay: uint.U256
+    pub execution_window: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct LimitOrderPlacedInsert {
+    pub pool_id: uint.U256
+    pub locker: uint.U256
+    pub salt: uint.U256
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub tick: i32
+    pub liquidity: uint.U256
+    pub amount: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct LimitOrderClosedInsert {
+    pub pool_id: uint.U256
+    pub locker: uint.U256
+    pub salt: uint.U256
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub tick: i32
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvmLimitOrderLevelDeltaInsert {
+    pub is_token1: bool
+    pub level: i32
+    pub depth_delta: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvmLimitOrderTakeInsert {
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub amount: abi.I256
+    pub consume_all: bool
+    pub is_token1: bool
+    pub start_level: i32
+    pub limit_level: i32
+    pub book_side_is_token1: bool
+    pub filled_total: uint.U256
+    pub delta0: abi.I256
+    pub delta1: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvmLimitOrderSetOperationInsert {
+    pub op_index: i32
+    pub salt: uint.U256
+    pub is_token1: bool
+    pub level: i32
+    pub size: uint.U256
+    pub placed: bool
+    pub previous_level: i32
+    pub removed: uint.U256
+    pub filled: uint.U256
+}
+
+@derive(Eq, Show)
+pub struct EvmLimitOrderSetBatchInsert {
+    pub owner: uint.U256
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub operations: Vec<EvmLimitOrderSetOperationInsert>
+    pub level_deltas: Vec<EvmLimitOrderLevelDeltaInsert>
+    pub delta0: abi.I256
+    pub delta1: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct LiquidityUpdatedInsert {
+    pub pool_id: uint.U256
+    pub sender: uint.U256
+    pub liquidity_factor: abi.I256
+    pub shares: uint.U256
+    pub amount0: abi.I256
+    pub amount1: abi.I256
+    pub protocol_fees0: uint.U256
+    pub protocol_fees1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct LaunchyPin {
+    pub factory: uint.U256
+    pub factory_class: uint.U256
+    pub token_class: uint.U256
+    pub core: uint.U256
+    pub positions: uint.U256
+}
+
+@derive(Eq, Show)
+pub struct LaunchyField {
+    pub key: str
+    pub val: str
+}
+
+@derive(Eq, Show)
+pub struct LaunchyEventInsert {
+    pub kind: str
+    pub token: Option<uint.U256>
+    pub fields: Vec<LaunchyField>
+}

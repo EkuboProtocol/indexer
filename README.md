@@ -317,7 +317,7 @@ chain's whole history. Before deleting anything, the worker refuses:
   (at most half `GET_LOGS_RANGE_SIZE`) or a filter change can never be re-indexed.
 
 A refusal logs `evt: "rollback_refused"` with the reason, block numbers, finalized
-block and limit, then exits without deleting anything. `scripts/restart.sh` restarts
+block and limit, then exits without deleting anything. The in-process chain supervisor restarts
 the worker, which re-derives the same rollback and refuses again until the endpoint
 answers correctly, so the chain stops advancing and the head freshness monitor
 alerts. Fix the endpoint first. Only if the chain really did reorg past the

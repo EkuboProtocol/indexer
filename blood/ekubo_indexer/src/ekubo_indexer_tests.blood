@@ -1,0 +1,148 @@
+namespace ekubo_indexer
+
+test "pgo self train succeeds" {
+    assert(run_pgo_self_train() == 0u8)
+}
+
+test "build evm indexing v3 filters and reject malformed partial v2 address" {
+    provide { std.sys.Host } {
+        let env = pkg_types.EnvMap.empty()
+        env.set("MEV_CAPTURE_V3_ADDRESS", "0x0000000000000000000000000000000000000011")
+        env.set("BOOSTED_FEES_CONCENTRATED_V3_ADDRESS", "0x0000000000000000000000000000000000000012")
+        env.set("BOOSTED_FEES_STABLESWAP_V3_ADDRESS", "0x0000000000000000000000000000000000000013")
+        env.set("CORE_V3_ADDRESS", "0x0000000000000000000000000000000000000014")
+        env.set("ORACLE_V3_ADDRESS", "0x0000000000000000000000000000000000000015")
+        env.set("INCENTIVES_V3_ADDRESS", "0x0000000000000000000000000000000000000016")
+        env.set("TOKEN_WRAPPER_FACTORY_V3_ADDRESS", "0x0000000000000000000000000000000000000017")
+        env.set("AUCTIONS_V3_ADDRESS", "0x0000000000000000000000000000000000000018")
+        env.set("TWAMM_V3_ADDRESS", "0x0000000000000000000000000000000000000019")
+        env.set("ORDERS_V3_ADDRESS", "0x000000000000000000000000000000000000001a")
+        env.set("POSITIONS_V3_PROTOCOL_FEE_CONFIGS", "0x000000000000000000000000000000000000001b:0:128")
+        env.set("LIMIT_ORDERS_V3_ADDRESS", "0x000000000000000000000000000000000000001c")
+        env.set("LIMIT_ORDERS_MANAGER_V3_ADDRESS", "0x000000000000000000000000000000000000001d")
+        env.set("MEV_CAPTURE_V21_V3_ADDRESS", "0x000000000000000000000000000000000000001e")
+
+        let res = try { build_evm_indexing(env, .Some(1i64))? }
+        assert(res is .Ok(_))
+        if res is .Ok(bundle) {
+            assert(bundle.processors.len() == bundle.filters.len())
+            assert(bundle.filters.len() > 20u64)
+        }
+
+        // Malformed V2 address must fail closed rather than silently disabling V2 while V3 runs!
+        env.set("MEV_CAPTURE_ADDRESS", "not-a-hex-address")
+        let bad_res = try { build_evm_indexing(env, .Some(1i64))? }
+        assert(bad_res is .Err(_))
+    }
+}
+
+test "supervisor restart policy backoff, healthy reset, NO_RESTART, and max_blocks" {
+    let policy = SupervisorRestartPolicy {
+        base_delay_ms: 1_000i64,
+        min_crash_delay_ms: 250i64,
+        max_delay_ms: 60_000i64,
+        healthy_uptime_ms: 30_000i64,
+        shutdown_timeout_ms: 8_000i64,
+        spawn_stagger_ms: 50i64,
+        no_restart: false,
+    }
+
+    // Rapid crash loop (< 30s uptime) backs off exponentially up to 60s
+    let d1 = compute_restart_decision(.Code { code: 1u8 }, 500i64, 0u32, false, policy)
+    assert(d1 == .Restart { next_failures: 1u32, delay_ms: 1_000i64 })
+    let d2 = compute_restart_decision(.Code { code: 1u8 }, 500i64, 1u32, false, policy)
+    assert(d2 == .Restart { next_failures: 2u32, delay_ms: 2_000i64 })
+    let d3 = compute_restart_decision(.Signal { number: 9u8 }, 500i64, 2u32, false, policy)
+    assert(d3 == .Restart { next_failures: 3u32, delay_ms: 4_000i64 })
+    let d7 = compute_restart_decision(.Code { code: 1u8 }, 500i64, 8u32, false, policy)
+    assert(d7 == .Restart { next_failures: 9u32, delay_ms: 60_000i64 })
+
+    // Healthy run (>= 30s uptime) resets consecutive failure streak back to 1 and base_delay_ms
+    let d_reset = compute_restart_decision(.Code { code: 1u8 }, 45_000i64, 6u32, false, policy)
+    assert(d_reset == .Restart { next_failures: 1u32, delay_ms: 1_000i64 })
+
+    // Unexpected exit 0 in daemon mode (without INDEXER_MAX_BLOCKS) still restarts!
+    let d_zero_daemon = compute_restart_decision(.Code { code: 0u8 }, 10_000i64, 0u32, false, policy)
+    assert(d_zero_daemon == .Restart { next_failures: 1u32, delay_ms: 1_000i64 })
+
+    // Bounded INDEXER_MAX_BLOCKS clean exit 0 stops cleanly
+    let d_max_blocks = compute_restart_decision(.Code { code: 0u8 }, 2_000i64, 0u32, true, policy)
+    assert(d_max_blocks == .StopClean)
+
+    // NO_RESTART=1 stops on both 0 and non-zero
+    let nr_policy = SupervisorRestartPolicy {
+        base_delay_ms: 1_000i64,
+        min_crash_delay_ms: 250i64,
+        max_delay_ms: 60_000i64,
+        healthy_uptime_ms: 30_000i64,
+        shutdown_timeout_ms: 8_000i64,
+        spawn_stagger_ms: 50i64,
+        no_restart: true,
+    }
+    assert(compute_restart_decision(.Code { code: 0u8 }, 100i64, 0u32, false, nr_policy) == .StopClean)
+    assert(compute_restart_decision(.Signal { number: 9u8 }, 100i64, 0u32, false, nr_policy) == .StopFailed { exit_code: 137u8 })
+}
+
+test "build_chain_worker_env preserves .env cascade precedence and preflight rejects duplicate names" {
+    provide { std.sys.Host } {
+        // Host env does NOT set NO_BLOCKS_TIMEOUT_MS, so Starknet child must NOT receive
+        // NO_BLOCKS_TIMEOUT_MS=0 from root `.env` before loading `.env.starknet.mainnet` (300000)!
+        let host_env = pkg_types.EnvMap.empty()
+        host_env.set("PG_CONNECTION_STRING", "postgres://u:p@localhost:5432/ekubo")
+        host_env.set("COINGECKO_API_KEY", "super-secret-cg-key")
+        host_env.set("CORE_V3_ADDRESS", "0x9999999999999999999999999999999999999999")
+        host_env.set("INDEXER_CHAINS_CONFIG", "[...]")
+
+        let sn_entry = pkg_types.ChainSupervisorEntry {
+            name: "starknet-mainnet",
+            network_type: .Starknet,
+            network: "mainnet",
+            rpc_url: "https://starknet-mainnet.g.alchemy.com/starknet/version/rpc/v0_10/secret",
+            extra_envs: [],
+        }
+        let sn_cenv = build_chain_worker_env(host_env, sn_entry.clone())
+        assert(sn_cenv.get("NO_BLOCKS_TIMEOUT_MS") == .None)
+        assert(sn_cenv.get("REORG_WINDOW_SECONDS") == .None)
+        assert(sn_cenv.get("GET_LOGS_RANGE_SIZE") == .None)
+        assert(sn_cenv.get("BLOOD_THREADS") == .Some("2"))
+        assert(sn_cenv.get("MALLOC_ARENA_MAX") == .Some("1"))
+        assert(sn_cenv.get("COINGECKO_API_KEY") == .None)
+        assert(sn_cenv.get("CORE_V3_ADDRESS") == .None)
+        assert(sn_cenv.get("INDEXER_CHAINS_CONFIG") == .None)
+
+        // When Starknet child subsequently loads `..` repo `.env.starknet.mainnet` -> `.env`,
+        // `NO_BLOCKS_TIMEOUT_MS` resolves to `"300000"`, NOT `"0"`!
+        let child_loaded = sn_cenv.clone_map()
+        pkg_types.load_config(mut child_loaded, "..", .Some(.Starknet))
+        assert(child_loaded.get("NO_BLOCKS_TIMEOUT_MS") == .Some("300000"))
+
+        // Duplicate chain worker names fail preflight immediately!
+        let dup_specs = build_supervised_worker_specs(host_env, [sn_entry.clone(), sn_entry.clone()])
+        let dup_res = try { preflight_validate_supervisor_specs(dup_specs.view_of(), "..")? }
+        assert(dup_res is .Err(_))
+
+        // Unknown / misspelled keys in INDEXER_CHAINS_CONFIG[].envs fail preflight immediately
+        // instead of being silently dropped by child worker processes!
+        let bad_extra_entry = pkg_types.ChainSupervisorEntry {
+            name: "starknet-bad-env",
+            network_type: .Starknet,
+            network: "mainnet",
+            rpc_url: "https://starknet-mainnet.g.alchemy.com/starknet/version/rpc/v0_10/secret",
+            extra_envs: [pkg_types.LaunchyField { key: "UNKNOWN_TYPO_ADDRESS", val: "0x1" }],
+        }
+        let bad_extra_specs = build_supervised_worker_specs(host_env, [bad_extra_entry])
+        let bad_extra_res = try { preflight_validate_supervisor_specs(bad_extra_specs.view_of(), "..")? }
+        assert(bad_extra_res is .Err(_))
+
+        // Unarmed NoBlocksWatchdog stays at elapsed_ms == 0 during startup catch-up until touched!
+        let wd = NoBlocksWatchdog.new_unarmed()
+        let wd2 = wd.clone_handle()
+        assert(wd.elapsed_ms(999_999i64) == 0i64)
+        wd.touch(1_000i64)
+        assert(wd.elapsed_ms(1_500i64) == 500i64)
+        wd2.touch(2_000i64)
+        assert(wd.elapsed_ms(2_350i64) == 350i64)
+        wd2.release()
+        wd.release()
+    }
+}

@@ -1,0 +1,2357 @@
+/// Extension, token, staker, governor, limit-order, spline, zero-seed-launch,
+/// MEVCaptureV21, and Launchy DAO methods (`src/_shared/dao.ts` +
+/// `src/starknet/launchyCaptureJournal.ts`).
+namespace pkg_db_stream
+
+// ---------------------------------------------------------------------------
+// TWAMM
+// ---------------------------------------------------------------------------
+
+pub fn dao_insert_twamm_order_updated(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.TwammOrderUpdatedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let delta0 = if ev.is_selling_token1 { abi.I256.ZERO } else { ev.sale_rate_delta }
+    let delta1 = if ev.is_selling_token1 { ev.sale_rate_delta } else { abi.I256.ZERO }
+    let params: [pg.Param; 15] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.owner),
+        pkg_types.param_numeric_u256(ev.salt),
+        pkg_types.param_numeric_i256(delta0),
+        pkg_types.param_numeric_i256(delta1),
+        pkg_types.param_timestamptz_sec(ev.order_key.start_time_sec),
+        pkg_types.param_timestamptz_sec(ev.order_key.end_time_sec),
+        pkg_types.param_bool(ev.is_selling_token1),
+    ]
+    let sql = "INSERT INTO twamm_order_updates (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, sale_rate_delta0, sale_rate_delta1, start_time, end_time, is_selling_token1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $9, $10, $11, $12, $13, $14, $15)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertTWAMMOrderUpdatedEvent")?
+}
+
+pub fn dao_insert_twamm_order_proceeds_withdrawn(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.TwammOrderProceedsWithdrawnInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let amount0 = if ev.is_selling_token1 { ev.amount } else { uint.U256.ZERO }
+    let amount1 = if ev.is_selling_token1 { uint.U256.ZERO } else { ev.amount }
+    let params: [pg.Param; 15] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.owner),
+        pkg_types.param_numeric_u256(ev.salt),
+        pkg_types.param_numeric_u256(amount0),
+        pkg_types.param_numeric_u256(amount1),
+        pkg_types.param_timestamptz_sec(ev.order_key.start_time_sec),
+        pkg_types.param_timestamptz_sec(ev.order_key.end_time_sec),
+        pkg_types.param_bool(ev.is_selling_token1),
+    ]
+    let sql = "INSERT INTO twamm_proceeds_withdrawals (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, amount0, amount1, start_time, end_time, is_selling_token1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $9, $10, $11, $12, $13, $14, $15)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertTWAMMOrderProceedsWithdrawnEvent")?
+}
+
+pub fn dao_insert_twamm_virtual_orders_executed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.TwammVirtualOrdersExecutedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.sale_rate_token0),
+        pkg_types.param_numeric_u256(ev.sale_rate_token1),
+    ]
+    let sql = "INSERT INTO twamm_virtual_order_executions (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, token0_sale_rate, token1_sale_rate) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $9, $10)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertTWAMMVirtualOrdersExecutedEvent")?
+}
+
+// ---------------------------------------------------------------------------
+// Boosted Fees & Auctions
+// ---------------------------------------------------------------------------
+
+pub fn dao_insert_boosted_fees_donated(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.BoostedFeesDonatedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.donate_rate0),
+        pkg_types.param_numeric_u256(ev.donate_rate1),
+    ]
+    let sql = "INSERT INTO boosted_fees_donated (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, donate_rate0, donate_rate1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $9, $10)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertBoostedFeesDonatedEvent")?
+}
+
+pub fn dao_insert_boosted_fees_pool_boosted(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.BoostedFeesPoolBoostedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 12] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_timestamptz_sec(ev.start_time_sec),
+        pkg_types.param_timestamptz_sec(ev.end_time_sec),
+        pkg_types.param_numeric_u256(ev.rate0),
+        pkg_types.param_numeric_u256(ev.rate1),
+    ]
+    let sql = "INSERT INTO boosted_fees_events (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, start_time, end_time, rate0, rate1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $9, $10, $11, $12)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertBoostedFeesPoolBoostedEvent")?
+}
+
+pub fn dao_insert_auction_completed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.AuctionCompletedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 12] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.token_id),
+        pkg_types.param_numeric_u256(ev.auction_key.token0),
+        pkg_types.param_numeric_u256(ev.auction_key.token1),
+        pkg_types.param_numeric_u256(ev.auction_key.config),
+        pkg_types.param_numeric_u256(ev.creator_amount),
+        pkg_types.param_numeric_u256(ev.boost_amount),
+    ]
+    let sql = "INSERT INTO auction_completed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token_id, token0, token1, config, creator_amount, boost_amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertAuctionCompletedEvent")?
+}
+
+pub fn dao_insert_auction_funds_added(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.AuctionFundsAddedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 11] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.token_id),
+        pkg_types.param_numeric_u256(ev.auction_key.token0),
+        pkg_types.param_numeric_u256(ev.auction_key.token1),
+        pkg_types.param_numeric_u256(ev.auction_key.config),
+        pkg_types.param_numeric_u256(ev.sale_rate),
+    ]
+    let sql = "INSERT INTO auction_funds_added (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token_id, token0, token1, config, sale_rate) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertAuctionFundsAddedEvent")?
+}
+
+pub fn dao_insert_auction_boost_started(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.AuctionBoostStartedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 11] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.auction_key.token0),
+        pkg_types.param_numeric_u256(ev.auction_key.token1),
+        pkg_types.param_numeric_u256(ev.auction_key.config),
+        pkg_types.param_numeric_u256(ev.boost_rate),
+        pkg_types.param_timestamptz_sec(ev.boost_end_time_sec),
+    ]
+    let sql = "INSERT INTO auction_boost_started (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token0, token1, config, boost_rate, boost_end_time) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertAuctionBoostStartedEvent")?
+}
+
+pub fn dao_insert_creator_proceeds_collected(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.CreatorProceedsCollectedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 12] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.token_id),
+        pkg_types.param_numeric_u256(ev.auction_key.token0),
+        pkg_types.param_numeric_u256(ev.auction_key.token1),
+        pkg_types.param_numeric_u256(ev.auction_key.config),
+        pkg_types.param_numeric_u256(ev.recipient),
+        pkg_types.param_numeric_u256(ev.amount),
+    ]
+    let sql = "INSERT INTO auction_creator_proceeds_collected (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token_id, token0, token1, config, recipient, amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertCreatorProceedsCollectedEvent")?
+}
+
+// ---------------------------------------------------------------------------
+// Oracle, Incentives, Token Wrapper
+// ---------------------------------------------------------------------------
+
+pub fn dao_insert_oracle_snapshot(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.OracleSnapshotInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 11] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.token0),
+        pkg_types.param_numeric_u256(ev.token1),
+        pkg_types.param_numeric_u256(ev.timestamp),
+        pkg_types.param_numeric_i256(ev.tick_cumulative),
+        pkg_types.param_numeric_opt_u256(ev.seconds_per_liquidity_cumulative),
+    ]
+    let sql = "INSERT INTO oracle_snapshots (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token0, token1, snapshot_block_timestamp, snapshot_tick_cumulative, snapshot_seconds_per_liquidity_cumulative) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertOracleSnapshotEvent")?
+}
+
+pub fn dao_insert_incentives_refunded(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.IncentivesRefundedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.key.owner),
+        pkg_types.param_numeric_u256(ev.key.token),
+        pkg_types.param_numeric_u256(ev.key.root),
+        pkg_types.param_numeric_u256(ev.refund_amount),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO incentives_refunded (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, owner, token, root, refund_amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        params,
+        "insertIncentivesRefundedEvent",
+    )?
+}
+
+pub fn dao_insert_incentives_funded(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.IncentivesFundedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.key.owner),
+        pkg_types.param_numeric_u256(ev.key.token),
+        pkg_types.param_numeric_u256(ev.key.root),
+        pkg_types.param_numeric_u256(ev.amount_next),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO incentives_funded (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, owner, token, root, amount_next) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        params,
+        "insertIncentivesFundedEvent",
+    )?
+}
+
+pub fn dao_insert_token_wrapper_deployed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.TokenWrapperDeployedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 9] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.token_wrapper),
+        pkg_types.param_numeric_u256(ev.underlying_token),
+        pkg_types.param_numeric_u256(ev.unlock_time),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO token_wrapper_deployed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token_wrapper, underlying_token, unlock_time) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        params,
+        "insertTokenWrapperDeployed",
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// ve(3,3)
+// ---------------------------------------------------------------------------
+
+pub fn dao_insert_ve33_stake_changed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.Ve33StakeChangedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 11] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.owner),
+        pkg_types.param_numeric_u256(ev.stake.id),
+        pkg_types.param_numeric_u256(ev.stake.salt),
+        pkg_types.param_timestamptz_sec(ev.stake.end_time_sec),
+        pkg_types.param_numeric_i256(ev.delta),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO ve33_stake_changed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, owner, stake_id, stake_salt, stake_end_time, delta) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        params,
+        "insertVe33StakeChangedEvent",
+    )?
+}
+
+pub fn dao_insert_ve33_vote_weight_applied(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.Ve33VoteWeightAppliedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 15] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.owner),
+        pkg_types.param_numeric_u256(ev.stake.id),
+        pkg_types.param_numeric_u256(ev.stake.salt),
+        pkg_types.param_timestamptz_sec(ev.stake.end_time_sec),
+        pkg_types.param_numeric_u256(ev.weight),
+        pkg_types.param_numeric_u256(ev.voted_swap_fee),
+        pkg_types.param_numeric_u256(ev.swap_fee),
+    ]
+    let sql = "INSERT INTO ve33_vote_weight_applied (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, owner, stake_id, stake_salt, stake_end_time, weight, voted_swap_fee, swap_fee) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $8, $9, $10, $11, $12, $13, $14, $15)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertVe33VoteWeightAppliedEvent")?
+}
+
+pub fn dao_insert_ve33_pool_fees_accounted(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.Ve33PoolFeesAccountedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.amount0),
+        pkg_types.param_numeric_u256(ev.amount1),
+    ]
+    let sql = "INSERT INTO ve33_pool_fees_accounted (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, amount0, amount1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $8, $9, $10)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertVe33PoolFeesAccountedEvent")?
+}
+
+pub fn dao_insert_ve33_pool_fees_claimed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.Ve33PoolFeesClaimedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.owner),
+        pkg_types.param_numeric_u256(ev.stake.id),
+        pkg_types.param_numeric_u256(ev.stake.salt),
+        pkg_types.param_timestamptz_sec(ev.stake.end_time_sec),
+        pkg_types.param_numeric_u256(ev.amount0),
+        pkg_types.param_numeric_u256(ev.amount1),
+    ]
+    let sql = "INSERT INTO ve33_pool_fees_claimed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, owner, stake_id, stake_salt, stake_end_time, amount0, amount1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $8, $9, $10, $11, $12, $13, $14)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertVe33PoolFeesClaimedEvent")?
+}
+
+pub fn dao_insert_ve33_emissions_scheduled(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.Ve33EmissionsScheduledInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 11] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.funder),
+        pkg_types.param_timestamptz_sec(ev.start_time_sec),
+        pkg_types.param_timestamptz_sec(ev.end_time_sec),
+        pkg_types.param_numeric_u256(ev.reward_rate),
+        pkg_types.param_numeric_u256(ev.amount),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO ve33_emissions_scheduled (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, funder, start_time, end_time, reward_rate, amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        params,
+        "insertVe33EmissionsScheduledEvent",
+    )?
+}
+
+pub fn dao_insert_ve33_pool_emissions_accrued(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.Ve33PoolEmissionsAccruedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 9] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.amount),
+    ]
+    let sql = "INSERT INTO ve33_pool_emissions_accrued (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, amount) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $8, $9)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertVe33PoolEmissionsAccruedEvent")?
+}
+
+pub fn dao_insert_ve33_rewards_claimed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.Ve33RewardsClaimedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.core_address),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.owner),
+        pkg_types.param_numeric_u256(ev.position_id),
+        pkg_types.param_numeric_u256(ev.salt),
+        pkg_types.param_i32(ev.bounds.lower),
+        pkg_types.param_i32(ev.bounds.upper),
+        pkg_types.param_numeric_u256(ev.amount),
+    ]
+    let sql = "INSERT INTO ve33_rewards_claimed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, owner, position_id, salt, lower_bound, upper_bound, amount) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $8, $9, $10, $11, $12, $13, $14)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertVe33RewardsClaimedEvent")?
+}
+
+// ---------------------------------------------------------------------------
+// Token registrations, Staker, Governor
+// ---------------------------------------------------------------------------
+
+pub fn dao_insert_token_registration(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.TokenRegistrationInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 11] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.address),
+        pkg_types.param_numeric_u256(ev.name),
+        pkg_types.param_numeric_u256(ev.symbol),
+        pkg_types.param_i32(ev.decimals),
+        pkg_types.param_numeric_u256(ev.total_supply),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO token_registrations (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, address, name, symbol, decimals, total_supply) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        params,
+        "insertRegistration",
+    )?
+}
+
+pub fn dao_insert_token_registration_v3(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.TokenRegistrationV3Insert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 11] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.address),
+        pkg_types.param_text(ev.name),
+        pkg_types.param_text(ev.symbol),
+        pkg_types.param_i32(ev.decimals),
+        pkg_types.param_numeric_u256(ev.total_supply),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO token_registrations_v3 (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, address, name, symbol, decimals, total_supply) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        params,
+        "insertRegistrationV3",
+    )?
+}
+
+pub fn dao_insert_staker_staked(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.StakerStakedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 9] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.from_addr),
+        pkg_types.param_numeric_u256(ev.amount),
+        pkg_types.param_numeric_u256(ev.delegate),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO staker_staked (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, from_address, amount, delegate) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        params,
+        "insertStakerStakedEvent",
+    )?
+}
+
+pub fn dao_insert_staker_withdrawn(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.StakerWithdrawnInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.from_addr),
+        pkg_types.param_numeric_u256(ev.amount),
+        pkg_types.param_numeric_u256(ev.recipient),
+        pkg_types.param_numeric_u256(ev.delegate),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO staker_withdrawn (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, from_address, amount, recipient, delegate) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        params,
+        "insertStakerWithdrawnEvent",
+    )?
+}
+
+pub fn dao_insert_governor_reconfigured(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.GovernorReconfiguredInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.version),
+        pkg_types.param_numeric_u256(ev.voting_start_delay),
+        pkg_types.param_numeric_u256(ev.voting_period),
+        pkg_types.param_numeric_u256(ev.voting_weight_smoothing_duration),
+        pkg_types.param_numeric_u256(ev.quorum),
+        pkg_types.param_numeric_u256(ev.proposal_creation_threshold),
+        pkg_types.param_numeric_u256(ev.execution_delay),
+        pkg_types.param_numeric_u256(ev.execution_window),
+    ]
+    let sql = "INSERT INTO governor_reconfigured (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, version, voting_start_delay, voting_period, voting_weight_smoothing_duration, quorum, proposal_creation_threshold, execution_delay, execution_window) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertGovernorReconfiguredEvent")?
+}
+
+priv fn u256_vec_to_dec_strings(items: [uint.U256]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        out.push(std.text.show(items[i]))
+    }
+    out
+}
+
+pub fn dao_insert_governor_proposed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.GovernorProposedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let cfg_ver = ev.config_version ?? uint.U256.ZERO
+    let params: [pg.Param; 9] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.proposal_id),
+        pkg_types.param_numeric_u256(ev.proposer),
+        pkg_types.param_numeric_u256(cfg_ver),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO governor_proposed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, proposal_id, proposer, config_version) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        params,
+        "insertGovernorProposedEvent",
+    )?
+    for i in 0u64..ev.calls.len() {
+        let call = ev.calls[i]
+        let calldata_strs = u256_vec_to_dec_strings(call.calldata)
+        let cparams: [pg.Param; 7] = [
+            pkg_types.param_i64(chain_id),
+            pkg_types.param_numeric_u256(key.emitter),
+            pkg_types.param_numeric_u256(ev.proposal_id),
+            pkg_types.param_i32(i.to_i32()),
+            pkg_types.param_numeric_u256(call.to_addr),
+            pkg_types.param_numeric_u256(call.selector),
+            pkg_types.param_text_array(calldata_strs),
+        ]
+        let _ = dao_exec_checked(
+            mut conn,
+            "INSERT INTO governor_proposed_calls (chain_id, emitter, proposal_id, index, to_address, selector, calldata) VALUES ($1, $2, $3, $4, $5, $6, $7::text[]::numeric[])",
+            cparams,
+            "insertGovernorProposedEvent(call)",
+        )?
+    }
+}
+
+pub fn dao_insert_governor_canceled(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.GovernorCanceledInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 7] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.proposal_id),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO governor_canceled (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, proposal_id) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (chain_id, proposal_id) DO NOTHING",
+        params,
+        "insertGovernorCanceledEvent",
+    )?
+}
+
+pub fn dao_insert_governor_voted(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.GovernorVotedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.proposal_id),
+        pkg_types.param_numeric_u256(ev.voter),
+        pkg_types.param_numeric_u256(ev.weight),
+        pkg_types.param_bool(ev.yea),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO governor_voted (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, proposal_id, voter, weight, yea) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        params,
+        "insertGovernorVotedEvent",
+    )?
+}
+
+pub fn dao_insert_governor_executed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.GovernorExecutedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 7] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.proposal_id),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO governor_executed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, proposal_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        params,
+        "insertGovernorExecutedEvent",
+    )?
+    for i in 0u64..ev.results.len() {
+        let res_strs = u256_vec_to_dec_strings(ev.results[i])
+        let rparams: [pg.Param; 5] = [
+            pkg_types.param_i64(chain_id),
+            pkg_types.param_numeric_u256(key.emitter),
+            pkg_types.param_numeric_u256(ev.proposal_id),
+            pkg_types.param_i32(i.to_i32()),
+            pkg_types.param_text_array(res_strs),
+        ]
+        let _ = dao_exec_checked(
+            mut conn,
+            "INSERT INTO governor_executed_results (chain_id, emitter, proposal_id, index, results) VALUES ($1, $2, $3, $4, $5::text[]::numeric[])",
+            rparams,
+            "insertGovernorExecutedEvent(result)",
+        )?
+    }
+}
+
+pub fn dao_insert_governor_proposal_described(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.GovernorProposalDescribedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 8] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.proposal_id),
+        pkg_types.param_text(ev.description),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO governor_proposal_described (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, proposal_id, description) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        params,
+        "insertGovernorProposalDescribedEvent",
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Limit orders & Spline (note: no `core_address` filter in pool_keys subquery!)
+// ---------------------------------------------------------------------------
+
+pub fn dao_insert_limit_order_placed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.LimitOrderPlacedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.locker),
+        pkg_types.param_numeric_u256(ev.salt),
+        pkg_types.param_numeric_u256(ev.token0),
+        pkg_types.param_numeric_u256(ev.token1),
+        pkg_types.param_i32(ev.tick),
+        pkg_types.param_numeric_u256(ev.liquidity),
+        pkg_types.param_numeric_u256(ev.amount),
+    ]
+    let sql = "INSERT INTO limit_order_placed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, token0, token1, tick, liquidity, amount) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND pool_id = $7), $8, $9, $10, $11, $12, $13, $14)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertOrderPlacedEvent")?
+}
+
+pub fn dao_insert_limit_order_closed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.LimitOrderClosedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.locker),
+        pkg_types.param_numeric_u256(ev.salt),
+        pkg_types.param_numeric_u256(ev.token0),
+        pkg_types.param_numeric_u256(ev.token1),
+        pkg_types.param_i32(ev.tick),
+        pkg_types.param_numeric_u256(ev.amount0),
+        pkg_types.param_numeric_u256(ev.amount1),
+    ]
+    let sql = "INSERT INTO limit_order_closed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, token0, token1, tick, amount0, amount1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND pool_id = $7), $8, $9, $10, $11, $12, $13, $14)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertOrderClosedEvent")?
+}
+
+pub fn dao_insert_spline_liquidity_updated(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.LiquidityUpdatedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.sender),
+        pkg_types.param_numeric_i256(ev.liquidity_factor),
+        pkg_types.param_numeric_u256(ev.shares),
+        pkg_types.param_numeric_i256(ev.amount0),
+        pkg_types.param_numeric_i256(ev.amount1),
+        pkg_types.param_numeric_u256(ev.protocol_fees0),
+        pkg_types.param_numeric_u256(ev.protocol_fees1),
+    ]
+    let sql = "INSERT INTO spline_liquidity_updated (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, sender, liquidity_factor, shares, amount0, amount1, protocol_fees0, protocol_fees1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND pool_id = $7), $8, $9, $10, $11, $12, $13, $14)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertSplineLiquidityUpdatedEvent")?
+}
+
+// ---------------------------------------------------------------------------
+// EVM Limit Orders (level draining & sync state)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct LimitOrderLevelRow {
+    pub level: i32
+    pub depth: uint.U256
+}
+
+/// Pure level drain matching `dao.ts::drainLimitOrderLevels`.
+pub fn drain_limit_order_levels(
+    levels: [LimitOrderLevelRow],
+    book_side_is_token1: bool,
+    filled_total: uint.U256,
+    start_level: i32,
+    limit_level: i32,
+) -> Vec<pkg_types.EvmLimitOrderLevelDeltaInsert> fails { pkg_types.IndexerError } {
+    let deltas: Vec<pkg_types.EvmLimitOrderLevelDeltaInsert> = []
+    let remaining = filled_total
+    for i in 0u64..levels.len() {
+        if remaining.is_zero() {
+            break
+        }
+        let row = levels[i]
+        let consumed = if row.depth.lt(remaining) { row.depth } else { remaining }
+        remaining = remaining.wrapping_sub(consumed)
+        let neg_consumed = abi.I256.from_twos(uint.U256.ZERO.wrapping_sub(consumed))
+        deltas.push(pkg_types.EvmLimitOrderLevelDeltaInsert {
+            is_token1: book_side_is_token1,
+            level: row.level,
+            depth_delta: neg_consumed,
+        })
+    }
+    if !remaining.is_zero() {
+        let drained = filled_total.wrapping_sub(remaining)
+        fail pkg_types.IndexerError.Validation(
+            "LimitOrders take drained ${drained} of ${filled_total} across [${start_level}, ${limit_level}] (bookSideIsToken1=${book_side_is_token1})"
+        )
+    }
+    deltas
+}
+
+priv fn insert_limit_order_level_deltas(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    event_id: i64,
+    token0: uint.U256,
+    token1: uint.U256,
+    deltas: [pkg_types.EvmLimitOrderLevelDeltaInsert],
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    for i in 0u64..deltas.len() {
+        let d = deltas[i]
+        let params: [pg.Param; 10] = [
+            pkg_types.param_i64(chain_id),
+            pkg_types.param_i64(key.block_number),
+            pkg_types.param_i64(event_id),
+            pkg_types.param_i32(i.to_i32()),
+            pkg_types.param_numeric_u256(key.emitter),
+            pkg_types.param_numeric_u256(token0),
+            pkg_types.param_numeric_u256(token1),
+            pkg_types.param_bool(d.is_token1),
+            pkg_types.param_i32(d.level),
+            pkg_types.param_numeric_i256(d.depth_delta),
+        ]
+        let _ = dao_exec_checked(
+            mut conn,
+            "INSERT INTO limit_order_level_deltas (chain_id, block_number, event_id, delta_index, emitter, token0, token1, is_token1, level, depth_delta) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            params,
+            "insertLimitOrderLevelDeltas",
+        )?
+    }
+}
+
+priv fn load_live_limit_order_levels_in_window(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    emitter: uint.U256,
+    token0: uint.U256,
+    token1: uint.U256,
+    book_side_is_token1: bool,
+    start_level: i32,
+    limit_level: i32,
+) -> Vec<LimitOrderLevelRow> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let sql = if book_side_is_token1 {
+        "SELECT level, depth FROM limit_order_levels WHERE chain_id = $1 AND emitter = $2 AND token0 = $3 AND token1 = $4 AND is_token1 = true AND level BETWEEN $5 AND $6 AND depth > 0 ORDER BY level DESC"
+    } else {
+        "SELECT level, depth FROM limit_order_levels WHERE chain_id = $1 AND emitter = $2 AND token0 = $3 AND token1 = $4 AND is_token1 = false AND level BETWEEN $5 AND $6 AND depth > 0 ORDER BY level ASC"
+    }
+    let lo = if book_side_is_token1 { limit_level } else { start_level }
+    let hi = if book_side_is_token1 { start_level } else { limit_level }
+    let params: [pg.Param; 6] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(emitter),
+        pkg_types.param_numeric_u256(token0),
+        pkg_types.param_numeric_u256(token1),
+        pkg_types.param_i32(lo),
+        pkg_types.param_i32(hi),
+    ]
+    let res = dao_query_checked(mut conn, sql, params, "loadLiveLimitOrderLevelsInWindow")?
+    let out: Vec<LimitOrderLevelRow> = []
+    for i in 0u64..res.rows.len() {
+        let row = res.rows[i]
+        out.push(LimitOrderLevelRow {
+            level: pkg_types.cell_req_i32(row, 0u64, "level")?,
+            depth: pkg_types.cell_req_u256(row, 1u64, "depth")?,
+        })
+    }
+    out
+}
+
+pub fn dao_insert_evm_limit_order_take(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.EvmLimitOrderTakeInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 16] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.token0),
+        pkg_types.param_numeric_u256(ev.token1),
+        pkg_types.param_numeric_i256(ev.amount),
+        pkg_types.param_bool(ev.consume_all),
+        pkg_types.param_bool(ev.is_token1),
+        pkg_types.param_i32(ev.start_level),
+        pkg_types.param_i32(ev.limit_level),
+        pkg_types.param_bool(ev.book_side_is_token1),
+        pkg_types.param_numeric_i256(ev.delta0),
+        pkg_types.param_numeric_i256(ev.delta1),
+    ]
+    let sql = "INSERT INTO limit_order_takes (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token0, token1, amount, consume_all, is_token1, start_level, limit_level, book_side_is_token1, delta0, delta1) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) ON CONFLICT (chain_id, event_id) DO NOTHING RETURNING event_id"
+    let res = dao_query_checked(mut conn, sql, params, "insertLimitOrderTakeEvent")?
+    if res.rows.is_empty() || ev.filled_total.is_zero() {
+        return
+    }
+    let event_id = pkg_types.cell_req_i64(res.rows[0u64], 0u64, "event_id")?
+    let levels = load_live_limit_order_levels_in_window(
+        mut conn, chain_id, key.emitter, ev.token0, ev.token1, ev.book_side_is_token1, ev.start_level, ev.limit_level,
+    )?
+    let deltas = drain_limit_order_levels(
+        levels, ev.book_side_is_token1, ev.filled_total, ev.start_level, ev.limit_level,
+    )?
+    insert_limit_order_level_deltas(mut conn, chain_id, key, event_id, ev.token0, ev.token1, deltas)?
+}
+
+pub fn dao_insert_evm_limit_order_set_batch(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.EvmLimitOrderSetBatchInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 12] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.owner),
+        pkg_types.param_numeric_u256(ev.token0),
+        pkg_types.param_numeric_u256(ev.token1),
+        pkg_types.param_i32(ev.operations.len().to_i32()),
+        pkg_types.param_numeric_i256(ev.delta0),
+        pkg_types.param_numeric_i256(ev.delta1),
+    ]
+    let sql = "INSERT INTO limit_order_set_batches (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, owner, token0, token1, operations_count, delta0, delta1) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (chain_id, event_id) DO NOTHING RETURNING event_id"
+    let res = dao_query_checked(mut conn, sql, params, "insertLimitOrderSetBatchEvent")?
+    if res.rows.is_empty() {
+        return
+    }
+    let event_id = pkg_types.cell_req_i64(res.rows[0u64], 0u64, "event_id")?
+    for i in 0u64..ev.operations.len() {
+        let op = ev.operations[i]
+        let op_params: [pg.Param; 16] = [
+            pkg_types.param_i64(chain_id),
+            pkg_types.param_i64(key.block_number),
+            pkg_types.param_i64(event_id),
+            pkg_types.param_i32(op.op_index),
+            pkg_types.param_numeric_u256(key.emitter),
+            pkg_types.param_numeric_u256(ev.owner),
+            pkg_types.param_numeric_u256(ev.token0),
+            pkg_types.param_numeric_u256(ev.token1),
+            pkg_types.param_numeric_u256(op.salt),
+            pkg_types.param_bool(op.is_token1),
+            pkg_types.param_i32(op.level),
+            pkg_types.param_numeric_u256(op.size),
+            pkg_types.param_bool(op.placed),
+            pkg_types.param_i32(op.previous_level),
+            pkg_types.param_numeric_u256(op.removed),
+            pkg_types.param_numeric_u256(op.filled),
+        ]
+        let _ = dao_exec_checked(
+            mut conn,
+            "INSERT INTO limit_order_set_operations (chain_id, block_number, event_id, op_index, emitter, owner, token0, token1, salt, is_token1, level, size, placed, previous_level, removed, filled) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+            op_params,
+            "insertLimitOrderSetBatchEvent(op)",
+        )?
+    }
+    insert_limit_order_level_deltas(mut conn, chain_id, key, event_id, ev.token0, ev.token1, ev.level_deltas)?
+}
+
+pub fn dao_load_limit_order_synced_block(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    emitter: uint.U256,
+) -> Option<i64> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_numeric_u256(emitter)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT synced_block_number FROM limit_order_sync_state WHERE chain_id = $1 AND emitter = $2",
+        params,
+        "loadLimitOrderSyncedBlock",
+    )?
+    if res.rows.is_empty() {
+        return .None
+    }
+    .Some(pkg_types.cell_req_i64(res.rows[0u64], 0u64, "synced_block_number")?)
+}
+
+pub fn dao_upsert_limit_order_synced_block(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    emitter: uint.U256,
+    synced_block_number: i64,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(emitter),
+        pkg_types.param_i64(synced_block_number),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO limit_order_sync_state (chain_id, emitter, synced_block_number) VALUES ($1, $2, $3) ON CONFLICT (chain_id, emitter) DO UPDATE SET synced_block_number = EXCLUDED.synced_block_number WHERE EXCLUDED.synced_block_number > limit_order_sync_state.synced_block_number",
+        params,
+        "upsertLimitOrderSyncedBlock",
+    )?
+}
+
+pub fn dao_advance_limit_order_synced_block(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    emitter: uint.U256,
+    synced_block_number: i64,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(synced_block_number),
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(emitter),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "UPDATE limit_order_sync_state SET synced_block_number = $1 WHERE chain_id = $2 AND emitter = $3 AND synced_block_number < $1",
+        params,
+        "advanceLimitOrderSyncedBlock",
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// ZeroSeedLaunch
+// ---------------------------------------------------------------------------
+
+priv struct ZeroSeedLaunchInfo {
+    controller: uint.U256
+    token0: uint.U256
+    token1: uint.U256
+    current_owner: Option<uint.U256>
+}
+
+priv fn zero_seed_launch_pool_key_id(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    core_address: uint.U256,
+    pool_id: uint.U256,
+    extension: uint.U256,
+) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 4] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(core_address),
+        pkg_types.param_numeric_u256(pool_id),
+        pkg_types.param_numeric_u256(extension),
+    ]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT zslpk.pool_key_id FROM pool_keys pk JOIN zero_seed_launch_pool_keys zslpk USING (pool_key_id) WHERE pk.chain_id = $1 AND pk.core_address = $2 AND pk.pool_id = $3 AND pk.pool_extension = $4",
+        params,
+        "zeroSeedLaunchPoolKeyId",
+    )?
+    if res.rows.is_empty() {
+        let pid = abi.format_hex_u256(pool_id)
+        fail pkg_types.IndexerError.Validation("Zero-seed launch event for pool ${pid}, which is not a registered launch pool")
+    }
+    pkg_types.cell_req_i64(res.rows[0u64], 0u64, "pool_key_id")?
+}
+
+priv fn load_zero_seed_launch(
+    mut conn: pg.Conn,
+    pool_key_id: i64,
+) -> ZeroSeedLaunchInfo needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 1] = [pkg_types.param_i64(pool_key_id)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT c.controller, pk.token0, pk.token1, s.current_owner FROM zero_seed_launch_created c JOIN pool_keys pk USING (pool_key_id) JOIN zero_seed_launch_states s USING (pool_key_id) WHERE c.pool_key_id = $1",
+        params,
+        "zeroSeedLaunch",
+    )?
+    if res.rows.is_empty() {
+        fail pkg_types.IndexerError.Validation("Zero-seed launch event without LaunchCreated")
+    }
+    let row = res.rows[0u64]
+    ZeroSeedLaunchInfo {
+        controller: pkg_types.cell_req_u256(row, 0u64, "controller")?,
+        token0: pkg_types.cell_req_u256(row, 1u64, "token0")?,
+        token1: pkg_types.cell_req_u256(row, 2u64, "token1")?,
+        current_owner: pkg_types.cell_opt_u256(row, 3u64, "current_owner")?,
+    }
+}
+
+priv fn zero_seed_launch_event_exists(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    table_name: str,
+    key: pkg_types.EventKey,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 4] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+    ]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT EXISTS (SELECT 1 FROM ${table_name} WHERE chain_id = $1 AND block_number = $2 AND transaction_index = $3 AND event_index = $4) AS found",
+        params,
+        "zeroSeedLaunchEventExists",
+    )?
+    if res.rows.is_empty() {
+        return false
+    }
+    pkg_types.cell_req_bool(res.rows[0u64], 0u64, "found")?
+}
+
+priv fn zero_seed_launch_installed_supply(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    pool_key_id: i64,
+    parsed: pkg_types.ZeroSeedLaunchCreatedInsert,
+) -> uint.U256 needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let token_is_1 = parsed.token.gt(parsed.quote_token)
+    let lower = if token_is_1 { -parsed.aligned_upper_tick } else { parsed.aligned_ask_tick }
+    let upper = if token_is_1 { -parsed.aligned_ask_tick } else { parsed.aligned_upper_tick }
+    let params: [pg.Param; 9] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(parsed.core_address),
+        pkg_types.param_i64(pool_key_id),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_i32(lower),
+        pkg_types.param_i32(upper),
+    ]
+    let sql = "SELECT liquidity_delta, delta0, delta1 FROM position_updates WHERE chain_id = $1 AND block_number = $2 AND transaction_index = $3 AND event_index < $4 AND emitter = $5 AND pool_key_id = $6 AND locker = $7 AND salt = 0 AND lower_bound = $8 AND upper_bound = $9"
+    let res = dao_query_checked(mut conn, sql, params, "zeroSeedLaunchInstalledSupply")?
+    let pid = abi.format_hex_u256(parsed.pool_id)
+    if res.rows.len() != 1u64 {
+        fail pkg_types.IndexerError.Validation(
+            "Refusing LaunchCreated for pool ${pid}: ${res.rows.len()} Core position updates of the launch position in its transaction"
+        )
+    }
+    let row = res.rows[0u64]
+    let liq_delta = pkg_types.cell_req_i256(row, 0u64, "liquidity_delta")?
+    let d0 = pkg_types.cell_req_i256(row, 1u64, "delta0")?
+    let d1 = pkg_types.cell_req_i256(row, 2u64, "delta1")?
+    let token_delta = if token_is_1 { d1 } else { d0 }
+    let quote_delta = if token_is_1 { d0 } else { d1 }
+    if liq_delta.is_negative() || liq_delta.raw != parsed.liquidity {
+        fail pkg_types.IndexerError.Validation(
+            "Refusing LaunchCreated for pool ${pid}: Core liquidity delta != LaunchCreated.liquidity"
+        )
+    }
+    if !quote_delta.is_zero() {
+        fail pkg_types.IndexerError.Validation(
+            "Refusing LaunchCreated for pool ${pid}: Core took quote into the position"
+        )
+    }
+    if !token_delta.is_positive() || token_delta.raw.gt(parsed.requested_supply) {
+        fail pkg_types.IndexerError.Validation(
+            "Refusing LaunchCreated for pool ${pid}: installed supply is outside 1..requested supply"
+        )
+    }
+    token_delta.raw
+}
+
+priv fn check_zero_seed_launch_mints(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    parsed: pkg_types.ZeroSeedLaunchCreatedInsert,
+    installed_supply: uint.U256,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 5] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(parsed.token),
+    ]
+    let sql = "SELECT to_or_spender, value FROM zero_seed_launch_token_events WHERE chain_id = $1 AND block_number = $2 AND transaction_index = $3 AND event_index < $4 AND emitter = $5 AND kind = 'transfer' AND from_or_owner = 0 ORDER BY event_index"
+    let res = dao_query_checked(mut conn, sql, params, "checkZeroSeedLaunchMints")?
+    let sink = parsed.requested_supply.wrapping_sub(installed_supply)
+
+    let exp_parts: Vec<str> = []
+    exp_parts.push("${parsed.core_address},${installed_supply}")
+    if !sink.is_zero() {
+        exp_parts.push("0,${sink}")
+    }
+    let act_parts: Vec<str> = []
+    for i in 0u64..res.rows.len() {
+        let to_addr = pkg_types.cell_req_u256(res.rows[i], 0u64, "to_or_spender")?
+        let val = pkg_types.cell_req_u256(res.rows[i], 1u64, "value")?
+        act_parts.push("${to_addr},${val}")
+    }
+    let exp_str = std.text.join(exp_parts, ";")
+    let act_str = std.text.join(act_parts, ";")
+    if act_str != exp_str {
+        let pid = abi.format_hex_u256(parsed.pool_id)
+        let shown_act = if act_str.is_empty() { "none" } else { act_str }
+        fail pkg_types.IndexerError.Validation(
+            "Refusing LaunchCreated for pool ${pid}: the token mints in its transaction (${shown_act}) are not Core's installed supply and the sink remainder (${exp_str})"
+        )
+    }
+}
+
+pub fn dao_insert_zero_seed_launch_token_event(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    parsed: pkg_types.ZeroSeedLaunchTokenEventInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_text(parsed.kind.as_str()),
+        pkg_types.param_numeric_u256(parsed.from_or_owner),
+        pkg_types.param_numeric_u256(parsed.to_or_spender),
+        pkg_types.param_numeric_u256(parsed.value),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO zero_seed_launch_token_events (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, kind, from_or_owner, to_or_spender, value) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (chain_id, event_id) DO NOTHING",
+        params,
+        "insertZeroSeedLaunchTokenEvent",
+    )?
+}
+
+pub fn dao_insert_zero_seed_launch_created_event(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    parsed: pkg_types.ZeroSeedLaunchCreatedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let pool_key_id = zero_seed_launch_pool_key_id(mut conn, chain_id, parsed.core_address, parsed.pool_id, key.emitter)?
+    let installed_supply = zero_seed_launch_installed_supply(mut conn, chain_id, key, pool_key_id, parsed)?
+    check_zero_seed_launch_mints(mut conn, chain_id, key, parsed, installed_supply)?
+    let params: [pg.Param; 31] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_i64(pool_key_id),
+        pkg_types.param_numeric_u256(parsed.pool_id),
+        pkg_types.param_numeric_u256(parsed.token),
+        pkg_types.param_numeric_u256(parsed.controller),
+        pkg_types.param_numeric_u256(parsed.quote_token),
+        pkg_types.param_numeric_u256(parsed.position_id),
+        pkg_types.param_numeric_u256(parsed.liquidity),
+        pkg_types.param_numeric_u256(parsed.requested_supply),
+        pkg_types.param_numeric_u256(installed_supply),
+        pkg_types.param_numeric_u256(parsed.name_word),
+        pkg_types.param_numeric_u256(parsed.symbol_word),
+        pkg_types.param_opt_text(parsed.name),
+        pkg_types.param_opt_text(parsed.symbol),
+        pkg_types.param_bytea(parsed.logo_url_bytes.view_of()),
+        pkg_types.param_opt_text(parsed.logo_url),
+        pkg_types.param_i32(parsed.ask_tick),
+        pkg_types.param_i32(parsed.upper_tick),
+        pkg_types.param_i32(parsed.tick_spacing),
+        pkg_types.param_i32(parsed.aligned_ask_tick),
+        pkg_types.param_i32(parsed.aligned_upper_tick),
+        pkg_types.param_numeric_u256(parsed.trading_start),
+        pkg_types.param_numeric_u256(parsed.decay_rate_x32),
+        pkg_types.param_numeric_u256(parsed.initial_fee),
+        pkg_types.param_numeric_u256(parsed.final_fee),
+        pkg_types.param_numeric_u256(parsed.salt),
+    ]
+    let sql = "INSERT INTO zero_seed_launch_created (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, token, controller, quote_token, position_id, liquidity, requested_supply, installed_supply, name_word, symbol_word, name, symbol, logo_url_bytes, logo_url, ask_tick, upper_tick, tick_spacing, aligned_ask_tick, aligned_upper_tick, trading_start, decay_rate_x32, initial_fee, final_fee, salt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31) ON CONFLICT (chain_id, event_id) DO NOTHING"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertZeroSeedLaunchCreatedEvent")?
+}
+
+pub fn dao_insert_zero_seed_launch_swapped_event(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    parsed: pkg_types.ZeroSeedLaunchSwappedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let pool_key_id = zero_seed_launch_pool_key_id(mut conn, chain_id, parsed.core_address, parsed.pool_id, key.emitter)?
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_i64(pool_key_id),
+        pkg_types.param_numeric_u256(parsed.pool_id),
+        pkg_types.param_numeric_u256(parsed.locker),
+        pkg_types.param_numeric_i256(parsed.delta0),
+        pkg_types.param_numeric_i256(parsed.delta1),
+        pkg_types.param_numeric_u256(parsed.fee_rate),
+        pkg_types.param_numeric_u256(parsed.fee_amount),
+        pkg_types.param_bool(parsed.fee_is_token1),
+    ]
+    let sql = "INSERT INTO zero_seed_launch_swapped (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, locker, delta0, delta1, fee_rate, fee_amount, fee_is_token1) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (chain_id, event_id) DO NOTHING"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertZeroSeedLaunchSwappedEvent")?
+}
+
+pub fn dao_insert_zero_seed_launch_fees_claimed_event(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    parsed: pkg_types.ZeroSeedLaunchFeesClaimedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let pool_key_id = zero_seed_launch_pool_key_id(mut conn, chain_id, parsed.core_address, parsed.pool_id, key.emitter)?
+    let launch = load_zero_seed_launch(mut conn, pool_key_id)?
+    if parsed.controller != launch.controller {
+        fail pkg_types.IndexerError.Validation("Refusing zero-seed claim by another controller")
+    }
+    let params: [pg.Param; 11] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_i64(pool_key_id),
+        pkg_types.param_numeric_u256(parsed.pool_id),
+        pkg_types.param_numeric_u256(parsed.controller),
+        pkg_types.param_numeric_u256(parsed.amount0),
+        pkg_types.param_numeric_u256(parsed.amount1),
+    ]
+    let sql = "INSERT INTO zero_seed_launch_fees_claimed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, controller, amount0, amount1) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (chain_id, event_id) DO NOTHING"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertZeroSeedLaunchFeesClaimedEvent")?
+}
+
+pub fn dao_insert_zero_seed_launch_owner_changed_event(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    parsed: pkg_types.ZeroSeedLaunchOwnerChangedInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let pool_key_id = zero_seed_launch_pool_key_id(mut conn, chain_id, parsed.core_address, parsed.pool_id, parsed.extension)?
+    let launch = load_zero_seed_launch(mut conn, pool_key_id)?
+    let expected_prev = launch.current_owner ?? uint.U256.ZERO
+    if launch.controller != key.emitter || parsed.new_owner.is_zero() || parsed.previous_owner != expected_prev {
+        if zero_seed_launch_event_exists(mut conn, chain_id, "zero_seed_launch_owner_changed", key)? {
+            return
+        }
+        let pid = abi.format_hex_u256(parsed.pool_id)
+        fail pkg_types.IndexerError.Validation(
+            "Refusing LaunchOwnerChanged for pool ${pid}: not the controller or not from the current owner"
+        )
+    }
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_i64(pool_key_id),
+        pkg_types.param_numeric_u256(parsed.pool_id),
+        pkg_types.param_numeric_u256(parsed.previous_owner),
+        pkg_types.param_numeric_u256(parsed.new_owner),
+    ]
+    let sql = "INSERT INTO zero_seed_launch_owner_changed (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, previous_owner, new_owner) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (chain_id, event_id) DO NOTHING"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertZeroSeedLaunchOwnerChangedEvent")?
+}
+
+pub fn dao_insert_zero_seed_launch_fees_paid_event(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    parsed: pkg_types.ZeroSeedLaunchFeesPaidInsert,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let pool_key_id = zero_seed_launch_pool_key_id(mut conn, chain_id, parsed.core_address, parsed.pool_id, parsed.extension)?
+    if zero_seed_launch_event_exists(mut conn, chain_id, "zero_seed_launch_fees_paid", key)? {
+        return
+    }
+    let launch = load_zero_seed_launch(mut conn, pool_key_id)?
+    let owner_ok = match launch.current_owner {
+        .Some(cur) => parsed.owner == cur,
+        .None => false,
+    }
+    let is_sink = parsed.recipient.is_zero()
+        || parsed.recipient == parsed.core_address
+        || parsed.recipient == parsed.extension
+        || parsed.recipient == key.emitter
+        || parsed.recipient == launch.token0
+        || parsed.recipient == launch.token1
+    if launch.controller != key.emitter || !owner_ok || is_sink {
+        fail pkg_types.IndexerError.Validation("Refusing zero-seed payout by another owner or to a sink recipient")
+    }
+    let cparams: [pg.Param; 8] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(pool_key_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(parsed.amount0),
+        pkg_types.param_numeric_u256(parsed.amount1),
+    ]
+    let csql = "SELECT c.event_id FROM zero_seed_launch_fees_claimed c WHERE c.chain_id = $1 AND c.pool_key_id = $2 AND c.block_number = $3 AND c.transaction_index = $4 AND c.event_index < $5 AND c.controller = $6 AND c.amount0 = $7 AND c.amount1 = $8 AND NOT EXISTS (SELECT 1 FROM zero_seed_launch_fees_paid p WHERE p.chain_id = c.chain_id AND p.claimed_event_id = c.event_id) ORDER BY c.event_id DESC LIMIT 1"
+    let claim_res = dao_query_checked(mut conn, csql, cparams, "insertZeroSeedLaunchFeesPaidEvent(claim)")?
+    if claim_res.rows.is_empty() {
+        let pid = abi.format_hex_u256(parsed.pool_id)
+        fail pkg_types.IndexerError.Validation("Zero-seed payout for pool ${pid} without its extension claim")
+    }
+    let claimed_event_id = pkg_types.cell_req_i64(claim_res.rows[0u64], 0u64, "event_id")?
+    let params: [pg.Param; 13] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_i64(pool_key_id),
+        pkg_types.param_numeric_u256(parsed.pool_id),
+        pkg_types.param_numeric_u256(parsed.owner),
+        pkg_types.param_numeric_u256(parsed.recipient),
+        pkg_types.param_numeric_u256(parsed.amount0),
+        pkg_types.param_numeric_u256(parsed.amount1),
+        pkg_types.param_i64(claimed_event_id),
+    ]
+    let sql = "INSERT INTO zero_seed_launch_fees_paid (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, owner, recipient, amount0, amount1, claimed_event_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (chain_id, event_id) DO NOTHING"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertZeroSeedLaunchFeesPaidEvent")?
+}
+
+pub fn dao_zero_seed_launch_catch_up_problem(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    core_address: uint.U256,
+    extension: uint.U256,
+    deployment_block: i64,
+    first_block: i64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    if first_block <= deployment_block {
+        return .None
+    }
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(core_address),
+        pkg_types.param_numeric_u256(extension),
+    ]
+    let sql = "SELECT EXISTS (SELECT 1 FROM extension_registrations WHERE chain_id = $1 AND emitter = $2 AND pool_extension = $3) AS registered, (SELECT COUNT(*) FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $2 AND pk.pool_extension = $3 AND NOT EXISTS (SELECT 1 FROM zero_seed_launch_pool_keys z WHERE z.pool_key_id = pk.pool_key_id)) AS missing"
+    let res = dao_query_checked(mut conn, sql, params, "zeroSeedLaunchCatchUpProblem")?
+    if res.rows.is_empty() {
+        return .Some("Failed to check ZeroSeedLaunch registration state")
+    }
+    let registered = pkg_types.cell_req_bool(res.rows[0u64], 0u64, "registered")?
+    let missing = pkg_types.cell_req_i64(res.rows[0u64], 1u64, "missing")?
+    if registered && missing == 0i64 {
+        return .None
+    }
+    let ext_hex = abi.format_hex_u256(extension)
+    let detail = if registered {
+        "with ${missing} launch pools initialized while launch support was off"
+    } else {
+        "without this database having indexed the deployment"
+    }
+    .Some("ZeroSeedLaunch ${ext_hex} was deployed at block ${deployment_block} but indexing starts at block ${first_block} ${detail}; roll the indexer back to block ${deployment_block - 1i64} and replay from the deployment block")
+}
+
+// ---------------------------------------------------------------------------
+// MEVCapture v2.1 (00139)
+// ---------------------------------------------------------------------------
+
+pub fn dao_insert_mev_capture_v21_pool(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    extension: uint.U256,
+    pool_id: uint.U256,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 5] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(extension),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(pool_id),
+    ]
+    let sql = "INSERT INTO mev_capture_v21_pools (pool_key_id, chain_id, extension, block_number) SELECT pool_key_id, $1, $2, $3 FROM pool_keys WHERE chain_id = $1 AND core_address = $4 AND pool_id = $5 AND pool_extension = $2"
+    let count = dao_exec_checked(mut conn, sql, params, "insertMEVCaptureV21Pool")?
+    if count != 1i64 {
+        let pid = abi.format_hex_u256(pool_id)
+        let ext = abi.format_hex_u256(extension)
+        fail pkg_types.IndexerError.Validation("v2.1 pool ${pid} at block ${key.block_number} has no pool key on extension ${ext}")
+    }
+}
+
+pub fn dao_insert_mev_capture_v21_gate_failed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.MevCaptureV21GateFailedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 10] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_i32(ev.l_obs),
+        pkg_types.param_i32(ev.e_ref),
+        pkg_types.param_numeric_u256(ev.core_address),
+    ]
+    let sql = "INSERT INTO mev_capture_v21_gate_failures (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, pool_id, l_obs, e_ref) SELECT $1, $2, $3, $4, $5, $6, p.pool_key_id, $7, $8, $9 FROM pool_keys pk JOIN mev_capture_v21_pools p ON p.pool_key_id = pk.pool_key_id WHERE pk.chain_id = $1 AND pk.core_address = $10 AND pk.pool_id = $7 AND p.extension = $6"
+    let count = dao_exec_checked(mut conn, sql, params, "insertMEVCaptureV21GateFailed")?
+    if count != 1i64 {
+        let pid = abi.format_hex_u256(ev.pool_id)
+        let ext = abi.format_hex_u256(key.emitter)
+        fail pkg_types.IndexerError.Validation("AnchorGateFailed for pool ${pid} at block ${key.block_number} does not match a v2.1 pool of ${ext}")
+    }
+}
+
+pub fn dao_register_indexed_mev_capture_v21_pools(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    extension: uint.U256,
+    core_address: uint.U256,
+) -> Vec<pkg_types.MevCaptureV21PoolRef> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(core_address),
+        pkg_types.param_numeric_u256(extension),
+    ]
+    let sql = "WITH registered AS (INSERT INTO mev_capture_v21_pools (pool_key_id, chain_id, extension, block_number) SELECT pk.pool_key_id, pk.chain_id, pk.pool_extension, pi.block_number FROM pool_keys pk JOIN pool_initializations pi ON pi.chain_id = pk.chain_id AND pi.pool_key_id = pk.pool_key_id WHERE pk.chain_id = $1 AND pk.core_address = $2 AND pk.pool_extension = $3 ON CONFLICT (pool_key_id) DO NOTHING RETURNING pool_key_id) SELECT r.pool_key_id, pk.pool_id FROM registered r JOIN pool_keys pk ON pk.pool_key_id = r.pool_key_id ORDER BY r.pool_key_id"
+    let res = dao_query_checked(mut conn, sql, params, "registerIndexedMEVCaptureV21Pools")?
+    let out: Vec<pkg_types.MevCaptureV21PoolRef> = []
+    for i in 0u64..res.rows.len() {
+        out.push(pkg_types.MevCaptureV21PoolRef {
+            pool_key_id: pkg_types.cell_req_i64(res.rows[i], 0u64, "pool_key_id")?,
+            pool_id: pkg_types.cell_req_u256(res.rows[i], 1u64, "pool_id")?,
+        })
+    }
+    out
+}
+
+pub fn dao_get_mev_capture_v21_pools_touched_in_block(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    extension: uint.U256,
+    core_address: uint.U256,
+    block_number: i64,
+) -> Vec<pkg_types.MevCaptureV21PoolRef> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 4] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(extension),
+        pkg_types.param_numeric_u256(core_address),
+        pkg_types.param_i64(block_number),
+    ]
+    let sql = "SELECT p.pool_key_id, pk.pool_id FROM mev_capture_v21_pools p JOIN pool_keys pk ON pk.pool_key_id = p.pool_key_id WHERE p.chain_id = $1 AND p.extension = $2 AND pk.core_address = $3 AND p.pool_key_id IN (SELECT pool_key_id FROM swaps WHERE chain_id = $1 AND block_number = $4 UNION SELECT pool_key_id FROM position_updates WHERE chain_id = $1 AND block_number = $4 UNION SELECT pool_key_id FROM pool_initializations WHERE chain_id = $1 AND block_number = $4 UNION SELECT pool_key_id FROM mev_capture_v21_gate_failures WHERE chain_id = $1 AND block_number = $4) ORDER BY p.pool_key_id"
+    let res = dao_query_checked(mut conn, sql, params, "getMEVCaptureV21PoolsTouchedInBlock")?
+    let out: Vec<pkg_types.MevCaptureV21PoolRef> = []
+    for i in 0u64..res.rows.len() {
+        out.push(pkg_types.MevCaptureV21PoolRef {
+            pool_key_id: pkg_types.cell_req_i64(res.rows[i], 0u64, "pool_key_id")?,
+            pool_id: pkg_types.cell_req_u256(res.rows[i], 1u64, "pool_id")?,
+        })
+    }
+    out
+}
+
+pub fn dao_has_mev_capture_v21_config(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    extension: uint.U256,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_numeric_u256(extension)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT 1 FROM mev_capture_v21_configs WHERE chain_id = $1 AND extension = $2",
+        params,
+        "hasMEVCaptureV21Config",
+    )?
+    !res.rows.is_empty()
+}
+
+pub fn dao_insert_mev_capture_v21_config(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    extension: uint.U256,
+    block_number: i64,
+    block_hash: uint.U256,
+    cfg: pkg_types.MevCaptureV21ConfigData,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 12] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(extension),
+        pkg_types.param_i64(block_number),
+        pkg_types.param_numeric_u256(block_hash),
+        pkg_types.param_i32(cfg.half_life),
+        pkg_types.param_i32(cfg.slope_k),
+        pkg_types.param_i32(cfg.segment_exp),
+        pkg_types.param_i32(cfg.segment_width_multiplier),
+        pkg_types.param_i32(cfg.j_lin),
+        pkg_types.param_numeric_u256(cfg.max_fee),
+        pkg_types.param_i32(cfg.clamp_ticks),
+        pkg_types.param_i32(cfg.m_gate),
+    ]
+    let sql = "INSERT INTO mev_capture_v21_configs (chain_id, extension, block_number, block_hash, half_life, slope_k, segment_exp, segment_width_multiplier, j_lin, max_fee, clamp_ticks, m_gate) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertMEVCaptureV21Config")?
+}
+
+pub fn dao_insert_mev_capture_v21_swap_surcharges(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    extension: uint.U256,
+    core_address: uint.U256,
+    block_number: i64,
+) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let check_params: [pg.Param; 4] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(block_number),
+        pkg_types.param_numeric_u256(extension),
+        pkg_types.param_numeric_u256(core_address),
+    ]
+    let check_sql = "SELECT fa.event_id FROM fees_accumulated fa JOIN mev_capture_v21_pools p ON p.pool_key_id = fa.pool_key_id JOIN pool_keys pk ON pk.pool_key_id = fa.pool_key_id LEFT JOIN LATERAL (SELECT s.locker FROM swaps s WHERE s.pool_key_id = fa.pool_key_id AND s.chain_id = fa.chain_id AND s.block_number = fa.block_number AND s.transaction_index = fa.transaction_index AND s.event_id < fa.event_id ORDER BY s.event_id DESC LIMIT 1) prev ON true WHERE fa.chain_id = $1 AND fa.block_number = $2 AND p.extension = $3 AND pk.core_address = $4 AND (prev.locker IS NULL OR prev.locker <> p.extension)"
+    let unattributed = dao_query_checked(mut conn, check_sql, check_params, "insertMEVCaptureV21SwapSurcharges(check)")?
+    if !unattributed.rows.is_empty() {
+        let ids: Vec<str> = []
+        for i in 0u64..unattributed.rows.len() {
+            ids.push(pkg_types.cell_req_str(unattributed.rows[i], 0u64, "event_id")?)
+        }
+        let id_list = std.text.join(ids, ",")
+        let ext = abi.format_hex_u256(extension)
+        fail pkg_types.IndexerError.Validation(
+            "FeesAccumulated of a v2.1 pool at block ${block_number} does not follow a Swapped of ${ext} in its transaction (event ids ${id_list})"
+        )
+    }
+    let ins_params: [pg.Param; 4] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(extension),
+        pkg_types.param_numeric_u256(core_address),
+        pkg_types.param_i64(block_number),
+    ]
+    let ins_sql = "WITH v21 AS (SELECT p.pool_key_id, p.extension FROM mev_capture_v21_pools p JOIN pool_keys pk ON pk.pool_key_id = p.pool_key_id WHERE p.chain_id = $1 AND p.extension = $2 AND pk.core_address = $3), txs AS (SELECT DISTINCT s.transaction_index FROM swaps s JOIN v21 ON v21.pool_key_id = s.pool_key_id WHERE s.chain_id = $1 AND s.block_number = $4), ordered AS (SELECT s.transaction_index, s.transaction_hash, s.event_id, s.pool_key_id, s.locker, s.delta0, s.delta1, (lag(s.pool_key_id) OVER w IS DISTINCT FROM s.pool_key_id OR lag(s.locker) OVER w IS DISTINCT FROM s.locker)::int4 AS starts FROM swaps s JOIN txs ON txs.transaction_index = s.transaction_index WHERE s.chain_id = $1 AND s.block_number = $4 WINDOW w AS (PARTITION BY s.transaction_index ORDER BY s.event_id)), runs AS (SELECT o.*, sum(o.starts) OVER (PARTITION BY o.transaction_index ORDER BY o.event_id) AS run FROM ordered o), calls AS (SELECT r.* FROM runs r JOIN v21 ON v21.pool_key_id = r.pool_key_id AND r.locker = v21.extension), fees AS (SELECT prev.transaction_index, prev.run, count(*)::int4 AS charged, sum(fa.delta0) AS fee0, sum(fa.delta1) AS fee1 FROM fees_accumulated fa JOIN v21 ON v21.pool_key_id = fa.pool_key_id CROSS JOIN LATERAL (SELECT c.transaction_index, c.run FROM calls c WHERE c.pool_key_id = fa.pool_key_id AND c.transaction_index = fa.transaction_index AND c.event_id < fa.event_id ORDER BY c.event_id DESC LIMIT 1) prev WHERE fa.chain_id = $1 AND fa.block_number = $4 GROUP BY prev.transaction_index, prev.run) INSERT INTO mev_capture_v21_swap_surcharges (chain_id, block_number, transaction_index, transaction_hash, pool_key_id, first_event_id, last_event_id, core_calls, charged_calls, core_delta0, core_delta1, surcharge0, surcharge1) SELECT $1, $4, c.transaction_index, min(c.transaction_hash), min(c.pool_key_id), min(c.event_id), max(c.event_id), count(*)::int4, coalesce(min(f.charged), 0), sum(c.delta0), sum(c.delta1), coalesce(min(f.fee0), 0), coalesce(min(f.fee1), 0) FROM calls c LEFT JOIN fees f ON f.transaction_index = c.transaction_index AND f.run = c.run GROUP BY c.transaction_index, c.run"
+    dao_exec_checked(mut conn, ins_sql, ins_params, "insertMEVCaptureV21SwapSurcharges")?
+}
+
+pub fn dao_insert_mev_capture_v21_anchor_state(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    pool_key_id: i64,
+    block_number: i64,
+    block_hash: uint.U256,
+    anchor: pkg_types.MevCaptureV21AnchorData,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 11] = [
+        pkg_types.param_i64(pool_key_id),
+        pkg_types.param_i64(block_number),
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(block_hash),
+        pkg_types.param_i64(anchor.last_update_time),
+        pkg_types.param_i64(anchor.l_ref_time),
+        pkg_types.param_i64(anchor.last_pos_time),
+        pkg_types.param_i32(anchor.l_ref_bits),
+        pkg_types.param_i32(anchor.snap_bits),
+        pkg_types.param_i64(anchor.l_ref_raise_time),
+        pkg_types.param_i64(anchor.anchor_x16),
+    ]
+    let sql = "INSERT INTO mev_capture_v21_anchor_states (pool_key_id, block_number, chain_id, block_hash, last_update_time, l_ref_time, last_pos_time, l_ref_bits, snap_bits, l_ref_raise_time, anchor_x16) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertMEVCaptureV21AnchorState")?
+}
+
+// ---------------------------------------------------------------------------
+// Starknet Launchy & Capture Journal
+// ---------------------------------------------------------------------------
+
+priv fn launchy_fields_to_json(fields: [pkg_types.LaunchyField]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for i in 0u64..fields.len() {
+        w.field_str(fields[i].key, fields[i].val)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn launchy_field_opt(fields: [pkg_types.LaunchyField], key: str) -> Option<str> {
+    for i in 0u64..fields.len() {
+        if fields[i].key == key {
+            return .Some(fields[i].val.clone())
+        }
+    }
+    .None
+}
+
+pub fn dao_launchy_reward_factory(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    token_class: uint.U256,
+) -> Option<uint.U256> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 6] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(token_class),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+    ]
+    let sql = "SELECT factory FROM starknet_launchy_events WHERE chain_id = $1 AND token = $2 AND token_class = $3 AND kind = 'created' AND (fields->>'deployed_class')::numeric = $3 AND event_id < compute_event_id($4, $5, $6)"
+    let res = dao_query_checked(mut conn, sql, params, "launchyRewardFactory")?
+    if res.rows.is_empty() {
+        return .None
+    }
+    .Some(pkg_types.cell_req_u256(res.rows[0u64], 0u64, "factory")?)
+}
+
+pub fn dao_has_ready_launchy_coverage(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    core: uint.U256,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_numeric_u256(core)]
+    let res = dao_query_checked(
+        mut conn,
+        "SELECT ready FROM starknet_launchy_coverage_v1 WHERE chain_id = $1 AND core_address = $2",
+        params,
+        "hasReadyLaunchyCoverage",
+    )?
+    if res.rows.is_empty() {
+        return false
+    }
+    pkg_types.cell_req_bool(res.rows[0u64], 0u64, "ready")?
+}
+
+pub fn dao_has_ready_launchy_coverage_at_commit(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    core: uint.U256,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let lock_params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
+    let _ = dao_query_checked(
+        mut conn,
+        "SELECT 1 FROM indexer_cursor WHERE chain_id = $1 FOR UPDATE",
+        lock_params,
+        "hasReadyLaunchyCoverageAtCommit(lock)",
+    )?
+    dao_has_ready_launchy_coverage(mut conn, chain_id, core)?
+}
+
+pub fn dao_advance_launchy_coverage(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    previous: pkg_types.IndexerCursor,
+    number: i64,
+    hash: uint.U256,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 5] = [
+        pkg_types.param_i64(number),
+        pkg_types.param_numeric_u256(hash),
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(previous.order_key),
+        pkg_types.param_numeric_opt_u256(previous.unique_key),
+    ]
+    let sql = "UPDATE starknet_launchy_coverage SET through_block = $1, through_hash = $2 WHERE chain_id = $3 AND through_block = $4 AND through_hash IS NOT DISTINCT FROM $5 AND through_block < $1"
+    let _ = dao_exec_checked(mut conn, sql, params, "advanceLaunchyCoverage")?
+}
+
+pub fn dao_insert_launchy_event(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    key: pkg_types.EventKey,
+    ev: pkg_types.LaunchyEventInsert,
+    pin: pkg_types.LaunchyPin,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let fields_json = launchy_fields_to_json(ev.fields)
+    let locker_str = launchy_field_opt(ev.fields, "locker") ?? "0"
+    let token0_opt = launchy_field_opt(ev.fields, "token0")
+    let token1_opt = launchy_field_opt(ev.fields, "token1")
+    let has_parent = ev.token.is_some() && ev.kind != "created"
+
+    let params: [pg.Param; 18] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(pin.factory),
+        pkg_types.param_numeric_u256(pin.factory_class),
+        pkg_types.param_text(ev.kind),
+        pkg_types.param_numeric_opt_u256(ev.token),
+        pkg_types.param_numeric_u256(pin.token_class),
+        pkg_types.param_jsonb(fields_json),
+        pkg_types.param_numeric_u256(pin.core),
+        pkg_types.param_numeric_u256(pin.positions),
+        pkg_types.param_text(locker_str),
+        pkg_types.param_bool(has_parent),
+        pkg_types.param_opt_text(token0_opt),
+        pkg_types.param_opt_text(token1_opt),
+    ]
+    let sql = "INSERT INTO starknet_launchy_events (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, factory, factory_class, kind, token, token_class, fields) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE $9 WHEN 'created' THEN COALESCE((SELECT (e.fields->>'class_hash')::numeric FROM starknet_launchy_events e WHERE e.chain_id = $1 AND e.factory = $7 AND e.token IS NULL AND e.kind = 'template' AND e.event_id < compute_event_id($2, $3, $4) ORDER BY e.event_id DESC LIMIT 1), $11) ELSE parent.token_class END, $12::jsonb || CASE WHEN $9 = 'launched' AND NOT (COALESCE((SELECT (e.fields->>'core')::numeric FROM starknet_launchy_events e WHERE e.chain_id = $1 AND e.factory = $7 AND e.token IS NULL AND e.kind = 'core' AND e.event_id < compute_event_id($2, $3, $4) ORDER BY e.event_id DESC LIMIT 1), $13) = $13 AND COALESCE((SELECT (e.fields->>'positions')::numeric FROM starknet_launchy_events e WHERE e.chain_id = $1 AND e.factory = $7 AND e.token IS NULL AND e.kind = 'positions' AND e.event_id < compute_event_id($2, $3, $4) ORDER BY e.event_id DESC LIMIT 1), $14) = $15::numeric) THEN '{\"route_model\":\"0\"}'::jsonb ELSE '{}'::jsonb END FROM (SELECT 1) seed LEFT JOIN LATERAL (SELECT e.token_class, e.fields FROM starknet_launchy_events e WHERE e.chain_id = $1 AND e.factory = $7 AND e.token = $10 AND e.event_id < compute_event_id($2, $3, $4) AND e.kind = CASE $9 WHEN 'claim' THEN 'launched' ELSE 'created' END AND e.kind IN ('created', 'launched')) parent ON $16 WHERE CASE $9 WHEN 'launched' THEN parent.token_class = $11 AND (parent.fields->>'deployed_class')::numeric = parent.token_class WHEN 'claim' THEN parent.token_class = $11 AND parent.fields->>'token0' = $17 AND parent.fields->>'token1' = $18 WHEN 'payout' THEN parent.token_class = $11 AND (parent.fields->>'deployed_class')::numeric = parent.token_class ELSE true END ON CONFLICT (chain_id, event_id) DO NOTHING"
+    let _ = dao_exec_checked(mut conn, sql, params, "insertLaunchyEvent")?
+}
+
+/// Opens or resumes a Launchy capture window inside its own transaction
+/// (`src/starknet/launchyCaptureJournal.ts::openCapture`).
+pub fn dao_open_launchy_capture(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    launchy_start: i64,
+    cursor: pkg_types.IndexerCursor,
+) -> Option<i64> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let .Some(unique_key) = cursor.unique_key else { return .None }
+    if cursor.order_key < launchy_start {
+        return .None
+    }
+    pkg_types.pg_begin(mut conn)?
+    let res_opt: Option<i64> = try {
+        try { let _ = conn.simple_query("SET LOCAL lock_timeout='250ms'")? } catch {
+            e => fail pkg_types.IndexerError.Db("SET LOCAL lock_timeout failed: ${e}"),
+        }
+        try { let _ = conn.simple_query("SET LOCAL statement_timeout='750ms'")? } catch {
+            e => fail pkg_types.IndexerError.Db("SET LOCAL statement_timeout failed: ${e}"),
+        }
+        let hparams: [pg.Param; 3] = [
+            pkg_types.param_i64(chain_id),
+            pkg_types.param_i64(cursor.order_key),
+            pkg_types.param_numeric_u256(unique_key),
+        ]
+        let head_res = dao_query_checked(
+            mut conn,
+            "SELECT head_block_time::text, fork_counter FROM indexer_cursor WHERE chain_id = $1 AND order_key = $2 AND unique_key = $3 AND head_block_number = order_key AND head_block_hash = unique_key FOR UPDATE",
+            hparams,
+            "openLaunchyCapture(head)",
+        )?
+        if head_res.rows.is_empty() {
+            .None
+        } else {
+            let head_time_opt = pkg_types.cell_opt_str(head_res.rows[0u64], 0u64, "head_block_time")?
+            let fork_counter = pkg_types.cell_req_i64(head_res.rows[0u64], 1u64, "fork_counter")?
+            match head_time_opt {
+                .None => .None,
+                .Some(head_time) => {
+                    let eparams: [pg.Param; 4] = [
+                        pkg_types.param_i64(chain_id),
+                        pkg_types.param_i64(cursor.order_key),
+                        pkg_types.param_numeric_u256(unique_key),
+                        pkg_types.param_i64(fork_counter),
+                    ]
+                    let existing = dao_query_checked(
+                        mut conn,
+                        "SELECT boundary FROM starknet_launchy_capture WHERE chain_id = $1 AND through_block = $2 AND through_hash = $3 AND fork_counter = $4",
+                        eparams,
+                        "openLaunchyCapture(existing)",
+                    )?
+                    if !existing.rows.is_empty() {
+                        .Some(pkg_types.cell_req_i64(existing.rows[0u64], 0u64, "boundary")?)
+                    } else {
+                        let bparams: [pg.Param; 4] = [
+                            pkg_types.param_i64(chain_id),
+                            pkg_types.param_i64(cursor.order_key),
+                            pkg_types.param_numeric_u256(unique_key),
+                            pkg_types.param_text(head_time),
+                        ]
+                        let _ = dao_exec_checked(
+                            mut conn,
+                            "INSERT INTO blocks(chain_id, block_number, block_hash, block_time, num_events) VALUES ($1, $2, $3, $4::timestamptz, 0) ON CONFLICT DO NOTHING",
+                            bparams,
+                            "openLaunchyCapture(block)",
+                        )?
+                        let oparams: [pg.Param; 5] = [
+                            pkg_types.param_i64(chain_id),
+                            pkg_types.param_i64(cursor.order_key),
+                            pkg_types.param_numeric_u256(unique_key),
+                            pkg_types.param_text(head_time),
+                            pkg_types.param_i64(fork_counter),
+                        ]
+                        let opened = dao_query_checked(
+                            mut conn,
+                            "INSERT INTO starknet_launchy_capture(chain_id, boundary, boundary_hash, through_block, through_hash, fork_counter) SELECT chain_id, block_number, block_hash, block_number, block_hash, $5 FROM blocks WHERE chain_id = $1 AND block_number = $2 AND block_hash = $3 AND block_time = $4::timestamptz ON CONFLICT(chain_id) DO UPDATE SET boundary = EXCLUDED.boundary, boundary_hash = EXCLUDED.boundary_hash, through_block = EXCLUDED.through_block, through_hash = EXCLUDED.through_hash, fork_counter = EXCLUDED.fork_counter RETURNING boundary",
+                            oparams,
+                            "openLaunchyCapture(open)",
+                        )?
+                        if opened.rows.is_empty() {
+                            fail pkg_types.IndexerError.Db("Conflicting Launchy capture anchor")
+                        }
+                        .Some(pkg_types.cell_req_i64(opened.rows[0u64], 0u64, "boundary")?)
+                    }
+                }
+            }
+        }
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+    pkg_types.pg_commit(mut conn)?
+    res_opt
+}
+
+priv fn serialize_starknet_logs_json(logs: [pkg_types.StreamStarknetEvent]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0u64..logs.len() {
+        let ev = logs[i]
+        w.begin_object()
+        w.field_str("address", abi.format_hex_u256(ev.address))
+        w.key("keys")
+        w.begin_array()
+        for k in 0u64..ev.keys.len() {
+            w.str(abi.format_hex_u256(ev.keys[k]))
+        }
+        w.end_array()
+        w.key("data")
+        w.begin_array()
+        for d in 0u64..ev.data.len() {
+            w.str(abi.format_hex_u256(ev.data[d]))
+        }
+        w.end_array()
+        w.field_str("transactionHash", abi.format_hex_u256(ev.transaction_hash))
+        w.field_i64("transactionIndex", ev.transaction_index.to_i64())
+        w.field_i64("eventIndex", ev.event_index.to_i64())
+        w.key("filterIds")
+        w.begin_array()
+        for f in 0u64..ev.filter_ids.len() {
+            w.u64(ev.filter_ids[f].to_u64())
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Captures Launchy-related transactions from a Starknet block inside a `SAVEPOINT`,
+/// restoring `lock_timeout` and `statement_timeout` on success.
+pub fn dao_capture_launchy_block(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    previous: pkg_types.IndexerCursor,
+    block: pkg_types.StreamStarknetBlock,
+    ordinary_filters: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let .Some(prev_uk) = previous.unique_key else { return false }
+    let sp = "launchy_capture_sp"
+    pkg_types.pg_savepoint(mut conn, sp)?
+    let ok = try {
+        let old_res = dao_query_checked(
+            mut conn,
+            "SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement",
+            [],
+            "captureLaunchyBlock(settings)",
+        )?
+        let old_lock = pkg_types.cell_req_str(old_res.rows[0u64], 0u64, "lock")?
+        let old_stmt = pkg_types.cell_req_str(old_res.rows[0u64], 1u64, "statement")?
+        let _ = dao_query_checked(
+            mut conn,
+            "SELECT set_config('lock_timeout','250ms',true), set_config('statement_timeout','750ms',true)",
+            [],
+            "captureLaunchyBlock(set_timeouts)",
+        )?
+        let adv_params: [pg.Param; 5] = [
+            pkg_types.param_i64(block.header.number),
+            pkg_types.param_numeric_u256(block.header.hash),
+            pkg_types.param_i64(chain_id),
+            pkg_types.param_i64(previous.order_key),
+            pkg_types.param_numeric_u256(prev_uk),
+        ]
+        let adv = dao_query_checked(
+            mut conn,
+            "UPDATE starknet_launchy_capture c SET through_block = $1, through_hash = $2 FROM indexer_cursor i WHERE c.chain_id = $3 AND i.chain_id = c.chain_id AND i.fork_counter = c.fork_counter AND i.order_key = c.through_block AND i.unique_key = c.through_hash AND c.through_block = $4 AND c.through_hash = $5 AND c.through_block < $1 RETURNING 1",
+            adv_params,
+            "captureLaunchyBlock(advance)",
+        )?
+        if adv.rows.is_empty() {
+            fail pkg_types.IndexerError.Db("Capture cursor or fork changed")
+        }
+        let tx_set = Set.new<i32>()
+        for i in 0u64..block.logs.len() {
+            let fids = block.logs[i].filter_ids
+            for j in 0u64..fids.len() {
+                if fids[j] > ordinary_filters {
+                    let _ = tx_set.insert(block.logs[i].transaction_index)
+                    break
+                }
+            }
+        }
+        if tx_set.len() > 0u64 {
+            let filtered: Vec<pkg_types.StreamStarknetEvent> = []
+            for i in 0u64..block.logs.len() {
+                if tx_set.contains(block.logs[i].transaction_index) {
+                    filtered.push(block.logs[i].clone())
+                }
+            }
+            let logs_json = serialize_starknet_logs_json(filtered)
+            let iparams: [pg.Param; 3] = [
+                pkg_types.param_i64(chain_id),
+                pkg_types.param_i64(block.header.number),
+                pkg_types.param_jsonb(logs_json),
+            ]
+            let _ = dao_exec_checked(
+                mut conn,
+                "INSERT INTO starknet_launchy_capture_blocks(chain_id, block_number, logs) VALUES ($1, $2, $3)",
+                iparams,
+                "captureLaunchyBlock(insert)",
+            )?
+        }
+        let restore_params: [pg.Param; 2] = [
+            pkg_types.param_text(old_lock),
+            pkg_types.param_text(old_stmt),
+        ]
+        let _ = dao_query_checked(
+            mut conn,
+            "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)",
+            restore_params,
+            "captureLaunchyBlock(restore_timeouts)",
+        )?
+        true
+    } catch {
+        e => {
+            pkg_types.pg_rollback_to_savepoint_quiet(mut conn, sp)
+            fail e
+        }
+    }
+    pkg_types.pg_release_savepoint(mut conn, sp)?
+    ok
+}
+
+/// Seeds Launchy coverage from an operator-pinned `LAUNCHY_STARTUP_PLAN` JSON artifact
+/// (`src/starknet/launchyStartup.ts::seedLaunchyStartup`).
+pub fn dao_seed_launchy_startup(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    core_address: uint.U256,
+    launchy_start: i64,
+    cutoff_number: i64,
+    cutoff_hash: uint.U256,
+    cutoff_time_sec: i64,
+    staged_through: i64,
+    fork_str: str,
+    plan_json_str: str,
+    cursor: pkg_types.IndexerCursor,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let .Some(cur_uk) = cursor.unique_key else {
+        fail pkg_types.IndexerError.Validation("Launchy startup plan does not cover the exact writer cursor")
+    }
+    if cursor.order_key != cutoff_number || cur_uk != cutoff_hash {
+        fail pkg_types.IndexerError.Validation("Launchy startup plan does not cover the exact writer cursor")
+    }
+    pkg_types.pg_begin(mut conn)?
+    let tx_res: Result<(), pkg_types.IndexerError> = try {
+        try { let _ = conn.simple_query("SET LOCAL lock_timeout = '250ms'")? } catch {
+            e => fail pkg_types.IndexerError.Db("SET LOCAL lock_timeout failed: ${e}"),
+        }
+        try { let _ = conn.simple_query("SET LOCAL statement_timeout = '750ms'")? } catch {
+            e => fail pkg_types.IndexerError.Db("SET LOCAL statement_timeout failed: ${e}"),
+        }
+
+        // Validate batches budget & boundaries directly against the parsed JSONB plan
+        let budget_sql = "WITH plan AS (SELECT $1::jsonb AS doc), batches AS (SELECT (b->>'number')::bigint AS bnum, b->'rows' AS rows_arr, jsonb_array_length(b->'rows') AS rlen FROM plan, jsonb_array_elements(plan.doc->'batches') AS b), rows_all AS (SELECT b.bnum, (r->>'block_number')::bigint AS r_bnum FROM batches b, jsonb_array_elements(b.rows_arr) AS r) SELECT COALESCE((SELECT sum(rlen)::bigint FROM batches), 0), COALESCE((SELECT sum(rlen)::bigint FROM batches WHERE bnum > $2), 0), EXISTS(SELECT 1 FROM batches WHERE bnum < $3 OR bnum > $4 OR rlen = 0) OR EXISTS(SELECT 1 FROM rows_all WHERE r_bnum IS DISTINCT FROM bnum)"
+        let bres = dao_query_checked(
+            mut conn,
+            budget_sql,
+            [
+                pkg_types.param_jsonb(plan_json_str),
+                pkg_types.param_i64(staged_through),
+                pkg_types.param_i64(launchy_start),
+                pkg_types.param_i64(cutoff_number),
+            ],
+            "seedLaunchyStartup(validate)",
+        )?
+        let total_rows = pkg_types.cell_req_i64(bres.rows[0u64], 0u64, "total_rows")?
+        let tail_rows = pkg_types.cell_req_i64(bres.rows[0u64], 1u64, "tail_rows")?
+        let out_of_bounds = pkg_types.cell_req_bool(bres.rows[0u64], 2u64, "out_of_bounds")?
+        if total_rows > 10_000i64 || tail_rows > 100i64 {
+            fail pkg_types.IndexerError.Validation("Launchy startup plan exceeds the overlap budget")
+        }
+        if out_of_bounds {
+            fail pkg_types.IndexerError.Validation("Launchy startup plan includes rows outside its boundary")
+        }
+
+        // Pin writer cursor & fork_counter FOR UPDATE
+        let pin_res = dao_query_checked(
+            mut conn,
+            "SELECT 1 FROM indexer_cursor WHERE chain_id = $1 AND order_key = $2 AND unique_key = $3 AND head_block_number = order_key AND head_block_hash = unique_key AND fork_counter = $4::numeric FOR UPDATE",
+            [
+                pkg_types.param_i64(chain_id),
+                pkg_types.param_i64(cursor.order_key),
+                pkg_types.param_numeric_u256(cutoff_hash),
+                pkg_types.param_text(fork_str),
+            ],
+            "seedLaunchyStartup(pin)",
+        )?
+        if pin_res.rows.is_empty() {
+            fail pkg_types.IndexerError.Validation("Launchy startup fork or cursor changed")
+        }
+
+        // Parse batches `(number, hash, time)` losslessly in Blood (`uint.U256.parse` accepts both `0x` hex & decimal)
+        let pcur = std.json.Cursor.new(plan_json_str)
+        let b_arr = try { pcur.field("batches")? } catch {
+            e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan batches: ${e}"),
+        }
+        let batch_nums: Vec<i64> = []
+        let batch_hashes: Vec<uint.U256> = []
+        let batch_times_ms: Vec<i64> = []
+        while true {
+            let bel_opt = try { b_arr.next_elem()? } catch {
+                e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup batch element: ${e}"),
+            }
+            let .Some(bel) = bel_opt else { break }
+            let bnum = try { bel.field("number")?.as_i64()? } catch {
+                e => fail pkg_types.IndexerError.Validation("Invalid Launchy batch.number: ${e}"),
+            }
+            let bhash_raw = try { bel.field("hash")?.as_str()? } catch {
+                e => fail pkg_types.IndexerError.Validation("Invalid Launchy batch.hash: ${e}"),
+            }
+            let bhash = try { uint.U256.parse(bhash_raw)? } catch {
+                _e => fail pkg_types.IndexerError.Validation("Invalid Launchy batch.hash felt: ${bhash_raw}"),
+            }
+            let btime_sec = try { bel.field("time")?.as_i64()? } catch {
+                e => fail pkg_types.IndexerError.Validation("Invalid Launchy batch.time: ${e}"),
+            }
+            batch_nums.push(bnum)
+            batch_hashes.push(bhash)
+            batch_times_ms.push(btime_sec * 1_000i64)
+        }
+
+        // Insert tail parent blocks (for batches > stagedThrough)
+        for bi in 0u64..batch_nums.len() {
+            if batch_nums[bi] > staged_through {
+                let _ = dao_exec_checked(
+                    mut conn,
+                    "INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events) VALUES ($1, $2, $3, $4, 0) ON CONFLICT DO NOTHING",
+                    [
+                        pkg_types.param_i64(chain_id),
+                        pkg_types.param_i64(batch_nums[bi]),
+                        pkg_types.param_numeric_u256(batch_hashes[bi]),
+                        pkg_types.param_timestamptz_ms(batch_times_ms[bi]),
+                    ],
+                    "seedLaunchyStartup(tail_blocks)",
+                )?
+            }
+        }
+        let tail_events_sql = "INSERT INTO starknet_launchy_events (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, factory, factory_class, kind, token, token_class, fields) SELECT $1, e.* FROM jsonb_array_elements($2::jsonb->'batches') AS b, jsonb_to_recordset(b->'rows') AS e(block_number bigint, transaction_index int, event_index int, transaction_hash numeric, emitter numeric, factory numeric, factory_class numeric, kind text, token numeric, token_class numeric, fields jsonb) WHERE (b->>'number')::bigint > $3 ON CONFLICT (chain_id, event_id) DO NOTHING"
+        let _ = dao_exec_checked(
+            mut conn,
+            tail_events_sql,
+            [
+                pkg_types.param_i64(chain_id),
+                pkg_types.param_jsonb(plan_json_str),
+                pkg_types.param_i64(staged_through),
+            ],
+            "seedLaunchyStartup(tail_events)",
+        )?
+
+        // Verify every parent block in `batches` matches `(block_number, block_hash, block_time)`
+        for bi in 0u64..batch_nums.len() {
+            let pchk = dao_query_checked(
+                mut conn,
+                "SELECT 1 FROM blocks WHERE chain_id = $1 AND block_number = $2 AND block_hash = $3 AND block_time = $4",
+                [
+                    pkg_types.param_i64(chain_id),
+                    pkg_types.param_i64(batch_nums[bi]),
+                    pkg_types.param_numeric_u256(batch_hashes[bi]),
+                    pkg_types.param_timestamptz_ms(batch_times_ms[bi]),
+                ],
+                "seedLaunchyStartup(verify_parent)",
+            )?
+            if pchk.rows.is_empty() {
+                fail pkg_types.IndexerError.Validation("Launchy startup parent mismatch")
+            }
+        }
+
+        // Verify startup history rows match plan exactly
+        let diff_sql = "WITH expected AS MATERIALIZED (SELECT e.* FROM jsonb_array_elements($2::jsonb->'batches') AS b, jsonb_to_recordset(b->'rows') AS e(block_number bigint, transaction_index int, event_index int, transaction_hash numeric, emitter numeric, factory numeric, factory_class numeric, kind text, token numeric, token_class numeric, fields jsonb)), actual AS MATERIALIZED (SELECT block_number, transaction_index, event_index, transaction_hash, emitter, factory, factory_class, kind, token, token_class, fields FROM starknet_launchy_events WHERE chain_id = $1 AND block_number BETWEEN $3 AND $4) SELECT 1 FROM ((SELECT * FROM expected EXCEPT SELECT * FROM actual) UNION ALL (SELECT * FROM actual EXCEPT SELECT * FROM expected)) AS diff LIMIT 1"
+        let diff_res = dao_query_checked(
+            mut conn,
+            diff_sql,
+            [
+                pkg_types.param_i64(chain_id),
+                pkg_types.param_jsonb(plan_json_str),
+                pkg_types.param_i64(launchy_start),
+                pkg_types.param_i64(cutoff_number),
+            ],
+            "seedLaunchyStartup(verify)",
+        )?
+        if !diff_res.rows.is_empty() {
+            fail pkg_types.IndexerError.Validation("Launchy startup rows differ from the verified artifact")
+        }
+
+        // Publish coverage anchored at cutoff
+        let cutoff_ts_ms = cutoff_time_sec * 1_000i64
+        let _ = dao_exec_checked(
+            mut conn,
+            "INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events) VALUES ($1, $2, $3, $4, 0) ON CONFLICT DO NOTHING",
+            [
+                pkg_types.param_i64(chain_id),
+                pkg_types.param_i64(cutoff_number),
+                pkg_types.param_numeric_u256(cutoff_hash),
+                pkg_types.param_timestamptz_ms(cutoff_ts_ms),
+            ],
+            "seedLaunchyStartup(cutoff_block)",
+        )?
+        let cov_res = dao_query_checked(
+            mut conn,
+            "INSERT INTO starknet_launchy_coverage (chain_id, core_address, from_block, anchor_block, through_block, through_hash) SELECT b.chain_id, $2, $3, b.block_number, b.block_number, b.block_hash FROM blocks b WHERE b.chain_id = $1 AND b.block_number = $4 AND b.block_hash = $5 AND b.block_time = $6 ON CONFLICT (chain_id, core_address) DO UPDATE SET anchor_block = EXCLUDED.anchor_block, through_block = EXCLUDED.through_block, through_hash = EXCLUDED.through_hash RETURNING 1",
+            [
+                pkg_types.param_i64(chain_id),
+                pkg_types.param_numeric_u256(core_address),
+                pkg_types.param_i64(launchy_start),
+                pkg_types.param_i64(cutoff_number),
+                pkg_types.param_numeric_u256(cutoff_hash),
+                pkg_types.param_timestamptz_ms(cutoff_ts_ms),
+            ],
+            "seedLaunchyStartup(publish)",
+        )?
+        if cov_res.rows.is_empty() {
+            fail pkg_types.IndexerError.Validation("Launchy startup anchor mismatch")
+        }
+    }
+    match tx_res {
+        .Ok(()) => pkg_types.pg_commit(mut conn)?,
+        .Err(e) => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+}

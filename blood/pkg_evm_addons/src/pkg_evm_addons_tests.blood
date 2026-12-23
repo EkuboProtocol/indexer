@@ -1,0 +1,1015 @@
+/// Comprehensive parity & vector test suite for `pkg_evm_addons`:
+/// - `limitOrdersEvent.test.ts` (4 directions, dust take, live Sepolia take + 2-op collect batch, errors, catch-up planning)
+/// - `zeroSeedLaunch.test.ts` (frozen 853b608 topics, all 11 receipt logs, 56 installation vectors, packed strings, 14 pins & guards)
+/// - `mevCaptureV21.test.ts` (all anchorUpdates.json vectors, getConfig validation + dirty bytes, AnchorGateFailed strict checks, v1 collision)
+/// - `uiMultiplier.test.ts` (decodeUint256, readingFromResults, selectTokensToRead, aggregate3 round-trip, classify, config)
+namespace pkg_evm_addons
+
+priv const ZSL_EVENTS_REL: str =
+    "tests/fixtures/zero-seed-launch/freeze-853b608/zero-seed-launch-events.json"
+priv const ZSL_INSTALL_REL: str =
+    "tests/fixtures/zero-seed-launch/freeze-853b608/zero-seed-launch-installation.json"
+priv const MEV_ANCHORS_REL: str =
+    "tests/data/mevcapture-v21/anchorUpdates.json"
+
+priv fn test_key(block_number: i64, tx_idx: i32, ev_idx: i32, emitter: abi.Address20) -> pkg_types.EventKey {
+    pkg_types.EventKey {
+        block_number,
+        transaction_index: tx_idx,
+        event_index: ev_idx,
+        emitter: emitter.to_u256(),
+        transaction_hash: uint.U256.from_u64((block_number * 1000i64 + ev_idx.to_i64()).to_u64()),
+    }
+}
+
+priv fn must_addr(s: str) -> abi.Address20 fails { pkg_types.IndexerError } {
+    match abi.Address20.parse_relaxed(s) {
+        .Some(a) => a,
+        .None => fail pkg_types.IndexerError.Decode("bad test address: ${s}"),
+    }
+}
+
+priv fn read_json_fixture(rel: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let parent_path = "../${rel}"
+    let resolved = if std.sys.Fs.exists(parent_path) ?? false {
+        parent_path
+    } else {
+        rel
+    }
+    let text = std.sys.Fs.read_text(resolved)?
+    let b = std.bytes.of_str(text)
+    std.json.decode_value_bytes(b.view_of(), 64u64)?
+}
+
+priv fn j_str_req(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Number(n) => n.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn j_i64_req(v: std.json.Value) -> i64 fails { pg.Error } {
+    pg.decode_i64(j_str_req(v))?
+}
+
+priv fn j_i32_req(v: std.json.Value) -> i32 fails { pg.Error } {
+    pg.decode_i32(j_str_req(v))?
+}
+
+priv fn j_list(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List(xs) => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() { out.push(xs[i].clone()) }
+            out
+        }
+        _ => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Limit Orders tests (`src/evm/limitOrdersEvent.test.ts` + catch-up)
+// ---------------------------------------------------------------------------
+
+test "limit orders take all four directions and dust take" {
+    let token0 = must_addr("0x5587AF6850b9c11d6694026db0984Fe8F4f44246")?
+    let token1 = must_addr("0x6D8F0CD088f341d7361878fAdC870f0D3ee39D6b")?
+
+    let amt1 = abi.I256.parse_dec("100000000000000000000")?
+    let d0_1 = abi.I256.parse_dec("-198967221")?
+    let d1_1 = abi.I256.parse_dec("100000000000000000000")?
+    let raw1 = encode_limit_order_take_log(token0, token1, amt1, true, true, -500i32, 250i32, d0_1, d1_1)
+    match parse_limit_orders_log(raw1.view_of())? {
+        .Take(t) => {
+            assert t.token0 == token0.to_u256()
+            assert t.token1 == token1.to_u256()
+            assert t.amount == amt1
+            assert t.consume_all
+            assert t.is_token1
+            assert t.start_level == -500i32
+            assert t.limit_level == 250i32
+            assert !t.book_side_is_token1
+            assert t.filled_total == uint.U256.from_u64(198_967_221u64)
+            assert t.delta0 == d0_1
+            assert t.delta1 == d1_1
+        }
+        _ => assert false,
+    }
+
+    let amt2 = abi.I256.parse_dec("-50000000")?
+    let d0_2 = abi.I256.parse_dec("-50000000")?
+    let d1_2 = abi.I256.parse_dec("25000000000000000000")?
+    let raw2 = encode_limit_order_take_log(
+        token0, token1, amt2, false, false, MIN_LIMIT_ORDER_LEVEL, MAX_LIMIT_ORDER_LEVEL, d0_2, d1_2,
+    )
+    match parse_limit_orders_log(raw2.view_of())? {
+        .Take(t) => {
+            assert t.amount == amt2
+            assert t.amount.is_negative()
+            assert t.amount.to_dec_str() == "-50000000"
+            assert !t.book_side_is_token1
+            assert t.filled_total == uint.U256.from_u64(50_000_000u64)
+            assert t.start_level == MIN_LIMIT_ORDER_LEVEL
+            assert t.limit_level == MAX_LIMIT_ORDER_LEVEL
+        }
+        _ => assert false,
+    }
+
+    let amt3 = abi.I256.parse_dec("300000000")?
+    let d0_3 = abi.I256.parse_dec("300000000")?
+    let d1_3 = abi.I256.parse_dec("-150000000000000000000")?
+    let raw3 = encode_limit_order_take_log(token0, token1, amt3, false, false, 269379i32, 269329i32, d0_3, d1_3)
+    match parse_limit_orders_log(raw3.view_of())? {
+        .Take(t) => {
+            assert t.book_side_is_token1
+            assert t.filled_total == uint.U256.parse_dec("150000000000000000000")?
+        }
+        _ => assert false,
+    }
+
+    let amt4 = abi.I256.parse_dec("-75000000000000000000")?
+    let d0_4 = abi.I256.parse_dec("150000000")?
+    let d1_4 = abi.I256.parse_dec("-75000000000000000000")?
+    let raw4 = encode_limit_order_take_log(token0, token1, amt4, false, true, 100i32, -100i32, d0_4, d1_4)
+    match parse_limit_orders_log(raw4.view_of())? {
+        .Take(t) => {
+            assert t.amount == amt4
+            assert t.amount.is_negative()
+            assert t.amount.to_dec_str() == "-75000000000000000000"
+            assert t.book_side_is_token1
+            assert t.filled_total == uint.U256.parse_dec("75000000000000000000")?
+        }
+        _ => assert false,
+    }
+
+    // Exact-in consumeAll dust take with zero filledTotal
+    let dust_raw = encode_limit_order_take_log(
+        token0, token1, abi.I256.from_i64(7i64), true, true, 100i32, 200i32,
+        abi.I256.ZERO, abi.I256.from_i64(7i64),
+    )
+    match parse_limit_orders_log(dust_raw.view_of())? {
+        .Take(t) => {
+            assert t.consume_all
+            assert !t.book_side_is_token1
+            assert t.filled_total.is_zero()
+            assert t.delta0.is_zero()
+            assert t.delta1 == abi.I256.from_i64(7i64)
+        }
+        _ => assert false,
+    }
+}
+
+test "limit orders live sepolia take and collect set batch vectors" {
+    let owner = must_addr("0xdd44796A7334fac01130DA54eb436F840f40Ec25")?
+    let token0 = must_addr("0x5587AF6850b9c11d6694026db0984Fe8F4f44246")?
+    let token1 = must_addr("0x6D8F0CD088f341d7361878fAdC870f0D3ee39D6b")?
+
+    let sepolia_take_hex = "0x5587af6850b9c11d6694026db0984fe8f4f442466d8f0cd088f341d7361878fadc870f0d3ee39d6b00000000000000000000000011e1a30000000000000000000002041c43041c1100000000000000000000000011e1a300fffffffffffffff7de4e3c5dbe969b2c"
+    match parse_limit_orders_log_hex(sepolia_take_hex)? {
+        .Take(t) => {
+            assert t.token0 == token0.to_u256()
+            assert t.token1 == token1.to_u256()
+            assert t.amount == abi.I256.from_i64(300_000_000i64)
+            assert t.consume_all
+            assert !t.is_token1
+            assert t.start_level == 269379i32
+            assert t.limit_level == 269329i32
+            assert t.book_side_is_token1
+            assert t.filled_total == uint.U256.parse_dec("150001889365455365332")?
+            assert t.delta0 == abi.I256.from_i64(300_000_000i64)
+            assert t.delta1 == abi.I256.parse_dec("-150001889365455365332")?
+        }
+        _ => assert false,
+    }
+
+    let sepolia_collect_hex = "0xdd44796a7334fac01130da54eb436f840f40ec255587af6850b9c11d6694026db0984fe8f4f442466d8f0cd088f341d7361878fadc870f0d3ee39d6bc4f65687b89ab64c2091829346f141c8c9bee332cb43bde575d2f938812b962b000000000000000000000000000001041c43000000000000000000000000000000041c43000000000015af18ff216e5f121e0000000000056bcbd7c180f0ede2c4f65687b89ab64c2091829346f141c8c9bee332cb43bde575d2f938812b962b000000000000000000000000000001041c43000000000015af18ff216e5f121d0100000000000000000000000000000000000000000000000000000000000000fffffffffffffffffffffffff4143e0100000000000000000000000000000000"
+    let nft_salt = uint.U256.parse_hex("0xc4f65687b89ab64c2091829346f141c8c9bee332cb43bde575d2f938812b962b")?
+    match parse_limit_orders_log_hex(sepolia_collect_hex)? {
+        .SetBatch(b) => {
+            assert b.owner == owner.to_u256()
+            assert b.token0 == token0.to_u256()
+            assert b.token1 == token1.to_u256()
+            assert b.operations.len() == 2u64
+            assert b.operations[0u64].salt == nft_salt
+            assert b.operations[0u64].is_token1
+            assert b.operations[0u64].level == 269379i32
+            assert b.operations[0u64].size.is_zero()
+            assert !b.operations[0u64].placed
+            assert b.operations[0u64].previous_level == 269379i32
+            assert b.operations[0u64].removed == uint.U256.parse_hex("0x15af18ff216e5f121e")?
+            assert b.operations[0u64].filled == uint.U256.parse_hex("0x56bcbd7c180f0ede2")?
+
+            assert b.operations[1u64].salt == nft_salt
+            assert b.operations[1u64].placed
+            assert b.operations[1u64].size == uint.U256.parse_hex("0x15af18ff216e5f121d")?
+            assert b.operations[1u64].previous_level == 0i32
+            assert b.operations[1u64].removed.is_zero()
+
+            assert b.level_deltas.len() == 2u64
+            assert b.level_deltas[0u64].level == 269379i32
+            assert b.level_deltas[0u64].depth_delta == abi.I256.from_twos(uint.U256.parse_hex("0x15af18ff216e5f121e")?).wrapping_neg()
+            assert b.level_deltas[1u64].level == 269379i32
+            assert b.level_deltas[1u64].depth_delta == abi.I256.from_twos(uint.U256.parse_hex("0x15af18ff216e5f121d")?)
+            assert b.delta0 == abi.I256.from_i64(-199_999_999i64)
+            assert b.delta1.is_zero()
+        }
+        _ => assert false,
+    }
+}
+
+test "limit orders cancel arbitrary target and strict rejections" {
+    let owner = must_addr("0xdd44796A7334fac01130DA54eb436F840f40Ec25")?
+    let token0 = must_addr("0x5587AF6850b9c11d6694026db0984Fe8F4f44246")?
+    let token1 = must_addr("0x6D8F0CD088f341d7361878fAdC870f0D3ee39D6b")?
+
+    let cancel_ops: [LimitOrderSetOpInput] = [
+        LimitOrderSetOpInput {
+            salt: uint.U256.ONE,
+            is_token1: false,
+            level: -900_000i32,
+            size: uint.U256.ZERO,
+            placed: false,
+            previous_level: -196280i32,
+            removed: uint.U256.from_u64(500_000u64),
+            filled: uint.U256.ZERO,
+        }
+    ]
+    let cancel_raw = encode_limit_order_set_batch_log(
+        owner, token0, token1, cancel_ops, abi.I256.from_i64(-500_000i64), abi.I256.ZERO,
+    )?
+    match parse_limit_orders_log(cancel_raw.view_of())? {
+        .SetBatch(b) => {
+            assert b.level_deltas.len() == 1u64
+            assert b.level_deltas[0u64].level == -196280i32
+            assert b.level_deltas[0u64].depth_delta == abi.I256.from_i64(-500_000i64)
+        }
+        _ => assert false,
+    }
+
+    // Reject empty / bad lengths
+    assert (try parse_limit_orders_log_hex("0x")).is_err()
+    assert (try parse_limit_orders_log_hex("0x1234")).is_err()
+    let z92: Vec<u8> = Vec.with_capacity(92u64)
+    for _ in 0u64..92u64 { z92.push(0u8) }
+    assert (try parse_limit_orders_log(z92.view_of())).is_err()
+
+    // Reject unsorted tokens
+    let unsorted = encode_limit_order_take_log(
+        token1, token0, abi.I256.from_i64(100i64), false, true, 0i32, 10i32,
+        abi.I256.from_i64(-50i64), abi.I256.from_i64(100i64),
+    )
+    assert (try parse_limit_orders_log(unsorted.view_of())).is_err()
+
+    // Reject out-of-range take level
+    let oor = encode_limit_order_take_log(
+        token0, token1, abi.I256.from_i64(100i64), false, true, 0i32, MAX_LIMIT_ORDER_LEVEL + 1i32,
+        abi.I256.from_i64(-50i64), abi.I256.from_i64(100i64),
+    )
+    assert (try parse_limit_orders_log(oor.view_of())).is_err()
+
+    // Reject dirty reserved bit 50 in TakeParameters (byte 40 + 25 = 65, bit 2 = 0x04)
+    let dirty_take = encode_limit_order_take_log(
+        token0, token1, abi.I256.from_i64(100i64), false, true, 0i32, 10i32,
+        abi.I256.from_i64(-50i64), abi.I256.from_i64(100i64),
+    )
+    dirty_take[65u64] = dirty_take[65u64] | 0x04u8
+    assert (try parse_limit_orders_log(dirty_take.view_of())).is_err()
+
+    // Reject dirty reserved bit 137 in SetParameters (offset 92 + 14 = 106, bit 1 = 0x02)
+    let valid_op: [LimitOrderSetOpInput] = [
+        LimitOrderSetOpInput {
+            salt: uint.U256.ONE,
+            is_token1: false,
+            level: 10i32,
+            size: uint.U256.from_u64(100u64),
+            placed: true,
+            previous_level: 0i32,
+            removed: uint.U256.ZERO,
+            filled: uint.U256.ZERO,
+        }
+    ]
+    let dirty_batch = encode_limit_order_set_batch_log(
+        owner, token0, token1, valid_op, abi.I256.from_i64(100i64), abi.I256.ZERO,
+    )?
+    dirty_batch[106u64] = dirty_batch[106u64] | 0x02u8
+    assert (try parse_limit_orders_log(dirty_batch.view_of())).is_err()
+}
+
+test "limit orders manager transfer collision and catch up planning" {
+    let lo = must_addr("0x1111111111111111111111111111111111111111")?
+    let mgr = must_addr("0x2222222222222222222222222222222222222222")?
+    let bad_cfg = LimitOrdersProcessorConfig {
+        limit_orders_address: .Some(lo),
+        limit_orders_manager_address: .Some(lo),
+    }
+    assert (try validate_limit_orders_config(bad_cfg)).is_err()
+
+    let good_cfg = LimitOrdersProcessorConfig {
+        limit_orders_address: .Some(lo),
+        limit_orders_manager_address: .Some(mgr),
+    }
+    let filters = limit_orders_filters(good_cfg)?
+    assert filters.len() == 2u64
+    assert filters[0u64].strict
+    assert filters[0u64].topics.is_empty()
+    assert !filters[1u64].strict
+
+    let transfer_log = pkg_types.StreamEvmLog {
+        address: mgr,
+        topics: [
+            limit_orders_manager_transfer_topic(),
+            lo.to_u256(),
+            mgr.to_u256(),
+            uint.U256.from_u64(42u64),
+        ],
+        data: [],
+        transaction_hash: uint.U256.ONE,
+        transaction_index: 0i32,
+        log_index: 1i32,
+        filter_ids: [2u32],
+    }
+    let op = decode_limit_orders_manager_transfer(test_key(100i64, 0i32, 1i32, mgr), transfer_log)?
+    match op {
+        .NonfungibleTokenTransfer { data, .. } => {
+            assert data.from_addr == lo.to_u256()
+            assert data.to_addr == mgr.to_u256()
+            assert data.id == uint.U256.from_u64(42u64)
+        }
+        _ => assert false,
+    }
+
+    assert resolve_limit_orders_deploy_block(1i64, .None, 0i64)? == 26_666_613i64
+    assert resolve_limit_orders_deploy_block(11155111i64, .None, 0i64)? == 12_317_255i64
+    assert resolve_limit_orders_deploy_block(1i64, .Some(500i64), 0i64)? == 500i64
+    assert resolve_limit_orders_deploy_block(999999i64, .None, 1234i64)? == 1234i64
+    assert resolve_limit_orders_catch_up_chunk_size(50_000i64)? == 10_000i64
+    assert resolve_limit_orders_catch_up_chunk_size(2_500i64)? == 2_500i64
+
+    // Staggered sync: lo at 99, mgr at 105 -> chunk 1 covers [100, 105] for lo only
+    let entries: [LimitOrdersSyncEntry] = [
+        LimitOrdersSyncEntry { emitter: lo, synced_block: .None },
+        LimitOrdersSyncEntry { emitter: mgr, synced_block: .Some(105i64) },
+    ]
+    let .Some(plan) = next_limit_orders_chunk_plan(entries, 100i64, 200i64, 50i64) else {
+        assert false
+    }
+    assert plan.chunk_start == 100i64
+    assert plan.chunk_end == 105i64
+    assert plan.active_emitters.len() == 1u64
+    assert plan.active_emitters[0u64] == lo
+}
+
+// ---------------------------------------------------------------------------
+// 2. ZeroSeedLaunch tests (`src/evm/zeroSeedLaunch.test.ts` + fixtures)
+// ---------------------------------------------------------------------------
+
+test "zero seed launch frozen 853b608 event topics match vectors" {
+    assert hex_word_64(zsl_launch_created_topic()) == "0x0a54c7540832cb23832d30bbf27c5597cfb779d070a1c253a7aee90571c2da4c"
+    assert hex_word_64(zsl_launch_swapped_topic()) == "0x3e58795f52a8e88efdec2da89ea3798175f8764145ccd7bf5e40633a7d571f6d"
+    assert hex_word_64(zsl_creator_fees_claimed_topic()) == "0xf0ffdfa84530baef2e9f8bbb160545a59bfef8da319fa27aa69e4f3c8f05a41d"
+    assert hex_word_64(zsl_periphery_owner_changed_topic()) == "0x478004cf03e8c3b648608ce0259ce479c813aa671a383230ee7763fe5da22391"
+    assert hex_word_64(zsl_periphery_fees_claimed_topic()) == "0x908c6b2c19765fe47aef218b4f71ea1a10a9e156d9d5c3500c3a298e01428805"
+    assert hex_word_64(zsl_token_transfer_topic()) == "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    assert hex_word_64(zsl_token_approval_topic()) == "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"
+}
+
+test "zero seed launch decodes all frozen receipt and LaunchCreated logs" {
+    let doc = provide { std.sys.Host } { read_json_fixture(ZSL_EVENTS_REL)? }
+    let local_ext = must_addr("0x5100000000000000000000000000000000000000")?
+    let local_periph = must_addr("0xF62849F9A0B5Bf2913b396098F7c7019b51A820a")?
+    let pin = ZeroSeedLaunchPin {
+        chain_id: 31337i64,
+        address: local_ext,
+        runtime_codehash: ZERO_SEED_LAUNCH_CODEHASH,
+        periphery: local_periph,
+        core: ZERO_SEED_LAUNCH_CORE_ADDRESS,
+        deployment_block: 2i64,
+        local: true,
+        source: "fixture",
+    }
+
+    // Both LaunchCreated examples (empty logo and https://example.invalid/logo.svg)
+    let created_arr = j_list(doc.get("LaunchCreated")?)
+    assert created_arr.len() == 2u64
+    for i in 0u64..created_arr.len() {
+        let item = created_arr[i]
+        let expected_logo = j_str_req(item.get("logo")?)
+        let topics_json = j_list(item.get("topics")?)
+        let topics: Vec<uint.U256> = []
+        for ti in 0u64..topics_json.len() {
+            topics.push(parse_hex_u256_exact_32(j_str_req(topics_json[ti]), "topic")?)
+        }
+        let data = parse_hex_bytes_strict(j_str_req(item.get("data")?), "data")?
+        let lg = pkg_types.StreamEvmLog {
+            address: local_ext,
+            topics: move topics,
+            data: move data,
+            transaction_hash: uint.U256.ONE,
+            transaction_index: 0i32,
+            log_index: i.to_i32(),
+            filter_ids: [1u32],
+        }
+        let ev = decode_launch_created_log(lg)?
+        assert launch_created_problems(local_ext, ev).is_empty()
+        let row = launch_created_row(ev, ZERO_SEED_LAUNCH_CORE_ADDRESS)?
+        assert row.name == .Some("Zero Seed")
+        assert row.symbol == .Some("ZERO")
+        assert row.logo_url == .Some(expected_logo)
+        assert row.ask_tick == -13815500i32
+        assert row.upper_tick == -9210300i32
+        assert row.tick_spacing == 17990i32
+        assert row.aligned_ask_tick == -13798330i32
+        assert row.aligned_upper_tick == -9210880i32
+        assert row.requested_supply == uint.U256.parse_dec("1000000000000000000000000000")?
+        assert row.decay_rate_x32 == uint.U256.from_u64(68913100933u64)
+        assert row.quote_token.is_zero()
+
+        // Wrong emitter rejected
+        let bad_ext_problems = launch_created_problems(abi.Address20.with_last_byte(1u8), ev)
+        assert !bad_ext_problems.is_empty()
+        // Wrong tick spacing rejected
+        let bad_ev = DecodedLaunchCreated {
+            pool_id: ev.pool_id,
+            token: ev.token,
+            controller: ev.controller,
+            pool_token0: ev.pool_token0,
+            pool_token1: ev.pool_token1,
+            pool_config: ev.pool_config.wrapping_add(uint.U256.ONE),
+            position_id: ev.position_id,
+            liquidity: ev.liquidity,
+            name_word: ev.name_word,
+            symbol_word: ev.symbol_word,
+            requested_supply: ev.requested_supply,
+            quote_token: ev.quote_token,
+            ask_tick: ev.ask_tick,
+            upper_tick: ev.upper_tick,
+            trading_start: ev.trading_start,
+            decay_rate_x32: ev.decay_rate_x32,
+            initial_fee: ev.initial_fee,
+            final_fee: ev.final_fee,
+            salt: ev.salt,
+            logo_url_bytes: ev.logo_url_bytes.clone(),
+        }
+        assert !launch_created_problems(local_ext, bad_ev).is_empty()
+    }
+
+    // All 11 receipt logs decode cleanly via `process_zero_seed_launch_log`
+    let receipt_arr = j_list(doc.get("receipt")?)
+    assert receipt_arr.len() == 11u64
+    let seen_kinds: Vec<u32> = []
+    for i in 0u64..receipt_arr.len() {
+        let item = receipt_arr[i]
+        let emitter = must_addr(j_str_req(item.get("emitter")?))?
+        let topics_json = j_list(item.get("topics")?)
+        let topics: Vec<uint.U256> = []
+        for ti in 0u64..topics_json.len() {
+            topics.push(parse_hex_u256_exact_32(j_str_req(topics_json[ti]), "topic")?)
+        }
+        let data = parse_hex_bytes_strict(j_str_req(item.get("data")?), "data")?
+        let lg = pkg_types.StreamEvmLog {
+            address: emitter,
+            topics: move topics,
+            data: move data,
+            transaction_hash: uint.U256.ONE,
+            transaction_index: 0i32,
+            log_index: i.to_i32(),
+            filter_ids: [1u32],
+        }
+        let .Some(op) = process_zero_seed_launch_log(
+            pin,
+            ZERO_SEED_LAUNCH_CORE_ADDRESS,
+            test_key(10i64, 0i32, i.to_i32(), emitter),
+            lg,
+        )? else {
+            assert false
+        }
+        let kind_id: u32 = match op {
+            .ZeroSeedLaunchCreated { .. } => 1u32,
+            .ZeroSeedLaunchSwapped { .. } => 2u32,
+            .ZeroSeedLaunchFeesClaimed { .. } => 3u32,
+            .ZeroSeedLaunchOwnerChanged { .. } => 4u32,
+            .ZeroSeedLaunchFeesPaid { .. } => 5u32,
+            .ZeroSeedLaunchTokenEvent { data, .. } => match data.kind {
+                .Transfer => 6u32,
+                .Approval => 7u32,
+            },
+            _ => 0u32,
+        }
+        assert kind_id != 0u32
+        seen_kinds.push(kind_id)
+    }
+    // Exact receipt order: Transfer, Transfer, LaunchCreated, LaunchOwnerChanged, Approval,
+    // LaunchSwapped, Transfer, CreatorFeesClaimed, Transfer, LaunchFeesClaimed, LaunchOwnerChanged
+    let expected_kinds: [u32; 11] = [6u32, 6u32, 1u32, 4u32, 7u32, 2u32, 6u32, 3u32, 6u32, 5u32, 4u32]
+    for i in 0u64..11u64 {
+        assert seen_kinds[i] == expected_kinds[i]
+    }
+}
+
+test "zero seed launch align range reproduces 56 installation vectors and packed strings" {
+    let doc = provide { std.sys.Host } { read_json_fixture(ZSL_INSTALL_REL)? }
+    let rows = j_list(doc.get("vectors")?)
+    assert rows.len() == 64u64
+    let installed_count: u64 = 0u64
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let ts_opt: Option<std.json.Value> = try { .Some(r.get("tickSpacing")?) } catch { _e => .None }
+        if ts_opt is .Some(ts_v) {
+            installed_count += 1u64
+            let ask = j_i32_req(r.get("askTick")?)?
+            let upper = j_i32_req(r.get("upperTick")?)?
+            let aligned = align_launch_range(ask, upper)
+            assert aligned.tick_spacing == j_i32_req(ts_v)?
+            assert aligned.aligned_ask_tick == j_i32_req(r.get("alignedAskTick")?)?
+            assert aligned.aligned_upper_tick == j_i32_req(r.get("alignedUpperTick")?)?
+        }
+    }
+    assert installed_count == 56u64
+
+    // Signed rounding, not truncation toward zero
+    let signed_case = align_launch_range(-5000001i32, 4999999i32)
+    assert signed_case.tick_spacing == 39063i32
+    assert signed_case.aligned_ask_tick == -4961001i32
+    assert signed_case.aligned_upper_tick == 4961001i32
+
+    // Packed strings
+    let zero_word = uint.U256.parse_hex("0x045a45524f000000000000000000000000000000000000000000000000000000")?
+    let .Some(zb) = unpack_launch_string(zero_word) else { assert false }
+    assert storable_text(zb.view_of()) == .Some("ZERO")
+    assert unpack_launch_string(uint.U256.ZERO) is .None
+    assert unpack_launch_string(uint.U256.parse_hex("0x2041414141414141414141414141414141414141414141414141414141414141")?) is .None
+    assert unpack_launch_string(uint.U256.parse_hex("0x0141000000000000000000000000000000000000000000000000000000000001")?) is .None
+    let bad_utf8 = unpack_launch_string(uint.U256.parse_hex("0x025aff0000000000000000000000000000000000000000000000000000000000")?)
+    match bad_utf8 { .Some(bs) => assert storable_text(bs.view_of()) is .None, .None => assert false }
+    let has_nul = unpack_launch_string(uint.U256.parse_hex("0x025a000000000000000000000000000000000000000000000000000000000000")?)
+    match has_nul { .Some(bs) => assert storable_text(bs.view_of()) is .None, .None => assert false }
+}
+
+test "zero seed launch pins and resolver guards" {
+    let pins = zero_seed_launch_pins()
+    assert pins.len() == 14u64
+    assert pins[9u64].chain_id == 4663i64
+    assert pins[9u64].deployment_block == 106_030_313i64
+    assert pins[10u64].chain_id == 8453i64
+    assert pins[10u64].deployment_block == 66_928_056i64
+
+    let base_res = resolve_zero_seed_launch_pin(ZeroSeedLaunchEnv {
+        chain_id: .Some(8453i64),
+        address: .Some(ZERO_SEED_LAUNCH_EXTENSION_ADDRESS),
+        runtime_codehash: .Some(ZERO_SEED_LAUNCH_CODEHASH),
+        core_address: .Some(ZERO_SEED_LAUNCH_CORE_ADDRESS),
+        production: true,
+        pins: .None,
+    })?
+    assert base_res.pin is .Some(_)
+    assert base_res.warnings.is_empty()
+
+    // Invalid empty/zero codehash refused
+    assert (try resolve_zero_seed_launch_pin(ZeroSeedLaunchEnv {
+        chain_id: .Some(1i64),
+        address: .Some(ZERO_SEED_LAUNCH_EXTENSION_ADDRESS),
+        runtime_codehash: .Some(uint.U256.ZERO),
+        core_address: .Some(ZERO_SEED_LAUNCH_CORE_ADDRESS),
+        production: false,
+        pins: .None,
+    })).is_err()
+    assert (try resolve_zero_seed_launch_pin(ZeroSeedLaunchEnv {
+        chain_id: .Some(1i64),
+        address: .Some(ZERO_SEED_LAUNCH_EXTENSION_ADDRESS),
+        runtime_codehash: .Some(EMPTY_RUNTIME_CODEHASH),
+        core_address: .Some(ZERO_SEED_LAUNCH_CORE_ADDRESS),
+        production: false,
+        pins: .None,
+    })).is_err()
+
+    // Unpinned chain returns None with warning
+    let unpinned = resolve_zero_seed_launch_pin(ZeroSeedLaunchEnv {
+        chain_id: .Some(31337i64),
+        address: .Some(ZERO_SEED_LAUNCH_EXTENSION_ADDRESS),
+        runtime_codehash: .Some(ZERO_SEED_LAUNCH_CODEHASH),
+        core_address: .Some(ZERO_SEED_LAUNCH_CORE_ADDRESS),
+        production: false,
+        pins: .None,
+    })?
+    assert unpinned.pin is .None
+    assert unpinned.warnings.len() == 1u64
+
+    // Local pin allowed in dev, refused in prod
+    let local_pin = ZeroSeedLaunchPin {
+        chain_id: 31337i64,
+        address: must_addr("0x51c4Ad945fBeF67859d92F1690cBf86df12e3B7c")?,
+        runtime_codehash: ZERO_SEED_LAUNCH_CODEHASH,
+        periphery: must_addr("0x6963dE1652c96Fb0EaEAF5167dE3c89E187284f2")?,
+        core: ZERO_SEED_LAUNCH_CORE_ADDRESS,
+        deployment_block: 2i64,
+        local: true,
+        source: "test",
+    }
+    let dev_ok = resolve_zero_seed_launch_pin(ZeroSeedLaunchEnv {
+        chain_id: .Some(31337i64),
+        address: .Some(local_pin.address),
+        runtime_codehash: .Some(local_pin.runtime_codehash),
+        core_address: .Some(local_pin.core),
+        production: false,
+        pins: .Some([local_pin.clone()]),
+    })?
+    assert dev_ok.pin is .Some(_)
+    assert (try resolve_zero_seed_launch_pin(ZeroSeedLaunchEnv {
+        chain_id: .Some(31337i64),
+        address: .Some(local_pin.address),
+        runtime_codehash: .Some(local_pin.runtime_codehash),
+        core_address: .Some(local_pin.core),
+        production: true,
+        pins: .Some([local_pin.clone()]),
+    })).is_err()
+
+    let filters = zero_seed_launch_filters(ZERO_SEED_LAUNCH_CORE_ADDRESS, [local_pin])?
+    assert filters.len() == 7u64
+    assert filters[5u64].discovered_by is .Some(_)
+    assert filters[6u64].discovered_by is .Some(_)
+}
+
+// ---------------------------------------------------------------------------
+// 3. MEVCapture v2.1 tests (`tests/evm/mevCaptureV21.test.ts` + fixtures)
+// ---------------------------------------------------------------------------
+
+test "mev capture v21 anchor vectors round trip strictly" {
+    let doc = provide { std.sys.Host } { read_json_fixture(MEV_ANCHORS_REL)? }
+    let rows = j_list(doc.get("anchorUpdates")?)
+    assert rows.len() > 0u64
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        let s_in = r.get("stateIn")?
+        let s_exp = r.get("expected")?
+        let pair: [std.json.Value; 2] = [s_in, s_exp]
+        for j in 0u64..2u64 {
+            let s = pair[j]
+            let a = pkg_types.MevCaptureV21AnchorData {
+                last_update_time: j_i64_req(s.get("lastUpdateTime")?)?,
+                l_ref_time: j_i64_req(s.get("lRefTime")?)?,
+                last_pos_time: j_i64_req(s.get("lastPosTime")?)?,
+                l_ref_bits: j_i32_req(s.get("lRefBits")?)?,
+                snap_bits: j_i32_req(s.get("snapBits")?)?,
+                l_ref_raise_time: j_i64_req(s.get("lRefRaiseTime")?)?,
+                anchor_x16: j_i64_req(s.get("anchorX16")?)?,
+            }
+            let enc = encode_mev_capture_v21_anchor(a)
+            let dec = decode_mev_capture_v21_anchor(enc.view_of())?
+            assert dec == a
+        }
+    }
+}
+
+test "mev capture v21 config validation gate failed and address collision" {
+    let cfg = pkg_types.MevCaptureV21ConfigData {
+        half_life: 120i32,
+        slope_k: 4i32,
+        segment_exp: 0i32,
+        segment_width_multiplier: 1i32,
+        j_lin: 16i32,
+        max_fee: uint.U256.from_u64(32768u64 << 48u64),
+        clamp_ticks: 2500i32,
+        m_gate: 3i32,
+    }
+    let enc = encode_mev_capture_v21_config(cfg)
+    assert decode_mev_capture_v21_config(enc.view_of())? == cfg
+
+    // Reject segmentWidthMultiplier != 2^segmentExp
+    let bad_w = pkg_types.MevCaptureV21ConfigData {
+        half_life: 120i32, slope_k: 4i32, segment_exp: 0i32, segment_width_multiplier: 2i32,
+        j_lin: 16i32, max_fee: cfg.max_fee, clamp_ticks: 2500i32, m_gate: 3i32,
+    }
+    assert (try decode_mev_capture_v21_config(encode_mev_capture_v21_config(bad_w).view_of())).is_err()
+
+    // Reject maxFee > 1<<63 and maxFee == 0, allow exact 1<<63
+    let too_high = pkg_types.MevCaptureV21ConfigData {
+        half_life: 120i32, slope_k: 4i32, segment_exp: 0i32, segment_width_multiplier: 1i32,
+        j_lin: 16i32, max_fee: uint.U256.from_u64((1u64 << 63u64) + 1u64), clamp_ticks: 2500i32, m_gate: 3i32,
+    }
+    assert (try decode_mev_capture_v21_config(encode_mev_capture_v21_config(too_high).view_of())).is_err()
+    let zero_fee = pkg_types.MevCaptureV21ConfigData {
+        half_life: 120i32, slope_k: 4i32, segment_exp: 0i32, segment_width_multiplier: 1i32,
+        j_lin: 16i32, max_fee: uint.U256.ZERO, clamp_ticks: 2500i32, m_gate: 3i32,
+    }
+    assert (try decode_mev_capture_v21_config(encode_mev_capture_v21_config(zero_fee).view_of())).is_err()
+    let exact_limit = pkg_types.MevCaptureV21ConfigData {
+        half_life: 120i32, slope_k: 4i32, segment_exp: 0i32, segment_width_multiplier: 1i32,
+        j_lin: 16i32, max_fee: uint.U256.from_u64(1u64 << 63u64), clamp_ticks: 2500i32, m_gate: 3i32,
+    }
+    assert decode_mev_capture_v21_config(encode_mev_capture_v21_config(exact_limit).view_of())?.max_fee == uint.U256.from_u64(1u64 << 63u64)
+
+    // Reject dirty high byte in slopeK (word 1)
+    let dirty = enc.clone()
+    dirty[33u64] = 0xffu8
+    assert (try decode_mev_capture_v21_config(dirty.view_of())).is_err()
+
+    // AnchorGateFailed strict checks
+    let ext = must_addr("0x0000000000000000000000000000000000021000")?
+    let core = must_addr("0x00000000000000000000000000000000000c0e00")?
+    let other = must_addr("0x0000000000000000000000000000000000000bad")?
+    let pool_id = uint.U256.from_u64(42u64)
+    let gate_data: Vec<u8> = []
+    push_u64_word(mut gate_data, 7u64)
+    push_u64_word(mut gate_data, 12u64)
+    let gate_log = pkg_types.StreamEvmLog {
+        address: ext,
+        topics: [anchor_gate_failed_topic(), pool_id],
+        data: gate_data.clone(),
+        transaction_hash: uint.U256.ONE,
+        transaction_index: 0i32,
+        log_index: 0i32,
+        filter_ids: [1u32],
+    }
+    match decode_anchor_gate_failed_log(ext, core, test_key(1i64, 0i32, 0i32, ext), gate_log)? {
+        .MEVCaptureV21GateFailed { data, .. } => {
+            assert data.pool_id == pool_id
+            assert data.l_obs == 7i32
+            assert data.e_ref == 12i32
+        }
+        _ => assert false,
+    }
+    // Wrong emitter rejected
+    assert (try decode_anchor_gate_failed_log(other, core, test_key(1i64, 0i32, 0i32, ext), gate_log)).is_err()
+    // Dirty uint8 (256) rejected
+    let dirty_gate_data: Vec<u8> = []
+    push_u64_word(mut dirty_gate_data, 256u64)
+    push_u64_word(mut dirty_gate_data, 1u64)
+    let dirty_gate_log = pkg_types.StreamEvmLog {
+        address: ext,
+        topics: [anchor_gate_failed_topic(), pool_id],
+        data: move dirty_gate_data,
+        transaction_hash: uint.U256.ONE,
+        transaction_index: 0i32,
+        log_index: 0i32,
+        filter_ids: [1u32],
+    }
+    assert (try decode_anchor_gate_failed_log(ext, core, test_key(1i64, 0i32, 0i32, ext), dirty_gate_log)).is_err()
+
+    // Address collision check
+    assert load_mev_capture_v21_address(.None, [.Some(other)])? is .None
+    assert load_mev_capture_v21_address(.Some(ext), [.Some(other), .None])? == .Some(ext)
+    assert (try load_mev_capture_v21_address(.Some(ext), [.Some(ext)])).is_err()
+
+    // Calldata lengths
+    assert encode_get_config_call().len() == 4u64
+    assert encode_get_anchor_call(pool_id).len() == 36u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. UI Multiplier tests (`src/evm/uiMultiplier.test.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn make_word_result(v: uint.U256) -> UiMultiplierCallResult {
+    let rd: Vec<u8> = []
+    push_u256_word(mut rd, v)
+    UiMultiplierCallResult { success: true, return_data: move rd }
+}
+
+test "ui multiplier decode reading selection and classify" {
+    let e18 = uint.U256.parse_dec("1000000000000000000")?
+    let eight_e18 = uint.U256.parse_dec("8000000000000000000")?
+    let eff = uint.U256.from_u64(1795185000u64)
+    let reverted = UiMultiplierCallResult { success: false, return_data: [] }
+    let empty_ok = UiMultiplierCallResult { success: true, return_data: [] }
+    let two_words: Vec<u8> = []
+    push_u256_word(mut two_words, uint.U256.ONE)
+    push_u256_word(mut two_words, uint.U256.from_u64(2u64))
+
+    assert decode_ui_multiplier_uint256(make_word_result(eight_e18)) == .Some(eight_e18)
+    assert decode_ui_multiplier_uint256(reverted.clone()) is .None
+    assert decode_ui_multiplier_uint256(empty_ok) is .None
+    assert decode_ui_multiplier_uint256(UiMultiplierCallResult { success: true, return_data: move two_words }) is .None
+
+    let .Some(r1) = reading_from_results([make_word_result(eight_e18), make_word_result(eight_e18), make_word_result(eff)]) else {
+        assert false
+    }
+    assert r1.ui_multiplier == eight_e18
+    assert r1.new_ui_multiplier == .Some(eight_e18)
+    assert r1.effective_at == .Some(eff)
+    assert reading_from_results([reverted.clone(), reverted.clone(), reverted.clone()]) is .None
+    assert reading_from_results([make_word_result(uint.U256.ZERO), make_word_result(uint.U256.ZERO), make_word_result(uint.U256.ZERO)]) is .None
+    let .Some(r2) = reading_from_results([make_word_result(e18), reverted.clone(), reverted.clone()]) else {
+        assert false
+    }
+    assert r2.ui_multiplier == e18
+    assert r2.new_ui_multiplier is .None
+    assert r2.effective_at is .None
+
+    // select_tokens_to_read
+    let stored: Map<str, bool> = Map.new<str, bool>()
+    stored.insert("1", true)
+    let absent: Map<str, i64> = Map.new<str, i64>()
+    absent.insert("2", 8_000i64)
+    absent.insert("3", 0i64)
+    let toks: [uint.U256] = [
+        uint.U256.ZERO,
+        uint.U256.from_u64(1u64),
+        uint.U256.from_u64(2u64),
+        uint.U256.from_u64(3u64),
+        uint.U256.from_u64(4u64),
+        uint.U256.ONE.shl(160u64),
+    ]
+    let sel = select_tokens_to_read(toks, stored, absent, 10_000i64, 5_000i64)
+    assert sel.len() == 3u64
+    assert sel[0u64] == uint.U256.from_u64(1u64)
+    assert sel[1u64] == uint.U256.from_u64(3u64)
+    assert sel[2u64] == uint.U256.from_u64(4u64)
+
+    let sel_before = select_tokens_to_read([uint.U256.from_u64(2u64)], stored, absent, 12_999i64, 5_000i64)
+    assert sel_before.is_empty()
+    let sel_exact = select_tokens_to_read([uint.U256.from_u64(2u64)], stored, absent, 13_000i64, 5_000i64)
+    assert sel_exact.len() == 1u64
+
+    // Execution failure classification
+    assert is_execution_failure_code(-32003i64)
+    assert !is_execution_failure_code(-32005i64)
+    assert !is_execution_failure_code(429i64)
+
+    // Classify readings: present clears absent, absent removes stored, unreadable preserves stored
+    let c_stored: Map<str, bool> = Map.new<str, bool>()
+    c_stored.insert("10", true)
+    c_stored.insert("20", true)
+    c_stored.insert("30", true)
+    let c_absent: Map<str, i64> = Map.new<str, i64>()
+    c_absent.insert("10", 1i64)
+    let c_tokens: [uint.U256] = [
+        uint.U256.from_u64(10u64),
+        uint.U256.from_u64(20u64),
+        uint.U256.from_u64(30u64),
+    ]
+    let c_reads: [UiMultiplierRead] = [
+        .Present(r2),
+        .Absent,
+        .Unreadable,
+    ]
+    let cls = classify_multiplier_readings(1i64, c_tokens, c_reads, c_stored, mut c_absent, 50_000i64)
+    assert cls.present.len() == 1u64
+    assert cls.removed.len() == 1u64
+    assert cls.removed[0u64] == "20"
+    assert cls.unreadable == 1u64
+    assert !c_absent.contains("10")
+    assert c_absent.contains("20")
+    assert c_absent.contains("30")
+
+    // Multicall3 encode length sanity, aggregate3 decode round-trip & config loader
+    let mc_calldata = encode_multicall3_aggregate3([uint.U256.from_u64(0xb90au64)])?
+    assert mc_calldata.len() == 4u64 + 64u64 + 3u64 * 32u64 + 3u64 * 160u64
+
+    // Build an ABI-encoded aggregate3 return payload: [(true, word(8e18)), (false, empty)]
+    let mc_ret: Vec<u8> = []
+    push_u64_word(mut mc_ret, 32u64) // offset to array
+    push_u64_word(mut mc_ret, 2u64) // length = 2
+    push_u64_word(mut mc_ret, 64u64) // elem0 offset relative to body_start (after 2 offset words)
+    push_u64_word(mut mc_ret, 192u64) // elem1 offset relative to body_start (64 + 128)
+    // elem0 (128 bytes): success=true, bytes_offset=64, len=32, word(8e18)
+    push_bool_word(mut mc_ret, true)
+    push_u64_word(mut mc_ret, 64u64)
+    push_u64_word(mut mc_ret, 32u64)
+    push_u256_word(mut mc_ret, eight_e18)
+    // elem1 (96 bytes): success=false, bytes_offset=64, len=0
+    push_bool_word(mut mc_ret, false)
+    push_u64_word(mut mc_ret, 64u64)
+    push_u64_word(mut mc_ret, 0u64)
+    let mc_dec = decode_multicall3_aggregate3_result(mc_ret.view_of())?
+    assert mc_dec.len() == 2u64
+    assert mc_dec[0u64].success
+    assert decode_ui_multiplier_uint256(mc_dec[0u64].clone()) == .Some(eight_e18)
+    assert !mc_dec[1u64].success
+    assert mc_dec[1u64].return_data.is_empty()
+
+    let env = pkg_types.EnvMap.empty()
+    let .Some(def_cfg) = load_ui_multiplier_refresher_config(env)? else { assert false }
+    assert def_cfg.interval_ms == 300_000i64
+    assert def_cfg.absent_reprobe_ms == 86_400_000i64
+    assert def_cfg.multicall_address == DEFAULT_MULTICALL3_ADDRESS
+
+    env.set("UI_MULTIPLIER_REFRESH_INTERVAL_SECONDS", "0")
+    assert load_ui_multiplier_refresher_config(env)? is .None
+}
+
+priv fn make_http_json_response(status_line: str, body: str) -> str {
+    let r = "HTTP/1.1 "
+    r.push(status_line)
+    r.push("\r\nContent-Type: application/json\r\nContent-Length: ")
+    r.push_u64(body.len())
+    r.push("\r\nConnection: close\r\n\r\n")
+    r.push(body)
+    r
+}
+
+test "LimitOrders null block retry recovers from lagging RPC and fails closed on persistent null" {
+    let expected_hash = parse_hex_u256_exact_32(
+        "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "expected_hash",
+    )?
+    let other_hash = parse_hex_u256_exact_32(
+        "0x2222222222222222222222222222222222222222222222222222222222222222",
+        "other_hash",
+    )?
+
+    // 1. `check_canonical_block_header` NEVER treats `.None` or mismatched block number as non-canonical:
+    //    it MUST fail closed with `IndexerError.Rpc`!
+    let null_chk = try { check_canonical_block_header(.None, 100i64, expected_hash)? }
+    assert(null_chk is .Err(_))
+
+    let wrong_num_head = pkg_types.ChainHead {
+        number: 99i64,
+        hash_hex: hex_word_64(expected_hash),
+        hash: expected_hash,
+        timestamp_ms: 1_700_000_000_000i64,
+        base_fee_per_gas: .None,
+    }
+    let wrong_num_chk = try { check_canonical_block_header(.Some(wrong_num_head), 100i64, expected_hash)? }
+    assert(wrong_num_chk is .Err(_))
+
+    // Matching number + matching hash -> canonical (`true`)
+    let canon_head = pkg_types.ChainHead {
+        number: 100i64,
+        hash_hex: hex_word_64(expected_hash),
+        hash: expected_hash,
+        timestamp_ms: 1_700_000_000_000i64,
+        base_fee_per_gas: .None,
+    }
+    assert(check_canonical_block_header(.Some(canon_head), 100i64, expected_hash)?)
+
+    // Matching number + different hash -> genuinely non-canonical (`false`)
+    let reorg_head = pkg_types.ChainHead {
+        number: 100i64,
+        hash_hex: hex_word_64(other_hash),
+        hash: other_hash,
+        timestamp_ms: 1_700_000_000_000i64,
+        base_fee_per_gas: .None,
+    }
+    assert(!check_canonical_block_header(.Some(reorg_head), 100i64, expected_hash)?)
+
+    // 2. End-to-end HTTP test: null-then-valid succeeds; persistent-null fails closed; HTTP 429 retries!
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lo = std.sys.Ipv4Addr.from_bits(0x7f000001u32)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(lo, 0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let rpc_url = "http://127.0.0.1:${port}"
+
+        let null_resp = make_http_json_response("200 OK", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}")
+        let valid_resp = make_http_json_response(
+            "200 OK",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0x64\",\"hash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"timestamp\":\"0x6553f100\"}}",
+        )
+        let rate_limit_resp = make_http_json_response("429 Too Many Requests", "{\"error\":\"rate limited\"}")
+        let call_ok_resp = make_http_json_response("200 OK", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0xabcd\"}")
+
+        scope {
+            let server = fork {
+                // Serve 8 sequential HTTP requests:
+                // [0, 1] -> null, [2] -> valid block 100 (null-then-valid test)
+                // [3, 4, 5] -> null (persistent-null failure test with max_retries=2)
+                // [6] -> HTTP 429, [7] -> valid eth_call result (transient 429 retry test)
+                for req_idx in 0u64..8u64 {
+                    let acc = try { std.sys.Net.accept(listener)? }
+                    if move acc is .Ok(client_in) {
+                        let client = move client_in
+                        let rx = std.bytes.Bytes.with_capacity(1024u64)
+                        let _ = try std.sys.Net.recv_upto(client, mut rx, 1024u64)
+                        let reply = if req_idx == 2u64 {
+                            valid_resp.clone()
+                        } else if req_idx == 6u64 {
+                            rate_limit_resp.clone()
+                        } else if req_idx == 7u64 {
+                            call_ok_resp.clone()
+                        } else {
+                            null_resp.clone()
+                        }
+                        let reply_bytes = std.bytes.of_str(reply)
+                        let _ = try std.sys.Net.send(client, reply_bytes.view_of())
+                        std.sys.Net.close_quiet(move client)
+                    }
+                }
+            }
+
+            let http_cfg = pkg_types.default_http_fetch_config()
+            let client_chk = provide { http.DnsLookup, http.ClientFetch(http_cfg) } {
+                try {
+                    // Case A: 2 nulls followed by valid block 0x64 recovers cleanly!
+                    let recovered = rpc_fetch_block_by_number_with_retry(rpc_url, 100i64, 5u64, 10u64)?
+                    assert(recovered.number == 100i64)
+                    assert(recovered.hash == expected_hash)
+
+                    // Case B: persistent null after `max_retries=2` fails closed (never skips events)!
+                    let persistent_null = try { rpc_fetch_block_by_number_with_retry(rpc_url, 100i64, 2u64, 10u64)? }
+                    assert(persistent_null is .Err(_))
+
+                    // Case C: transient HTTP 429 in `json_rpc_post` retries with backoff and succeeds!
+                    let retried_val = json_rpc_post(rpc_url, "eth_call", "[]")?
+                    assert(json_as_str(retried_val) == .Some("0xabcd"))
+                }
+            }
+
+            let _ = std.tasks.Task.join_ok<()>(move server)
+            client_chk?
+        }
+    }
+}

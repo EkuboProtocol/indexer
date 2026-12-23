@@ -1,0 +1,584 @@
+/// Token UI multiplier refresher (`erc20_tokens_ui_multipliers`) via Multicall3 `aggregate3`.
+/// Exact port of `src/evm/uiMultiplier.ts`.
+namespace pkg_evm_addons
+
+pub const DEFAULT_MULTICALL3_ADDRESS: abi.Address20 = abi.Address20 {
+    bytes: [
+        0xcau8, 0x11u8, 0xbdu8, 0xe0u8, 0x59u8, 0x77u8, 0xb3u8, 0x63u8, 0x11u8, 0x67u8,
+        0x02u8, 0x88u8, 0x62u8, 0xbeu8, 0x2au8, 0x17u8, 0x39u8, 0x76u8, 0xcau8, 0x11u8,
+    ]
+}
+
+// MAX_ADDRESS = (1 << 160) - 1
+pub const MAX_EVM_ADDRESS_U256: uint.U256 = uint.U256.from_limbs([
+    0xffffffffffffffffu64,
+    0xffffffffffffffffu64,
+    0x00000000ffffffffu64,
+    0x0000000000000000u64,
+])
+
+pub const DEFAULT_UI_MULTIPLIER_TOKENS_PER_CALL: u64 = 150u64
+
+@derive(Copy, Eq, Show)
+pub struct UiMultiplierConfig {
+    pub interval_ms: i64
+    pub absent_reprobe_ms: i64
+    pub multicall_address: abi.Address20
+}
+
+@derive(Copy, Eq, Show)
+pub struct UiMultiplierReading {
+    pub ui_multiplier: uint.U256
+    pub new_ui_multiplier: Option<uint.U256> = .None
+    pub effective_at: Option<uint.U256> = .None
+}
+
+@derive(Eq, Show)
+pub struct UiMultiplierCallResult {
+    pub success: bool
+    pub return_data: Vec<u8>
+}
+
+/// Three-state per-token read result mirroring `UiMultiplierReading | null | undefined`.
+@derive(Copy, Eq, Show)
+pub enum UiMultiplierRead {
+    Present(UiMultiplierReading)
+    Absent
+    Unreadable
+}
+
+@derive(Copy, Eq, Show)
+pub struct UiMultiplierRefreshSummary {
+    pub tokens: u64
+    pub read: u64
+    pub with_multiplier: u64
+    pub removed: u64
+    pub unreadable: u64
+}
+
+@derive(Eq, Show)
+pub struct StoredMultiplierRow {
+    pub chain_id: i64
+    pub token_address: uint.U256
+    pub ui_multiplier: uint.U256
+    pub new_ui_multiplier: Option<uint.U256>
+    pub effective_at: Option<uint.U256>
+}
+
+@derive(Eq, Show)
+pub struct ClassifiedMultiplierReadings {
+    pub present: Vec<StoredMultiplierRow>
+    pub removed: Vec<str>
+    pub unreadable: u64
+}
+
+pub fn load_ui_multiplier_refresher_config(
+    env: pkg_types.EnvMap,
+) -> Option<UiMultiplierConfig> fails { pkg_types.IndexerError } {
+    let interval_seconds = pkg_types.env_non_negative_i64(
+        env,
+        "UI_MULTIPLIER_REFRESH_INTERVAL_SECONDS",
+        300i64,
+    )?
+    if interval_seconds == 0i64 {
+        return .None
+    }
+    let absent_reprobe_seconds = pkg_types.env_non_negative_i64(
+        env,
+        "UI_MULTIPLIER_ABSENT_REPROBE_SECONDS",
+        86_400i64,
+    )?
+    let multicall_address = match pkg_types.load_optional_evm_address(env, "MULTICALL3_ADDRESS")? {
+        .Some(a) => a,
+        .None => DEFAULT_MULTICALL3_ADDRESS,
+    }
+    .Some(UiMultiplierConfig {
+        interval_ms: interval_seconds * 1_000i64,
+        absent_reprobe_ms: absent_reprobe_seconds * 1_000i64,
+        multicall_address,
+    })
+}
+
+pub fn ui_multiplier_selectors() -> [[u8; 4]; 3] {
+    [
+        function_selector("uiMultiplier()"),
+        function_selector("newUIMultiplier()"),
+        function_selector("effectiveAt()"),
+    ]
+}
+
+/// Decodes a single 32-byte `uint256` return word, or `.None` on revert / wrong length.
+pub fn decode_ui_multiplier_uint256(result: UiMultiplierCallResult) -> Option<uint.U256> {
+    if !result.success || result.return_data.len() != 32u64 {
+        return .None
+    }
+    try {
+        .Some(read_u256_be(result.return_data.view_of(), 0u64, "uint256")?)
+    } catch {
+        _e => .None,
+    }
+}
+
+/// Converts `[uiMultiplier(), newUIMultiplier(), effectiveAt()]` results to a reading.
+/// Zero `uiMultiplier()` is treated as absent (`.None`).
+pub fn reading_from_results(results: [UiMultiplierCallResult]) -> Option<UiMultiplierReading> {
+    if results.len() < 3u64 {
+        return .None
+    }
+    let .Some(ui_mult) = decode_ui_multiplier_uint256(results[0u64]) else {
+        return .None
+    }
+    if ui_mult.is_zero() {
+        return .None
+    }
+    .Some(UiMultiplierReading {
+        ui_multiplier: ui_mult,
+        new_ui_multiplier: decode_ui_multiplier_uint256(results[1u64]),
+        effective_at: decode_ui_multiplier_uint256(results[2u64]),
+    })
+}
+
+/// True when a JSON-RPC error code represents a node execution failure (not a rate limit).
+pub fn is_execution_failure_code(code: i64) -> bool {
+    code != -32005i64 && code != 429i64
+}
+
+pub fn is_execution_failure_outcome(outcome: RpcPostOutcome) -> bool {
+    match outcome {
+        .RpcError { code, .. } => is_execution_failure_code(code),
+        _ => false,
+    }
+}
+
+/// Encodes Multicall3 `aggregate3((address target, bool allowFailure, bytes callData)[])`
+/// with 3 calls (`uiMultiplier()`, `newUIMultiplier()`, `effectiveAt()`) per token.
+pub fn encode_multicall3_aggregate3(tokens: [uint.U256]) -> Vec<u8> fails { pkg_types.IndexerError } {
+    let sel = function_selector("aggregate3((address,bool,bytes)[])")
+    let sels = ui_multiplier_selectors()
+    let num_calls = tokens.len() * 3u64
+    let out: Vec<u8> = Vec.with_capacity(4u64 + 64u64 + num_calls * 192u64)
+    out.push(sel[0u64])
+    out.push(sel[1u64])
+    out.push(sel[2u64])
+    out.push(sel[3u64])
+    // Offset to array = 32
+    push_u64_word(mut out, 32u64)
+    // Array length
+    push_u64_word(mut out, num_calls)
+    // Offset table: each Call3 element encodes in 160 bytes (target, allowFailure, offset=96, len=4, padded_4=32)
+    let table_bytes = num_calls * 32u64
+    for i in 0u64..num_calls {
+        push_u64_word(mut out, table_bytes + i * 160u64)
+    }
+    for ti in 0u64..tokens.len() {
+        let addr = try { abi.Address20.from_u256(tokens[ti])? } catch {
+            std.Overflow { .. } => fail pkg_types.IndexerError.Validation("Token value exceeds 160-bit address"),
+        }
+        for si in 0u64..3u64 {
+            push_address_word(mut out, addr)
+            push_bool_word(mut out, true)
+            push_u64_word(mut out, 96u64)
+            push_u64_word(mut out, 4u64)
+            out.push(sels[si][0u64])
+            out.push(sels[si][1u64])
+            out.push(sels[si][2u64])
+            out.push(sels[si][3u64])
+            for _ in 0u64..28u64 {
+                out.push(0u8)
+            }
+        }
+    }
+    out
+}
+
+/// Strictly decodes Multicall3 `aggregate3` return value `(bool success, bytes returnData)[]`.
+pub fn decode_multicall3_aggregate3_result(
+    data: [u8],
+) -> Vec<UiMultiplierCallResult> fails { pkg_types.IndexerError } {
+    if data.len() < 64u64 {
+        fail pkg_types.IndexerError.Decode("Multicall3 aggregate3 result too short: ${data.len()} bytes")
+    }
+    let arr_offset_w = read_u256_be(data, 0u64, "aggregate3 offset")?
+    let arr_offset = try { arr_offset_w.to_u64_checked()? } catch {
+        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("Multicall3 offset overflow"),
+    }
+    if arr_offset != 32u64 {
+        fail pkg_types.IndexerError.Decode("Multicall3 non-canonical array offset: ${arr_offset}")
+    }
+    let count_w = read_u256_be(data, arr_offset, "aggregate3 length")?
+    let count = try { count_w.to_u64_checked()? } catch {
+        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("Multicall3 length overflow"),
+    }
+    let body_start = arr_offset + 32u64
+    if data.len() < body_start + count * 32u64 {
+        fail pkg_types.IndexerError.Decode("Multicall3 result truncated in offset table")
+    }
+    let out: Vec<UiMultiplierCallResult> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let elem_rel_w = read_u256_be(data, body_start + i * 32u64, "aggregate3 elem offset")?
+        let elem_rel = try { elem_rel_w.to_u64_checked()? } catch {
+            std.Overflow { .. } => fail pkg_types.IndexerError.Decode("Multicall3 element offset overflow"),
+        }
+        let elem_abs = body_start + elem_rel
+        if elem_abs > data.len() || data.len() - elem_abs < 64u64 {
+            fail pkg_types.IndexerError.Decode("Multicall3 element ${i} truncated")
+        }
+        let success = read_bool_word_strict(data, elem_abs, "aggregate3.success")?
+        let bytes_rel_w = read_u256_be(data, elem_abs + 32u64, "aggregate3.returnData offset")?
+        let bytes_rel = try { bytes_rel_w.to_u64_checked()? } catch {
+            std.Overflow { .. } => fail pkg_types.IndexerError.Decode("Multicall3 returnData offset overflow"),
+        }
+        let bytes_abs = elem_abs + bytes_rel
+        if bytes_abs > data.len() || data.len() - bytes_abs < 32u64 {
+            fail pkg_types.IndexerError.Decode("Multicall3 returnData length truncated")
+        }
+        let len_w = read_u256_be(data, bytes_abs, "aggregate3.returnData length")?
+        let len = try { len_w.to_u64_checked()? } catch {
+            std.Overflow { .. } => fail pkg_types.IndexerError.Decode("Multicall3 returnData length overflow"),
+        }
+        let payload_start = bytes_abs + 32u64
+        if payload_start > data.len() || data.len() - payload_start < len {
+            fail pkg_types.IndexerError.Decode("Multicall3 returnData payload truncated")
+        }
+        let rd: Vec<u8> = Vec.with_capacity(len)
+        for j in 0u64..len {
+            rd.push(data[payload_start + j])
+        }
+        out.push(UiMultiplierCallResult { success, return_data: move rd })
+    }
+    out
+}
+
+pub fn select_tokens_to_read(
+    tokens: [uint.U256],
+    stored: Map<str, bool>,
+    absent_probed_at: Map<str, i64>,
+    now_ms: i64,
+    absent_reprobe_ms: i64,
+) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = []
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        if tok.is_zero() || tok.gt(MAX_EVM_ADDRESS_U256) {
+            continue
+        }
+        let key = std.text.show(tok)
+        if stored.contains(key) {
+            out.push(tok)
+            continue
+        }
+        match absent_probed_at.get_view(key) {
+            .None => out.push(tok),
+            .Some(probed_at) => {
+                if now_ms - probed_at >= absent_reprobe_ms {
+                    out.push(tok)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn classify_multiplier_readings(
+    chain_id: i64,
+    tokens: [uint.U256],
+    readings: [UiMultiplierRead],
+    stored: Map<str, bool>,
+    mut absent_probed_at: Map<str, i64>,
+    now_ms: i64,
+) -> ClassifiedMultiplierReadings {
+    let present: Vec<StoredMultiplierRow> = []
+    let removed: Vec<str> = []
+    let unreadable: u64 = 0u64
+    let count = std.num.min<u64>(tokens.len(), readings.len())
+    for i in 0u64..count {
+        let tok = tokens[i]
+        let key = std.text.show(tok)
+        match readings[i] {
+            .Present(r) => {
+                let _ = absent_probed_at.remove(key)
+                present.push(StoredMultiplierRow {
+                    chain_id,
+                    token_address: tok,
+                    ui_multiplier: r.ui_multiplier,
+                    new_ui_multiplier: r.new_ui_multiplier,
+                    effective_at: r.effective_at,
+                })
+            }
+            .Absent => {
+                absent_probed_at.insert(key.clone(), now_ms)
+                if stored.contains(key) {
+                    removed.push(key)
+                }
+            }
+            .Unreadable => {
+                absent_probed_at.insert(key, now_ms)
+                unreadable += 1u64
+            }
+        }
+    }
+    ClassifiedMultiplierReadings {
+        present: move present,
+        removed: move removed,
+        unreadable,
+    }
+}
+
+priv fn aggregate3_via_rpc(
+    rpc_url: str,
+    multicall_address: abi.Address20,
+    tokens: [uint.U256],
+) -> Vec<(uint.U256, UiMultiplierRead)> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let calldata = encode_multicall3_aggregate3(tokens)?
+    let to_hex = multicall_address.to_hex_lower()
+    let data_hex = abi.encode_hex_prefixed(calldata.view_of())
+    let params = "[{\"to\":\"${to_hex}\",\"data\":\"${data_hex}\"},\"latest\"]"
+    let outcome = json_rpc_post_outcome(rpc_url, "eth_call", params)
+    let raw_bytes = match outcome {
+        .OkResult(val) => {
+            match json_as_str(val) {
+                .Some(hex_str) => parse_hex_bytes_strict(hex_str, "Multicall3 eth_call result")?,
+                .None => fail pkg_types.IndexerError.Rpc("Multicall3 eth_call returned non-string"),
+            }
+        }
+        .RpcError { code, message } => {
+            if is_execution_failure_code(code) {
+                fail pkg_types.IndexerError.Decode("EXEC_FAIL:[${code}] ${message}")
+            }
+            fail pkg_types.IndexerError.Rpc("[${code}] ${message}")
+        }
+        .TransportError(msg) => {
+            fail pkg_types.IndexerError.Rpc(msg)
+        }
+    }
+    let call_results = decode_multicall3_aggregate3_result(raw_bytes.view_of())?
+    let expected = tokens.len() * 3u64
+    if call_results.len() != expected {
+        fail pkg_types.IndexerError.Decode(
+            "Multicall3 returned ${call_results.len()} results for ${expected} calls"
+        )
+    }
+    let out: Vec<(uint.U256, UiMultiplierRead)> = Vec.with_capacity(tokens.len())
+    for i in 0u64..tokens.len() {
+        let base = i * 3u64
+        let trio: [UiMultiplierCallResult] = [
+            call_results[base].clone(),
+            call_results[base + 1u64].clone(),
+            call_results[base + 2u64].clone(),
+        ]
+        let rd: UiMultiplierRead = match reading_from_results(trio) {
+            .Some(r) => .Present(r),
+            .None => .Absent,
+        }
+        out.push((tokens[i], rd))
+    }
+    out
+}
+
+priv fn read_splitting_via_rpc(
+    rpc_url: str,
+    multicall_address: abi.Address20,
+    tokens: [uint.U256],
+    cancel: Option<std.tasks.CancelToken>,
+) -> Vec<(uint.U256, UiMultiplierRead)> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    if cancel is .Some(ct) {
+        if ct.is_cancelled() {
+            fail pkg_types.IndexerError.Timeout("UI multiplier refresh cancelled")
+        }
+    }
+    let attempt = try aggregate3_via_rpc(rpc_url, multicall_address, tokens)
+    match attempt {
+        .Ok(rows) => rows,
+        .Err(err) => {
+            let is_exec = match err {
+                .Decode(msg) => msg.starts_with("EXEC_FAIL:"),
+                _ => false,
+            }
+            if !is_exec {
+                fail err
+            }
+            if tokens.len() == 1u64 {
+                return [(tokens[0u64], .Unreadable)]
+            }
+            let half = (tokens.len() + 1u64) / 2u64
+            let left_tokens: Vec<uint.U256> = Vec.with_capacity(half)
+            for i in 0u64..half { left_tokens.push(tokens[i]) }
+            let right_tokens: Vec<uint.U256> = Vec.with_capacity(tokens.len() - half)
+            for i in half..tokens.len() { right_tokens.push(tokens[i]) }
+            let left = read_splitting_via_rpc(rpc_url, multicall_address, left_tokens.view_of(), cancel)?
+            let right = read_splitting_via_rpc(rpc_url, multicall_address, right_tokens.view_of(), cancel)?
+            for i in 0u64..right.len() {
+                left.push(right[i])
+            }
+            left
+        }
+    }
+}
+
+pub fn read_ui_multipliers_cancellable(
+    rpc_url: str,
+    multicall_address: abi.Address20,
+    tokens: [uint.U256],
+    tokens_per_call: u64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Vec<UiMultiplierRead> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let chunk_size = if tokens_per_call == 0u64 { DEFAULT_UI_MULTIPLIER_TOKENS_PER_CALL } else { tokens_per_call }
+    let out: Vec<UiMultiplierRead> = Vec.with_capacity(tokens.len())
+    let start: u64 = 0u64
+    while start < tokens.len() {
+        if cancel is .Some(ct) {
+            if ct.is_cancelled() {
+                fail pkg_types.IndexerError.Timeout("UI multiplier refresh cancelled")
+            }
+        }
+        let end = std.num.min<u64>(start + chunk_size, tokens.len())
+        let chunk: Vec<uint.U256> = Vec.with_capacity(end - start)
+        for i in start..end {
+            chunk.push(tokens[i])
+        }
+        let pairs = read_splitting_via_rpc(rpc_url, multicall_address, chunk.view_of(), cancel)?
+        for i in 0u64..pairs.len() {
+            out.push(pairs[i].1)
+        }
+        start = end
+    }
+    out
+}
+
+pub fn read_ui_multipliers(
+    rpc_url: str,
+    multicall_address: abi.Address20,
+    tokens: [uint.U256],
+    tokens_per_call: u64,
+) -> Vec<UiMultiplierRead> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    read_ui_multipliers_cancellable(rpc_url, multicall_address, tokens, tokens_per_call, .None)?
+}
+
+/// Executes one full UI multiplier refresh cycle against PostgreSQL and `rpc_url`, checking
+/// `cancel` between Multicall3 chunks so worker shutdown/error never blocks on remaining batches.
+pub fn run_ui_multiplier_refresh_cycle_cancellable(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    rpc_url: str,
+    config: UiMultiplierConfig,
+    mut absent_probed_at: Map<str, i64>,
+    now_ms: i64,
+    cancel: Option<std.tasks.CancelToken>,
+) -> UiMultiplierRefreshSummary needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let token_res = try {
+        conn.query(
+            "SELECT token_address::TEXT AS token_address FROM erc20_tokens WHERE chain_id = $1",
+            [pkg_types.param_i64(chain_id)],
+            0u64,
+            .Auto,
+        )?
+    } catch {
+        e => fail pkg_types.IndexerError.Db("Failed loading erc20_tokens for UI multiplier refresh: ${e}"),
+    }
+    let stored_res = try {
+        conn.query(
+            "SELECT token_address::TEXT AS token_address FROM erc20_tokens_ui_multipliers WHERE chain_id = $1",
+            [pkg_types.param_i64(chain_id)],
+            0u64,
+            .Auto,
+        )?
+    } catch {
+        e => fail pkg_types.IndexerError.Db("Failed loading erc20_tokens_ui_multipliers: ${e}"),
+    }
+
+    let tokens: Vec<uint.U256> = Vec.with_capacity(token_res.rows.len())
+    for i in 0u64..token_res.rows.len() {
+        tokens.push(pkg_types.cell_req_u256(token_res.rows[i].view_of(), 0u64, "token_address")?)
+    }
+    let stored: Map<str, bool> = Map.new<str, bool>()
+    for i in 0u64..stored_res.rows.len() {
+        let tok_u = pkg_types.cell_req_u256(stored_res.rows[i].view_of(), 0u64, "token_address")?
+        stored.insert(std.text.show(tok_u), true)
+    }
+
+    let to_read = select_tokens_to_read(
+        tokens.view_of(),
+        stored,
+        absent_probed_at,
+        now_ms,
+        config.absent_reprobe_ms,
+    )
+    let readings = read_ui_multipliers_cancellable(
+        rpc_url,
+        config.multicall_address,
+        to_read.view_of(),
+        DEFAULT_UI_MULTIPLIER_TOKENS_PER_CALL,
+        cancel,
+    )?
+    let classified = classify_multiplier_readings(
+        chain_id,
+        to_read.view_of(),
+        readings.view_of(),
+        stored,
+        mut absent_probed_at,
+        now_ms,
+    )
+
+    pkg_types.pg_begin(mut conn)?
+    let tx_res = try {
+        let upsert_sql = "INSERT INTO erc20_tokens_ui_multipliers (chain_id, token_address, ui_multiplier, new_ui_multiplier, effective_at, checked_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (chain_id, token_address) DO UPDATE SET ui_multiplier = EXCLUDED.ui_multiplier, new_ui_multiplier = EXCLUDED.new_ui_multiplier, effective_at = EXCLUDED.effective_at, checked_at = EXCLUDED.checked_at"
+        for i in 0u64..classified.present.len() {
+            let row = classified.present[i]
+            let params = [
+                pkg_types.param_i64(row.chain_id),
+                pkg_types.param_numeric_u256(row.token_address),
+                pkg_types.param_numeric_u256(row.ui_multiplier),
+                pkg_types.param_numeric_opt_u256(row.new_ui_multiplier),
+                pkg_types.param_numeric_opt_u256(row.effective_at),
+                pkg_types.param_timestamptz_ms(now_ms),
+            ]
+            let _ = try { conn.exec(upsert_sql, params, 0u64, .Auto)? } catch {
+                e => fail pkg_types.IndexerError.Db("UI multiplier upsert failed: ${e}"),
+            }
+        }
+        if !classified.removed.is_empty() {
+            let del_sql = "DELETE FROM erc20_tokens_ui_multipliers WHERE chain_id = $1 AND token_address = ANY($2::text[]::numeric[])"
+            let params = [
+                pkg_types.param_i64(chain_id),
+                pkg_types.param_text_array(classified.removed.view_of()),
+            ]
+            let _ = try { conn.exec(del_sql, params, 0u64, .Auto)? } catch {
+                e => fail pkg_types.IndexerError.Db("UI multiplier delete failed: ${e}"),
+            }
+        }
+    }
+    match tx_res {
+        .Ok(()) => pkg_types.pg_commit(mut conn)?,
+        .Err(e) => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+
+    UiMultiplierRefreshSummary {
+        tokens: tokens.len(),
+        read: to_read.len(),
+        with_multiplier: classified.present.len(),
+        removed: classified.removed.len(),
+        unreadable: classified.unreadable,
+    }
+}
+
+pub fn run_ui_multiplier_refresh_cycle(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    rpc_url: str,
+    config: UiMultiplierConfig,
+    mut absent_probed_at: Map<str, i64>,
+    now_ms: i64,
+) -> UiMultiplierRefreshSummary needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    run_ui_multiplier_refresh_cycle_cancellable(
+        mut conn,
+        chain_id,
+        rpc_url,
+        config,
+        mut absent_probed_at,
+        now_ms,
+        .None,
+    )?
+}

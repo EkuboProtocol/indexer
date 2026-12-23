@@ -1,0 +1,279 @@
+/// Connection configuration and PostgreSQL URI (`postgres://` / `postgresql://`) parsing.
+namespace pg
+
+/// TLS negotiation policy for opening a PostgreSQL connection.
+///
+/// `Require` and `VerifyFull` both verify the server certificate chain and identity against
+/// `tls.TrustStore` via `pkg/tls/io` (because `pkg/tls` has no unverified or CA-only mode);
+/// `Prefer` upgrades the same way when the server replies `'S'`. Every TLS upgrade rejects an
+/// empty trust store, and `VerifyFull` additionally fails closed on IP-literal hosts (requiring
+/// a DNS hostname).
+@derive(Copy, Eq, Show)
+pub enum SslMode {
+    Disable,
+    Prefer,
+    Require,
+    VerifyFull,
+}
+
+/// Prepared-statement caching policy for extended-query calls.
+@derive(Copy, Eq, Show)
+pub enum PrepareMode {
+    Auto,
+    None,
+}
+
+/// Parameters controlling a PostgreSQL client connection.
+/// `std.Show` always redacts `password` as `"<REDACTED>"`.
+pub struct Config {
+    pub host: str,
+    pub port: u16 = 5432u16,
+    pub user: str,
+    pub password: str = "",
+    pub database: str,
+    pub sslmode: SslMode = .Prefer,
+    pub application_name: str = "",
+    pub connect_timeout_ms: u64 = 10_000u64,
+    pub io_timeout_ms: u64 = 120_000u64,
+    pub max_cached_stmts: u64 = 128u64,
+    pub max_queued_notifications: u64 = 1024u64,
+    pub max_queued_notices: u64 = 1024u64,
+    /// Maximum receive bytes buffered while interleaving reads during a flush (`Conn.simple_query`,
+    /// extended `Conn.exec` / `Conn.query`, `Conn.run_pipeline`, or a `COPY IN` batch).
+    /// Strictly enforced on plain TCP; on TLS, `tls.io.Stream.read` decrypts one record at a time
+    /// (up to 16 KiB plaintext), so `rx` may transiently exceed this cap by up to one TLS record
+    /// before failing closed.
+    pub max_pipeline_rx_bytes: u64 = MAX_MESSAGE_LEN,
+    pub prepare: PrepareMode = .Auto,
+}
+
+impl std.Show for Config {
+    fn show(x: Self, mut s: str) {
+        s.push("Config { host: \"")
+        s.push(x.host)
+        s.push("\", port: ")
+        s.push_u64(x.port.to_u64())
+        s.push(", user: \"")
+        s.push(x.user)
+        s.push("\", password: \"<REDACTED>\", database: \"")
+        s.push(x.database)
+        s.push("\", sslmode: ")
+        std.Show.show(x.sslmode, mut s)
+        s.push(", application_name: \"")
+        s.push(x.application_name)
+        s.push("\", connect_timeout_ms: ")
+        s.push_u64(x.connect_timeout_ms)
+        s.push(", io_timeout_ms: ")
+        s.push_u64(x.io_timeout_ms)
+        s.push(", max_cached_stmts: ")
+        s.push_u64(x.max_cached_stmts)
+        s.push(", max_queued_notifications: ")
+        s.push_u64(x.max_queued_notifications)
+        s.push(", max_queued_notices: ")
+        s.push_u64(x.max_queued_notices)
+        s.push(", max_pipeline_rx_bytes: ")
+        s.push_u64(x.max_pipeline_rx_bytes)
+        s.push(", prepare: ")
+        std.Show.show(x.prepare, mut s)
+        s.push(" }")
+    }
+}
+
+priv fn decode_pct(raw: str, label: str) -> str from {} fails { Error } {
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => fail Error.Config("invalid percent escape in ${label}")
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn check_no_control(s: str, label: str) fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let v20: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let v7f: simd<u8, 32> = std.simd.u8x32.splat(0x7fu8)
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+            if ((v < v20) | (v == v7f)).bitmask() != 0u32 {
+                fail Error.Config("control character not allowed in ${label}")
+            }
+            i += 32u64
+        }
+        if i < n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, lim)
+            if ((v < v20) | (v == v7f)).bitmask() != 0u32 {
+                fail Error.Config("control character not allowed in ${label}")
+            }
+        }
+        return
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail Error.Config("control character not allowed in ${label}")
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_no_nul_cfg(s: str, label: str) fails { Error } {
+    let bs: [u8] = s
+    if std.bytes.find_byte(bs, 0u64, bs.len(), 0u8) < bs.len() {
+        fail Error.Config("NUL byte not allowed in ${label}")
+    }
+}
+
+/// Validates a `Config` before dialing or sending a `StartupMessage`.
+pub fn validate_config(config: Config) fails { Error } {
+    if config.host.len() == 0u64 {
+        fail Error.Config("missing host")
+    }
+    if config.port == 0u16 {
+        fail Error.Config("invalid port: 0")
+    }
+    if config.user.len() == 0u64 {
+        fail Error.Config("missing user")
+    }
+    check_no_control(config.host, "host")?
+    check_no_control(config.user, "user")?
+    check_no_control(config.database, "database")?
+    check_no_control(config.application_name, "application_name")?
+    check_no_nul_cfg(config.password, "password")?
+}
+
+priv fn parse_sslmode(val: str) -> SslMode fails { Error } {
+    if val == "disable" { return .Disable }
+    if val == "prefer" { return .Prefer }
+    if val == "require" { return .Require }
+    if val == "verify-full" { return .VerifyFull }
+    if val == "verify-ca" {
+        fail Error.Config("sslmode=verify-ca is unsupported; pkg/tls always verifies server identity (use verify-full)")
+    }
+    fail Error.Config("unsupported sslmode: ${val}")
+}
+
+priv fn parse_connect_timeout_ms(val: str) -> u64 fails { Error } {
+    let bs: [u8] = val
+    if bs.len() == 0u64 { fail Error.Config("empty connect_timeout") }
+    for i in 0u64..bs.len() {
+        if !std.text.is_ascii_digit(bs[i]) {
+            fail Error.Config("invalid connect_timeout")
+        }
+    }
+    let secs: u64 = try { std.num.parse_u64(val)? } catch {
+        std.Malformed { .. } => fail Error.Config("invalid connect_timeout"),
+        std.Overflow { .. } => fail Error.Config("connect_timeout overflow"),
+    }
+    if secs > std.u64.MAX / 1000u64 {
+        fail Error.Config("connect_timeout overflow")
+    }
+    secs * 1000u64
+}
+
+/// Parses a `postgres://` or `postgresql://` connection URI into a validated `Config`.
+///
+/// Percent-decodes `user`, `password`, `database`, and query parameters (preserving literal `+`
+/// per RFC 3986 / libpq URI rules), strips brackets around IPv6 literals such as `[::1]`,
+/// defaults `port` to `5432` and `database` to `user`, and rejects missing host/user, invalid
+/// ports, invalid percent escapes, unknown `sslmode`, and control characters in startup fields.
+pub fn Config.from_url(url: str) -> Config fails { Error } {
+    if url.len() == 0u64 {
+        fail Error.Config("empty PostgreSQL URL")
+    }
+    let parsed: std.url.UrlView = try { std.url.parse_view(url)? } catch {
+        std.Malformed { .. } => fail Error.Config("invalid PostgreSQL URL")
+    }
+    if !std.text.eq_ignore_ascii_case(parsed.scheme, "postgres")
+        && !std.text.eq_ignore_ascii_case(parsed.scheme, "postgresql")
+    {
+        fail Error.Config("unsupported URL scheme: ${std.text.lower(parsed.scheme)}")
+    }
+    if parsed.host.len() == 0u64 {
+        fail Error.Config("missing host")
+    }
+    let host: str = if std.text.byte(parsed.host, 0u64) == '[' {
+        let hlen: u64 = parsed.host.len()
+        if hlen < 3u64 || std.text.byte(parsed.host, hlen - 1u64) != ']' {
+            fail Error.Config("invalid IPv6 host")
+        }
+        std.text.lower(parsed.host[1u64..(hlen - 1u64)])
+    } else {
+        decode_pct(std.text.lower(parsed.host), "host")?
+    }
+    let port: u16 = match parsed.port {
+        .Some(0u16) => fail Error.Config("invalid port: 0"),
+        .Some(p) => p,
+        .None => 5432u16,
+    }
+    let user: str = ""
+    let password: str = ""
+    let ui_len: u64 = parsed.userinfo.len()
+    let colon: u64 = std.text.find_byte_in(parsed.userinfo, 0u64, ui_len, ':')
+    if colon < ui_len {
+        user = decode_pct(parsed.userinfo[0u64..colon], "user")?
+        password = decode_pct(parsed.userinfo[(colon + 1u64)..], "password")?
+    } else {
+        user = decode_pct(parsed.userinfo, "user")?
+    }
+    if user.len() == 0u64 {
+        fail Error.Config("missing user")
+    }
+    let database: str = if parsed.path.len() == 0u64 || parsed.path == "/" {
+        user.clone()
+    } else {
+        let db_start: u64 = if std.text.byte(parsed.path, 0u64) == '/' { 1u64 } else { 0u64 }
+        let db_len: u64 = parsed.path.len()
+        if std.text.find_byte_in(parsed.path, db_start, db_len, '/') < db_len {
+            fail Error.Config("invalid database path")
+        }
+        let dec_db: str = decode_pct(parsed.path[db_start..], "database")?
+        if dec_db.len() == 0u64 { user.clone() } else { dec_db }
+    }
+    let sslmode: SslMode = .Prefer
+    let application_name: str = ""
+    let connect_timeout_ms: u64 = 10_000u64
+    if parsed.query is .Some(q) {
+        let qlen: u64 = q.len()
+        let pos: u64 = 0u64
+        while pos < qlen {
+            let amp: u64 = std.text.find_byte_in(q, pos, qlen, '&')
+            if amp > pos {
+                let eq: u64 = std.text.find_byte_in(q, pos, amp, '=')
+                let k: str = decode_pct(q[pos..eq], "query key")?
+                let v: str = if eq < amp { decode_pct(q[(eq + 1u64)..amp], "query value")? } else { "" }
+                if k == "sslmode" {
+                    sslmode = parse_sslmode(v)?
+                } else if k == "application_name" {
+                    application_name = v
+                } else if k == "connect_timeout" {
+                    connect_timeout_ms = parse_connect_timeout_ms(v)?
+                } else if k == "sslrootcert" {
+                    fail Error.Config("unsupported TLS URL parameter 'sslrootcert'; pass custom roots via connect_with_roots(config, roots)")
+                } else if k == "sslcert" || k == "sslkey" || k == "sslcrl" || k == "sslpassword" || k == "channel_binding" {
+                    fail Error.Config("unsupported TLS URL parameter '${k}'")
+                } else {
+                    fail Error.Config("unknown PostgreSQL URL parameter '${k}'")
+                }
+            }
+            pos = amp + 1u64
+        }
+    }
+    let cfg: Config = Config {
+        host,
+        port,
+        user,
+        password,
+        database,
+        sslmode,
+        application_name,
+        connect_timeout_ms,
+    }
+    validate_config(cfg)?
+    cfg
+}
