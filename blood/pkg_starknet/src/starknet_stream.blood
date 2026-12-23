@@ -635,10 +635,15 @@ priv fn attempt_rpc(rpc: StarknetRpc, method: str, params_json: str) -> RpcAttem
         total_ms: rpc.timeout_ms,
         idle_ms: rpc.timeout_ms,
     }
-    let req = http.ClientRequest.post(rpc.url)
-        .with_json_body(body)
-        .with_timeout(timeout)
-        .with_max_response_bytes(64u64 * 1024u64 * 1024u64)
+    let req = try {
+        http.ClientRequest.post(rpc.url)
+            .with_header("Accept", "application/json")?
+            .with_json_body(body)
+            .with_timeout(timeout)
+            .with_max_response_bytes(64u64 * 1024u64 * 1024u64)
+    } catch {
+        err => return .Fail(.Indexer(pkg_types.IndexerError.Rpc("${method} invalid request header: ${err}"))),
+    }
     let resp_opt: Option<http.ClientResponse> = try { .Some(http.Client.execute(req)?) } catch {
         err => return .Retry(.Indexer(pkg_types.IndexerError.Rpc("${method} transport failed: ${err.describe()}"))),
     }
@@ -658,7 +663,7 @@ priv fn attempt_rpc(rpc: StarknetRpc, method: str, params_json: str) -> RpcAttem
     let env_opt: Option<RpcEnvelopeResult> = try { .Some(parse_rpc_envelope(resp_text)?) } catch {
         e => {
             let msg = "${e}"
-            let short_end = std.num.min<u64>(120u64, msg.len())
+            let short_end = pkg_types.floor_utf8_char_boundary(msg, std.num.min<u64>(120u64, msg.len()))
             let short: view str = msg[0u64..short_end]
             return .Retry(.Indexer(pkg_types.IndexerError.Rpc("${method} returned an invalid JSON-RPC response: ${short}")))
         }

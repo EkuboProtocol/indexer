@@ -650,7 +650,7 @@ priv fn evm_common_stored_cursor(
     starting_cursor_block: i64,
     max_reorg_depth: Option<i64>,
     finalized: Option<pkg_types.ChainHead>,
-) -> pkg_types.IndexerCursor needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> pkg_types.IndexerCursor needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let before = before_in
     let first = true
     while true {
@@ -915,7 +915,7 @@ priv fn run_evm_locked_loop(
     deploy_block_override: Option<i64>,
     watchdog: NoBlocksWatchdog,
     cancel: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let wtag = runner_worker_tag(env, chain_id)
     let rpc = create_sticky_rpc_from_env(env, chain_id, pkg_price_monitor.now_epoch_ms())?
     rpc.start_within(600_000i64, poll_interval_ms, max_poll_interval_ms)?
@@ -1173,6 +1173,7 @@ priv fn run_evm_locked_loop(
                         }
                         if pkg_db_stream.finalize_if_due(mut state) is .Some(fin_cur) {
                             pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
+                            log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
                         }
                         state.quiet_polls += 1i64
                         if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {
@@ -1394,7 +1395,7 @@ priv fn run_evm_locked_loop(
                             max_reorg_depth,
                         )?
                         let next_mev_reg = mev_v21_pools_registered
-                        let blk_tx_res: Result<pkg_types.IndexerCursor, pkg_types.IndexerError> = try {
+                        let blk_tx_res: Result<(pkg_types.IndexerCursor, u64), pkg_types.IndexerError> = try {
                             if !zsl_catch_up_checked {
                                 if bundle.zsl_pin is .Some(ref_pin) {
                                     if bundle.v3_core_address is .Some(v3c) {
@@ -1427,7 +1428,7 @@ priv fn run_evm_locked_loop(
                                     }
                                 }
                             }
-                            let (ops, _ev_cnt) = dispatch_evm_block_ops(bundle, blk)?
+                            let (ops, ev_cnt) = dispatch_evm_block_ops(bundle, blk)?
                             for oi in 0u64..ops.len() {
                                 pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[oi].clone())?
                             }
@@ -1454,20 +1455,31 @@ priv fn run_evm_locked_loop(
                                     }
                                 }
                             }
-                            pkg_db_stream.runtime_commit_block_tx(
+                            let written = pkg_db_stream.runtime_commit_block_tx(
                                 mut conn,
                                 chain_id,
                                 current_cursor,
                                 end_cur,
                                 head_rec,
                             )?
+                            (written, ev_cnt)
                         }
                         match blk_tx_res {
-                            .Ok(written) => {
+                            .Ok((written, ev_cnt)) => {
                                 current_cursor = written
                                 zsl_catch_up_checked = true
                                 mev_v21_pools_registered = next_mev_reg
                                 blocks_indexed_count += 1i64
+                                if ev_cnt > 0u64 || pkg_types.should_log_debug(env) {
+                                    let now_after = pkg_price_monitor.now_epoch_ms()
+                                    let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
+                                    let lag_ms = std.num.max<i64>(0i64, now_after - blk.header.timestamp_ms)
+                                    log_worker_info(
+                                        wtag,
+                                        "Indexed block ${blk.header.number} (evts=${ev_cnt}, lag=${lag_ms}ms, took=${took_ms}ms)",
+                                        env,
+                                    )
+                                }
                             }
                             .Err(e) => {
                                 pkg_types.pg_rollback_quiet(mut conn)
@@ -1563,6 +1575,16 @@ priv fn run_evm_locked_loop(
                                 zsl_catch_up_checked = true
                                 mev_v21_pools_registered = next_mev_reg
                                 blocks_indexed_count += 1i64
+                                if pkg_types.should_log_debug(env) {
+                                    let now_after = pkg_price_monitor.now_epoch_ms()
+                                    let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
+                                    let lag_ms = std.num.max<i64>(0i64, now_after - tail_head.timestamp_ms)
+                                    log_worker_info(
+                                        wtag,
+                                        "Indexed empty tail block ${tail_head.number} (evts=0, lag=${lag_ms}ms, took=${took_ms}ms)",
+                                        env,
+                                    )
+                                }
                             }
                             .Err(e) => {
                                 pkg_types.pg_rollback_quiet(mut conn)
@@ -1584,6 +1606,7 @@ priv fn run_evm_locked_loop(
                     }
                     if pkg_db_stream.finalize_if_due(mut state) is .Some(fin_cur) {
                         pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
+                        log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
                     }
 
                     if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {

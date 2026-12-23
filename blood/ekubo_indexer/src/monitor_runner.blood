@@ -5,10 +5,22 @@ namespace ekubo_indexer
 
 pub const DEFAULT_AUDIT_SUSPECT_LOG_COUNT: u64 = 10_000u64
 pub const DEFAULT_GAP_AUDIT_TIMEOUT_MS: i64 = 600_000i64
+pub const DEFAULT_AUDIT_DELAY_MS: i64 = 250i64
+
+priv fn parse_audit_report_counts_flag(env: pkg_types.EnvMap) -> bool {
+    match env.get_non_empty("AUDIT_REPORT_COUNTS") {
+        .None => false,
+        .Some(raw) => {
+            let t = pkg_types.trim_ws(raw)
+            t == "1" || std.text.eq_ignore_ascii_case(t, "true") || std.text.eq_ignore_ascii_case(t, "yes")
+        }
+    }
+}
 
 priv fn log_gap_audit_evidence(
     res: pkg_price_monitor.GapResult,
     redactors: [pkg_price_monitor.RedactPair],
+    report_counts: bool,
 ) needs { std.sys.Stdio } {
     match res.outcome {
         .CheckFailed => {
@@ -31,14 +43,16 @@ priv fn log_gap_audit_evidence(
             }
         }
         .Ok => {
-            if res.summary is .Some(s) {
-                if s.count_mismatch > 0u64 || s.extra > 0u64 {
-                    std.sys.Stdio.eprintln(
-                        "[indexer-monitor] event-gaps network=${res.network} chain_id=${s.chain_id} range=${s.from_block}..${s.to_block} outcome=ok_with_count_notice count_mismatch=${s.count_mismatch} extra=${s.extra}"
-                    )
-                    for i in 0u64..s.findings_preview.len() {
-                        let line = pkg_price_monitor.redact_gap_text(s.findings_preview[i], redactors)
-                        std.sys.Stdio.eprintln("[indexer-monitor] event-gaps ${res.network} notice: ${line}")
+            if report_counts {
+                if res.summary is .Some(s) {
+                    if s.count_mismatch > 0u64 || s.extra > 0u64 {
+                        std.sys.Stdio.eprintln(
+                            "[indexer-monitor] event-gaps network=${res.network} chain_id=${s.chain_id} range=${s.from_block}..${s.to_block} outcome=ok_with_count_notice count_mismatch=${s.count_mismatch} extra=${s.extra}"
+                        )
+                        for i in 0u64..s.findings_preview.len() {
+                            let line = pkg_price_monitor.redact_gap_text(s.findings_preview[i], redactors)
+                            std.sys.Stdio.eprintln("[indexer-monitor] event-gaps ${res.network} notice: ${line}")
+                        }
                     }
                 }
             }
@@ -104,7 +118,7 @@ priv fn evm_blocks_in_window(
     endpoint: pkg_evm_core.EvmRpcEndpoint,
     seconds: i64,
     to_block: i64,
-) -> i64 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> i64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let probe = std.num.min<i64>(1_000i64, to_block - 1i64)
     if probe <= 0i64 {
         return seconds
@@ -144,10 +158,26 @@ priv fn starknet_blocks_in_window(
     ceil_positive_f64(rate * seconds.to_f64())
 }
 
+priv fn format_audit_timeout_msg(base: str, last_err: str) -> str {
+    if last_err.is_empty() {
+        base.clone()
+    } else {
+        "${base} (last error: ${last_err})"
+    }
+}
+
 priv fn audit_backoff_ms(failures: u32) -> i64 {
     let shift: u32 = if failures > 8u32 { 8u32 } else { failures }
     let mult: i64 = (1u64 << shift.to_u64()).to_i64()
-    std.num.min<i64>(60_000i64, 500i64 * mult)
+    std.num.min<i64>(60_000i64, 1_500i64 * mult)
+}
+
+priv fn is_non_retryable_audit_setup_err(err: pkg_types.IndexerError) -> bool {
+    match err {
+        .Config(_) => true,
+        .Validation(_) => true,
+        _ => false,
+    }
 }
 
 /// Runs one in-process event-gap audit for `chain` (`scripts/auditEventGaps.ts` + `auditOnce`).
@@ -159,7 +189,7 @@ pub fn audit_gap_chain_once(
     base_dir: str,
     redactors: [pkg_price_monitor.RedactPair],
     cancel: std.tasks.CancelToken,
-) -> pkg_price_monitor.GapResult needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+) -> pkg_price_monitor.GapResult needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     let res: Result<pkg_price_monitor.GapResult, pkg_types.IndexerError> = try {
         let .Some(nt) = pkg_types.NetworkType.parse(chain.network_type) else {
             fail pkg_types.IndexerError.Config("Bad AUDIT_NETWORK_TYPE ${chain.network_type}")
@@ -171,10 +201,15 @@ pub fn audit_gap_chain_once(
         if base_env.get("NODE_ENV") is .Some(ne) {
             cenv.set("NODE_ENV", ne)
         }
+        if base_env.get("AUDIT_DELAY_MS") is .Some(ad) {
+            cenv.set("AUDIT_DELAY_MS", ad)
+        }
         cenv.set("NETWORK", chain.network.clone())
         cenv.set("PG_CONNECTION_STRING", pg_connection_string.clone())
         cenv.set("AUDIT_RPC_URL", chain.rpc_url.clone())
         pkg_types.load_config(mut cenv, base_dir, .Some(nt))
+
+        let audit_delay_ms = pkg_types.env_non_negative_i64(cenv, "AUDIT_DELAY_MS", DEFAULT_AUDIT_DELAY_MS) ?? DEFAULT_AUDIT_DELAY_MS
 
         let chain_id = pkg_types.parse_chain_id(cenv.get("CHAIN_ID") ?? "")?
         let .Some(start_raw) = cenv.get_non_empty("STARTING_CURSOR_BLOCK_NUMBER") else {
@@ -232,11 +267,62 @@ pub fn audit_gap_chain_once(
                 }
                 pkg_evm_core.assert_alchemy_log_range(urls.view_of(), max_span, "AUDIT_MAX_RANGE")?
                 let primary_url = pkg_evm_core.require_single_rpc_url(.Some(chain.rpc_url.clone()), "AUDIT_RPC_URL")?
-                let served_cid = pkg_evm_core.evm_eth_chain_id(primary_url)?
-                if served_cid != chain_id {
-                    fail pkg_types.IndexerError.Config(
-                        "AUDIT_RPC_URL serves chain ${served_cid}, expected ${chain_id}"
-                    )
+                let ep = pkg_evm_core.EvmRpcEndpoint {
+                    url: primary_url.clone(),
+                    label: pkg_evm_core.rpc_origin_label(primary_url),
+                }
+                // Retry initial `eth_chainId` + `blocks_in_window` probes up to 3 times on transient HTTP 429/5xx
+                // while failing immediately on wrong chain ID (`IndexerError.Config`).
+                let setup_failures: u32 = 0u32
+                let last_retry_err: str = ""
+                let win_blocks: i64 = to_block
+                while true {
+                    if cancel.is_cancelled() {
+                        fail pkg_types.IndexerError.Timeout("cancelled")
+                    }
+                    if pkg_price_monitor.now_epoch_ms() - audit_started_ms >= DEFAULT_GAP_AUDIT_TIMEOUT_MS {
+                        fail pkg_types.IndexerError.Timeout(
+                            format_audit_timeout_msg(
+                                "Event-gap audit timed out after ${DEFAULT_GAP_AUDIT_TIMEOUT_MS / 1_000i64}s during setup",
+                                last_retry_err,
+                            )
+                        )
+                    }
+                    let setup_res: Result<i64, pkg_types.IndexerError> = try {
+                        let served_cid = pkg_evm_core.evm_eth_chain_id(primary_url)?
+                        if served_cid != chain_id {
+                            fail pkg_types.IndexerError.Config(
+                                "AUDIT_RPC_URL serves chain ${served_cid}, expected ${chain_id}"
+                            )
+                        }
+                        if window_seconds > 0i64 {
+                            evm_blocks_in_window(ep, window_seconds, to_block)?
+                        } else {
+                            to_block
+                        }
+                    }
+                    match setup_res {
+                        .Ok(wb) => {
+                            win_blocks = wb
+                            break
+                        }
+                        .Err(se) => {
+                            if is_non_retryable_audit_setup_err(se) || setup_failures >= 3u32 {
+                                fail se
+                            }
+                            setup_failures += 1u32
+                            let wait_ms = audit_backoff_ms(setup_failures)
+                            last_retry_err = pkg_price_monitor.redact_gap_text("${se}", redactors)
+                            if pkg_types.should_log_warn(base_env) {
+                                std.sys.Stdio.eprintln(
+                                    "[indexer-monitor] warn: event-gaps ${chain.label} setup retry ${setup_failures}/3 in ${wait_ms}ms: ${last_retry_err}"
+                                )
+                            }
+                            if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) {
+                                fail pkg_types.IndexerError.Timeout("cancelled")
+                            }
+                        }
+                    }
                 }
                 let bundle = build_evm_indexing(cenv, .Some(chain_id))?
                 let known = pkg_evm_core.DiscoveredAddresses.empty()
@@ -244,15 +330,6 @@ pub fn audit_gap_chain_once(
                 for si in 0u64..sources.len() {
                     let addrs = load_discovered_read_only(mut conn, chain_id, sources[si])?
                     known.add_known_for_source(sources[si], addrs.view_of())
-                }
-                let ep = pkg_evm_core.EvmRpcEndpoint {
-                    url: primary_url.clone(),
-                    label: pkg_evm_core.rpc_origin_label(primary_url),
-                }
-                let win_blocks = if window_seconds > 0i64 {
-                    evm_blocks_in_window(ep, window_seconds, to_block)?
-                } else {
-                    to_block
                 }
                 let from_block = if window_seconds > 0i64 {
                     std.num.max<i64>(start_block, to_block - win_blocks)
@@ -277,7 +354,10 @@ pub fn audit_gap_chain_once(
                     }
                     if pkg_price_monitor.now_epoch_ms() - audit_started_ms >= DEFAULT_GAP_AUDIT_TIMEOUT_MS {
                         fail pkg_types.IndexerError.Timeout(
-                            "Event-gap audit timed out after ${DEFAULT_GAP_AUDIT_TIMEOUT_MS / 1_000i64}s at block ${lo}..${to_block}"
+                            format_audit_timeout_msg(
+                                "Event-gap audit timed out after ${DEFAULT_GAP_AUDIT_TIMEOUT_MS / 1_000i64}s at block ${lo}..${to_block}",
+                                last_retry_err,
+                            )
                         )
                     }
                     let hi = std.num.min<i64>(to_block, lo + cur_span - 1i64)
@@ -302,8 +382,20 @@ pub fn audit_gap_chain_once(
                                 fail err
                             }
                             cur_span = std.num.max<i64>(1i64, cur_span / 2i64)
-                            let _ = pkg_price_monitor.wait_cancel_or_ms(cancel, audit_backoff_ms(failures))
+                            let wait_ms = audit_backoff_ms(failures)
+                            last_retry_err = pkg_price_monitor.redact_gap_text("${err}", redactors)
+                            if pkg_types.should_log_warn(base_env) {
+                                std.sys.Stdio.eprintln(
+                                    "[indexer-monitor] warn: event-gaps ${chain.label} chunk ${lo}..${hi} retry ${failures}/10 in ${wait_ms}ms (next_span=${cur_span}): ${last_retry_err}"
+                                )
+                            }
+                            let _ = pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms)
                             continue
+                        }
+                    }
+                    if audit_delay_ms > 0i64 && hi < to_block {
+                        if pkg_price_monitor.wait_cancel_or_ms(cancel, audit_delay_ms) {
+                            fail pkg_types.IndexerError.Timeout("cancelled")
                         }
                     }
                     let digests: Vec<pkg_price_monitor.AuditBlockDigest> = Vec.with_capacity(range_blocks.len())
@@ -346,7 +438,6 @@ pub fn audit_gap_chain_once(
             .Starknet => {
                 let sn_url = pkg_db_stream.require_starknet_rpc_url(.Some(chain.rpc_url.clone()))?
                 let rpc = pkg_starknet.StarknetRpc.new(sn_url)
-                rpc.verify_chain_id(chain_id)?
                 let proc_cfg = pkg_starknet.load_starknet_processor_config(cenv)?
                 let filters = pkg_starknet.build_ordinary_filters(proc_cfg)
                 let adapter = pkg_starknet.StarknetAdapter.new(
@@ -355,10 +446,51 @@ pub fn audit_gap_chain_once(
                     pkg_starknet.DEFAULT_CHUNK_SIZE,
                     pkg_starknet.DEFAULT_MAX_PAGES,
                 )?
-                let win_blocks = if window_seconds > 0i64 {
-                    starknet_blocks_in_window(adapter, window_seconds, to_block)?
-                } else {
-                    to_block
+                let setup_failures: u32 = 0u32
+                let last_retry_err: str = ""
+                let win_blocks: i64 = to_block
+                while true {
+                    if cancel.is_cancelled() {
+                        fail pkg_types.IndexerError.Timeout("cancelled")
+                    }
+                    if pkg_price_monitor.now_epoch_ms() - audit_started_ms >= DEFAULT_GAP_AUDIT_TIMEOUT_MS {
+                        fail pkg_types.IndexerError.Timeout(
+                            format_audit_timeout_msg(
+                                "Event-gap audit timed out after ${DEFAULT_GAP_AUDIT_TIMEOUT_MS / 1_000i64}s during setup",
+                                last_retry_err,
+                            )
+                        )
+                    }
+                    let setup_res: Result<i64, pkg_types.IndexerError> = try {
+                        rpc.verify_chain_id(chain_id)?
+                        if window_seconds > 0i64 {
+                            starknet_blocks_in_window(adapter, window_seconds, to_block)?
+                        } else {
+                            to_block
+                        }
+                    }
+                    match setup_res {
+                        .Ok(wb) => {
+                            win_blocks = wb
+                            break
+                        }
+                        .Err(se) => {
+                            if is_non_retryable_audit_setup_err(se) || setup_failures >= 3u32 {
+                                fail se
+                            }
+                            setup_failures += 1u32
+                            let wait_ms = audit_backoff_ms(setup_failures)
+                            last_retry_err = pkg_price_monitor.redact_gap_text("${se}", redactors)
+                            if pkg_types.should_log_warn(base_env) {
+                                std.sys.Stdio.eprintln(
+                                    "[indexer-monitor] warn: event-gaps ${chain.label} setup retry ${setup_failures}/3 in ${wait_ms}ms: ${last_retry_err}"
+                                )
+                            }
+                            if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) {
+                                fail pkg_types.IndexerError.Timeout("cancelled")
+                            }
+                        }
+                    }
                 }
                 let from_block = if window_seconds > 0i64 {
                     std.num.max<i64>(start_block, to_block - win_blocks)
@@ -378,7 +510,10 @@ pub fn audit_gap_chain_once(
                     }
                     if pkg_price_monitor.now_epoch_ms() - audit_started_ms >= DEFAULT_GAP_AUDIT_TIMEOUT_MS {
                         fail pkg_types.IndexerError.Timeout(
-                            "Event-gap audit timed out after ${DEFAULT_GAP_AUDIT_TIMEOUT_MS / 1_000i64}s at block ${lo}..${to_block}"
+                            format_audit_timeout_msg(
+                                "Event-gap audit timed out after ${DEFAULT_GAP_AUDIT_TIMEOUT_MS / 1_000i64}s at block ${lo}..${to_block}",
+                                last_retry_err,
+                            )
                         )
                     }
                     let hi = std.num.min<i64>(to_block, lo + cur_span - 1i64)
@@ -396,8 +531,20 @@ pub fn audit_gap_chain_once(
                                 fail err
                             }
                             cur_span = std.num.max<i64>(1i64, cur_span / 2i64)
-                            let _ = pkg_price_monitor.wait_cancel_or_ms(cancel, audit_backoff_ms(failures))
+                            let wait_ms = audit_backoff_ms(failures)
+                            last_retry_err = pkg_price_monitor.redact_gap_text("${err}", redactors)
+                            if pkg_types.should_log_warn(base_env) {
+                                std.sys.Stdio.eprintln(
+                                    "[indexer-monitor] warn: event-gaps ${chain.label} chunk ${lo}..${hi} retry ${failures}/10 in ${wait_ms}ms (next_span=${cur_span}): ${last_retry_err}"
+                                )
+                            }
+                            let _ = pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms)
                             continue
+                        }
+                    }
+                    if audit_delay_ms > 0i64 && hi < to_block {
+                        if pkg_price_monitor.wait_cancel_or_ms(cancel, audit_delay_ms) {
+                            fail pkg_types.IndexerError.Timeout("cancelled")
                         }
                     }
                     let digests: Vec<pkg_price_monitor.AuditBlockDigest> = Vec.with_capacity(range_blocks.len())
@@ -491,7 +638,7 @@ pub fn audit_gap_chain_with_retry(
     base_dir: str,
     redactors: [pkg_price_monitor.RedactPair],
     cancel: std.tasks.CancelToken,
-) -> pkg_price_monitor.GapResult needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+) -> pkg_price_monitor.GapResult needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     let first = audit_gap_chain_once(
         chain,
         window_seconds,
@@ -523,8 +670,9 @@ pub fn run_full_monitor_once(
     env: pkg_types.EnvMap,
     base_dir: str,
     cancel: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let cfg = pkg_price_monitor.load_monitor_config(env)?
+    let report_counts = parse_audit_report_counts_flag(env)
     let rpc_urls: Vec<str> = Vec.with_capacity(cfg.gap_chains.len())
     for i in 0u64..cfg.gap_chains.len() {
         rpc_urls.push(cfg.gap_chains[i].rpc_url.clone())
@@ -536,6 +684,10 @@ pub fn run_full_monitor_once(
     let head_state = pkg_price_monitor.HeadLagState.empty()
     let _head_rep = pkg_price_monitor.run_head_lag_check_once(cfg, env, mut head_state, redactors.view_of())
 
+    let sweep_started = pkg_price_monitor.now_epoch_ms()
+    let ok_cnt: u64 = 0u64
+    let gap_cnt: u64 = 0u64
+    let fail_cnt: u64 = 0u64
     for i in 0u64..cfg.gap_chains.len() {
         if cancel.is_cancelled() {
             break
@@ -550,9 +702,20 @@ pub fn run_full_monitor_once(
             redactors.view_of(),
             cancel,
         )
-        log_gap_audit_evidence(gap_res, redactors.view_of())
+        match gap_res.outcome {
+            .Ok => ok_cnt += 1u64,
+            .Gap => gap_cnt += 1u64,
+            .CheckFailed => fail_cnt += 1u64,
+        }
+        log_gap_audit_evidence(gap_res, redactors.view_of(), report_counts)
         let body = pkg_price_monitor.encode_gap_report_json([gap_res])
         let _ = pkg_price_monitor.post_monitor_report(cfg.report_url, cfg.report_token, body, "event-gaps")
+    }
+    if pkg_types.should_log_info(env) {
+        let sweep_ms = pkg_price_monitor.now_epoch_ms() - sweep_started
+        let _ = try std.sys.Stdio.write_out(
+            "[indexer-monitor] event-gaps sweep completed in ${sweep_ms}ms: ok=${ok_cnt} gap=${gap_cnt} check_failed=${fail_cnt}\n"
+        )
     }
 }
 
@@ -562,8 +725,9 @@ pub fn run_full_monitor_daemon(
     env: pkg_types.EnvMap,
     base_dir: str,
     cancel: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let cfg = pkg_price_monitor.load_monitor_config(env)?
+    let report_counts = parse_audit_report_counts_flag(env)
     let rpc_urls: Vec<str> = Vec.with_capacity(cfg.gap_chains.len())
     for i in 0u64..cfg.gap_chains.len() {
         rpc_urls.push(cfg.gap_chains[i].rpc_url.clone())
@@ -601,6 +765,9 @@ pub fn run_full_monitor_daemon(
 
         while !cancel.is_cancelled() {
             let started = pkg_price_monitor.now_epoch_ms()
+            let ok_cnt: u64 = 0u64
+            let gap_cnt: u64 = 0u64
+            let fail_cnt: u64 = 0u64
             for i in 0u64..head_cfg.gap_chains.len() {
                 if cancel.is_cancelled() {
                     break
@@ -615,13 +782,24 @@ pub fn run_full_monitor_daemon(
                     redactors.view_of(),
                     cancel,
                 )
-                log_gap_audit_evidence(gap_res, redactors.view_of())
+                match gap_res.outcome {
+                    .Ok => ok_cnt += 1u64,
+                    .Gap => gap_cnt += 1u64,
+                    .CheckFailed => fail_cnt += 1u64,
+                }
+                log_gap_audit_evidence(gap_res, redactors.view_of(), report_counts)
                 let body = pkg_price_monitor.encode_gap_report_json([gap_res])
                 let _ = pkg_price_monitor.post_monitor_report(
                     head_cfg.report_url,
                     head_cfg.report_token,
                     body,
                     "event-gaps",
+                )
+            }
+            if pkg_types.should_log_info(gap_env) {
+                let sweep_ms = pkg_price_monitor.now_epoch_ms() - started
+                let _ = try std.sys.Stdio.write_out(
+                    "[indexer-monitor] event-gaps sweep completed in ${sweep_ms}ms: ok=${ok_cnt} gap=${gap_cnt} check_failed=${fail_cnt}\n"
                 )
             }
             let wait_ms = pkg_price_monitor.delay_until_next(

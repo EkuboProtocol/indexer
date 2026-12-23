@@ -530,7 +530,7 @@ pub fn fetch_logs_checked(
     to_block: i64,
     addresses: [abi.Address20],
     suspect_log_count: u64,
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let logs = try { evm_eth_get_logs(url, from_block, to_block, addresses)? } catch {
         err => fail pkg_types.IndexerError.Rpc(
             "eth_getLogs failed for blocks ${from_block}..${to_block} (${to_block - from_block + 1i64} blocks, ${addresses.len()} addresses): ${err}"
@@ -565,7 +565,7 @@ pub fn fetch_logs_for_addresses(
     to_block: i64,
     addresses: [abi.Address20],
     suspect_log_count: u64,
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let out: Vec<RawEvmLog> = []
     let start: u64 = 0u64
     while start < addresses.len() {
@@ -596,7 +596,7 @@ pub fn complete_fresh_timestamps(
     endpoint: EvmRpcEndpoint,
     mut blocks: Vec<pkg_types.StreamEvmBlock>,
     head: pkg_types.ChainHead,
-) needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     for i in 0u64..blocks.len() {
         let number = blocks[i].header.number
         if number != head.number && blocks[i].header.timestamp_ms > 0i64 {
@@ -645,7 +645,7 @@ pub fn read_evm_range(
     to_block: i64,
     suspect_log_count: u64,
     mut known: DiscoveredAddresses,
-) -> Vec<pkg_types.StreamEvmBlock> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<pkg_types.StreamEvmBlock> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let addrs = static_filter_addresses(filters)
     if addrs.is_empty() {
         fail pkg_types.IndexerError.Config("createLogStream requires at least one static filter")

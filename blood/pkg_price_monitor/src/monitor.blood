@@ -332,7 +332,7 @@ pub fn evaluate_head_lag_failure(
     let failures = state.check_failures + 1i64
     let findings: Vec<HeadLagFinding> = []
     if failures >= cfg.sustain_checks && is_alert_due(state.check_failed_alerted_at_ms, now_ms, cfg.realert_ms) {
-        let cap = std.num.min<u64>(500u64, error.len())
+        let cap = pkg_types.floor_utf8_char_boundary(error, std.num.min<u64>(500u64, error.len()))
         let sub: view str = error[0u64..cap]
         findings.push(HeadLagFinding.CheckFailed { failures, error: "$sub" })
     }
@@ -388,7 +388,7 @@ pub fn mark_head_lag_alerted(
 pub fn describe_head_lag_finding(f: HeadLagFinding) -> str {
     match f {
         .CheckFailed { failures, error } => {
-            let cap = std.num.min<u64>(160u64, error.len())
+            let cap = pkg_types.floor_utf8_char_boundary(error, std.num.min<u64>(160u64, error.len()))
             let sub: view str = error[0u64..cap]
             "head-lag check failed ${failures}x in a row (${sub})"
         }
@@ -467,59 +467,19 @@ pub fn elide(text: str, max_len: u64) -> str {
     if text.len() <= max_len { return text.clone() }
     let head = max_len / 3u64
     let tail_len = max_len - head - 3u64
-    let h_v: view str = text[0u64..head]
-    let t_v: view str = text[(text.len() - tail_len)..text.len()]
+    let h_end = pkg_types.floor_utf8_char_boundary(text, head)
+    let t_start = pkg_types.ceil_utf8_char_boundary(text, text.len() - tail_len)
+    let h_v: view str = text[0u64..h_end]
+    let t_v: view str = text[t_start..text.len()]
     "${h_v} … ${t_v}"
 }
 
 priv fn is_key_shaped(part: str) -> bool {
-    if part.len() < 16u64 { return false }
-    let has_digit_or_upper = false
-    for i in 0u64..part.len() {
-        let b = part.byte(i)
-        let is_word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-        if !is_word { return false }
-        if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') {
-            has_digit_or_upper = true
-        }
-    }
-    has_digit_or_upper
+    pkg_types.is_key_shaped_token(part)
 }
 
 priv fn redact_userinfo(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len())
-    let n = text.len()
-    let i: u64 = 0u64
-    while i < n {
-        if i + 3u64 < n && text[i..(i + 3u64)] == "://" {
-            out.push_str("://")
-            i += 3u64
-            let p = i
-            let at_pos: Option<u64> = .None
-            while p < n {
-                let b = text.byte(p)
-                if b == '@' {
-                    at_pos = .Some(p)
-                    break
-                }
-                if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '/' || b == '?' || b == '#' || b == '"' || b == '\'' || b == '\\' || b == '<' || b == '>' {
-                    break
-                }
-                p += 1u64
-            }
-            if at_pos is .Some(ap) {
-                if ap > i {
-                    out.push_str("<redacted>@")
-                    i = ap + 1u64
-                    continue
-                }
-            }
-            continue
-        }
-        out.push_byte(text.byte(i))
-        i += 1u64
-    }
-    out.to_str() ?? text
+    pkg_types.redact_userinfo_bytes(text)
 }
 
 pub struct RedactPair {
@@ -530,34 +490,26 @@ pub struct RedactPair {
 priv fn add_url_redactions(mut pairs: Vec<RedactPair>, raw: str, placeholder: str) {
     if raw.len() >= MIN_SECRET_LENGTH {
         pairs.push(RedactPair { secret: raw.clone(), placeholder: placeholder.clone() })
+        let raw_esc = raw.replace("/", "\\/")
+        if raw_esc != raw {
+            pairs.push(RedactPair { secret: move raw_esc, placeholder: placeholder.clone() })
+        }
     }
     let parsed_u: Option<http.Url> = try { .Some(http.parse_url(raw)?) } catch { _e => .None }
     if parsed_u is .Some(u) {
         let norm = http.url_text(u)
         if norm.len() >= MIN_SECRET_LENGTH {
-            pairs.push(RedactPair { secret: norm, placeholder: placeholder.clone() })
-        }
-        let path_parts = u.target.split("/")
-        for i in 0u64..path_parts.len() {
-            if is_key_shaped(path_parts[i]) {
-                pairs.push(RedactPair { secret: path_parts[i].clone(), placeholder: "<redacted>" })
+            pairs.push(RedactPair { secret: norm.clone(), placeholder: placeholder.clone() })
+            let norm_esc = norm.replace("/", "\\/")
+            if norm_esc != norm {
+                pairs.push(RedactPair { secret: move norm_esc, placeholder: placeholder.clone() })
             }
         }
     }
-    // Also extract password from postgres://user:pass@host
-    let scheme_end = std.text.find_byte_in(raw, 0u64, raw.len(), ':')
-    if scheme_end + 3u64 < raw.len() && raw[scheme_end..(scheme_end + 3u64)] == "://" {
-        let auth_start = scheme_end + 3u64
-        let at_idx = std.text.find_byte_in(raw, auth_start, raw.len(), '@')
-        if at_idx < raw.len() {
-            let colon_idx = std.text.find_byte_in(raw, auth_start, at_idx, ':')
-            if colon_idx < at_idx {
-                let pw_v: view str = raw[(colon_idx + 1u64)..at_idx]
-                let pw = "$pw_v"
-                if pw.len() >= MIN_SECRET_LENGTH {
-                    pairs.push(RedactPair { secret: pw, placeholder: "<redacted>" })
-                }
-            }
+    let secret_parts = pkg_types.extract_url_secret_parts(raw)
+    for i in 0u64..secret_parts.len() {
+        if secret_parts[i].len() >= MIN_SECRET_LENGTH {
+            pairs.push(RedactPair { secret: secret_parts[i].clone(), placeholder: "<redacted>" })
         }
     }
 }
@@ -610,7 +562,7 @@ priv fn is_noise_line(line: str) -> bool {
     // `^\d+ \| `
     let d: u64 = 0u64
     while d < line.len() && line.byte(d) >= '0' && line.byte(d) <= '9' { d += 1u64 }
-    if d > 0u64 && d + 3u64 <= line.len() && line[d..(d + 3u64)] == " | " {
+    if d > 0u64 && pkg_types.str_matches_ascii_at(line, d, " | ") {
         return true
     }
     false

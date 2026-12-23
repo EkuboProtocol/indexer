@@ -519,6 +519,7 @@ priv fn run_starknet_locked_loop(
                         }
                         if pkg_db_stream.finalize_if_due(mut state) is .Some(fin_cur) {
                             pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
+                            log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
                         }
                         state.quiet_polls += 1i64
                         if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {
@@ -761,8 +762,8 @@ priv fn run_starknet_locked_loop(
                         )?
                         let next_launchy_ready = launchy_ready
                         let next_capture_healthy = capture_healthy
-                        let blk_tx_res: Result<pkg_types.IndexerCursor, pkg_types.IndexerError> = try {
-                            let (ops, _cnt) = pkg_starknet.process_block_events(mut proc_state, blk)?
+                        let blk_tx_res: Result<(pkg_types.IndexerCursor, u64), pkg_types.IndexerError> = try {
+                            let (ops, ev_cnt) = pkg_starknet.process_block_events(mut proc_state, blk)?
                             for oi in 0u64..ops.len() {
                                 pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[oi].clone())?
                             }
@@ -790,6 +791,7 @@ priv fn run_starknet_locked_loop(
                                 }
                             }
 
+                            let launchy_cnt: u64 = 0u64
                             if next_launchy_ready && blk.header.number >= pkg_starknet.LAUNCHY_START {
                                 if pkg_starknet.block_has_launchy_events(blk) {
                                     let l_ops = pkg_starknet.decode_launchy_block(
@@ -799,6 +801,7 @@ priv fn run_starknet_locked_loop(
                                         blk.header.number,
                                         rpc,
                                     )?
+                                    launchy_cnt = l_ops.len()
                                     for li in 0u64..l_ops.len() {
                                         pkg_db_stream.dao_apply_op(mut conn, chain_id, l_ops[li].clone())?
                                     }
@@ -812,16 +815,17 @@ priv fn run_starknet_locked_loop(
                                 )?
                             }
 
-                            pkg_db_stream.runtime_commit_block_tx(
+                            let written = pkg_db_stream.runtime_commit_block_tx(
                                 mut conn,
                                 chain_id,
                                 prev_cursor,
                                 end_cur,
                                 head_rec,
                             )?
+                            (written, ev_cnt + launchy_cnt)
                         }
                         match blk_tx_res {
-                            .Ok(written) => {
+                            .Ok((written, total_evts)) => {
                                 current_cursor = written
                                 if capture_healthy && !next_capture_healthy {
                                     log_worker_warn(
@@ -836,6 +840,16 @@ priv fn run_starknet_locked_loop(
                                 launchy_ready = next_launchy_ready
                                 capture_healthy = next_capture_healthy
                                 blocks_indexed_count += 1i64
+                                if total_evts > 0u64 || pkg_types.should_log_debug(env) {
+                                    let now_after = pkg_price_monitor.now_epoch_ms()
+                                    let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
+                                    let lag_ms = std.num.max<i64>(0i64, now_after - blk.header.timestamp_ms)
+                                    log_worker_info(
+                                        wtag,
+                                        "Indexed block ${blk.header.number} (evts=${total_evts}, lag=${lag_ms}ms, took=${took_ms}ms)",
+                                        env,
+                                    )
+                                }
                             }
                             .Err(e) => {
                                 pkg_types.pg_rollback_quiet(mut conn)
@@ -924,6 +938,16 @@ priv fn run_starknet_locked_loop(
                                 launchy_ready = next_launchy_ready
                                 capture_healthy = next_capture_healthy
                                 blocks_indexed_count += 1i64
+                                if pkg_types.should_log_debug(env) {
+                                    let now_after = pkg_price_monitor.now_epoch_ms()
+                                    let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
+                                    let lag_ms = std.num.max<i64>(0i64, now_after - tail_head.timestamp_ms)
+                                    log_worker_info(
+                                        wtag,
+                                        "Indexed empty tail block ${tail_head.number} (evts=0, lag=${lag_ms}ms, took=${took_ms}ms)",
+                                        env,
+                                    )
+                                }
                             }
                             .Err(e) => {
                                 pkg_types.pg_rollback_quiet(mut conn)
@@ -944,6 +968,7 @@ priv fn run_starknet_locked_loop(
                     }
                     if pkg_db_stream.finalize_if_due(mut state) is .Some(fin_cur) {
                         pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
+                        log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
                     }
 
                     if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {

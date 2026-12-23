@@ -321,19 +321,20 @@ pub fn parse_rpc_envelope(body: str) -> std.json.Cursor fails { pkg_types.Indexe
 // ---------------------------------------------------------------------------
 
 priv fn push_json_string(mut out: str, s: str) {
-    out.push("\"")
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    buf.push_byte('"')
     for i in 0u64..s.len() {
         let b = s.byte(i)
         if b == '"' {
-            out.push("\\\"")
+            buf.push_str("\\\"")
         } else if b == '\\' {
-            out.push("\\\\")
+            buf.push_str("\\\\")
         } else {
-            let ch: view str = s[i..(i + 1u64)]
-            out.push("$ch")
+            buf.push_byte(b)
         }
     }
-    out.push("\"")
+    buf.push_byte('"')
+    out.push(buf.to_str() ?? "\"\"")
 }
 
 pub fn build_chain_id_request() -> str {
@@ -662,24 +663,83 @@ priv fn is_retryable_evm_json_rpc_body(body: str) -> bool {
     code == -1i64 || code == -32005i64 || code == -32603i64 || code == 429i64
 }
 
-pub fn evm_rpc_post(url: str, body: str) -> str needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+pub fn format_evm_http_status_err(status: u16, url: str, body_text: str) -> pkg_types.IndexerError {
+    let label = rpc_origin_label(url)
+    // Redact `url`, JSON-escaped `\/` form, and key-shaped path/query parts BEFORE truncating!
+    let redacted = pkg_types.redact_single_url_and_parts(body_text, url)
+    let preview = pkg_types.sanitize_http_error_preview(redacted, 200u64)
+    if preview.is_empty() {
+        pkg_types.IndexerError.Rpc("HTTP ${status} from ${label}")
+    } else {
+        pkg_types.IndexerError.Rpc("HTTP ${status} from ${label}: ${preview}")
+    }
+}
+
+pub fn evm_rpc_post(url: str, body: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let timeout = http.ClientTimeout {
         connect_ms: 10_000u64,
         headers_ms: 30_000u64,
         total_ms: 60_000u64,
         idle_ms: 30_000u64,
     }
+    let label = rpc_origin_label(url)
     let attempt: u64 = 0u64
+    let force_curl_tls12 = false
     while true {
-        let req = http.ClientRequest.post(url)
-            .with_json_body(body)
-            .with_timeout(timeout)
-            .with_max_response_bytes(EVM_RPC_MAX_RESPONSE_BYTES)
+        if force_curl_tls12 {
+            let curl_res: Result<(u16, str), pkg_types.IndexerError> = try {
+                pkg_types.curl_tls12_json_post(url, body, label, 60_000u64)?
+            }
+            match curl_res {
+                .Err(ce) => {
+                    if attempt >= EVM_RPC_MAX_RETRIES {
+                        fail ce
+                    }
+                    let delay_ms = evm_retry_delay_ms(attempt, .None)
+                    std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
+                    attempt += 1u64
+                    continue
+                }
+                .Ok((c_status, c_text)) => {
+                    if c_status < 200u16 || c_status >= 300u16 {
+                        if is_retryable_evm_http_status(c_status) && attempt < EVM_RPC_MAX_RETRIES {
+                            let delay_ms = evm_retry_delay_ms(attempt, .None)
+                            std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
+                            attempt += 1u64
+                            continue
+                        }
+                        fail format_evm_http_status_err(c_status, url, c_text)
+                    }
+                    if is_retryable_evm_json_rpc_body(c_text) && attempt < EVM_RPC_MAX_RETRIES {
+                        let delay_ms = evm_retry_delay_ms(attempt, .None)
+                        std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
+                        attempt += 1u64
+                        continue
+                    }
+                    return c_text
+                }
+            }
+        }
+
+        let req = try {
+            http.ClientRequest.post(url)
+                .with_header("Accept", "application/json")?
+                .with_json_body(body)
+                .with_timeout(timeout)
+                .with_max_response_bytes(EVM_RPC_MAX_RESPONSE_BYTES)
+        } catch {
+            e => fail pkg_types.IndexerError.Rpc("Invalid request header on ${label}: ${e}"),
+        }
         let resp_res = try { http.Client.execute(req)? }
         match resp_res {
             .Err(e) => {
+                let err_str = "${e}"
+                if pkg_types.is_tls12_server_hello_err(err_str) {
+                    force_curl_tls12 = true
+                    continue
+                }
                 if attempt >= EVM_RPC_MAX_RETRIES {
-                    fail pkg_types.IndexerError.Rpc("HTTP request failed on ${rpc_origin_label(url)}: ${e}")
+                    fail pkg_types.IndexerError.Rpc("HTTP request failed on ${label}: ${e}")
                 }
                 let delay_ms = evm_retry_delay_ms(attempt, .None)
                 std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
@@ -695,10 +755,11 @@ pub fn evm_rpc_post(url: str, body: str) -> str needs { http.Client, std.sys.Clo
                         attempt += 1u64
                         continue
                     }
-                    fail pkg_types.IndexerError.Rpc("HTTP ${resp.status} from ${rpc_origin_label(url)}")
+                    let err_body: str = try { std.text.from_utf8(resp.body)? } catch { _e => "" }
+                    fail format_evm_http_status_err(resp.status, url, err_body)
                 }
                 let text = try { std.text.from_utf8(resp.body)? } catch {
-                    _e => fail pkg_types.IndexerError.Rpc("Non-UTF-8 response body from ${rpc_origin_label(url)}"),
+                    _e => fail pkg_types.IndexerError.Rpc("Non-UTF-8 response body from ${label}"),
                 }
                 if is_retryable_evm_json_rpc_body(text) && attempt < EVM_RPC_MAX_RETRIES {
                     let delay_ms = evm_retry_delay_ms(attempt, retry_after)
@@ -713,7 +774,7 @@ pub fn evm_rpc_post(url: str, body: str) -> str needs { http.Client, std.sys.Clo
     ""
 }
 
-pub fn evm_eth_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+pub fn evm_eth_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let body = evm_rpc_post(url, build_chain_id_request())?
     parse_chain_id_response(body)?
 }
@@ -723,7 +784,7 @@ pub fn evm_eth_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock } fa
 pub fn evm_eth_get_block_by_number(
     endpoint: EvmRpcEndpoint,
     tag: EvmBlockTag,
-) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let req_body = build_get_block_by_number_request(tag)?
     let attempt: u64 = 0u64
     let max_retries = endpoint.null_block_retry.retry_count
@@ -752,7 +813,7 @@ pub fn evm_eth_get_logs(
     from_block: i64,
     to_block: i64,
     addresses: [abi.Address20],
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let req_body = build_get_logs_request(from_block, to_block, addresses)?
     let resp_body = evm_rpc_post(url, req_body)?
     parse_get_logs_response(resp_body)?
@@ -763,7 +824,7 @@ pub fn evm_eth_call(
     to: abi.Address20,
     data: [u8],
     block_tag: EvmBlockTag,
-) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let req_body = build_eth_call_request(to, data, block_tag)?
     let resp_body = evm_rpc_post(url, req_body)?
     parse_eth_call_response(resp_body)?

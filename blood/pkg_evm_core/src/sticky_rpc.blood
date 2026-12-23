@@ -99,7 +99,7 @@ priv fn sticky_select(mut s: StickyRpc, i: u64, now_ms: i64) -> bool {
     changed
 }
 
-priv fn sticky_verify(mut s: StickyRpc, i: u64) needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+priv fn sticky_verify(mut s: StickyRpc, i: u64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     if s.verified[i] {
         return
     }
@@ -130,7 +130,7 @@ priv fn sticky_probe(
     signal: TickSignal,
     must_pass: Option<i64>,
     now_ms: i64,
-) -> bool needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     if now_ms < s.next_probe_ms[i] {
         return false
     }
@@ -169,7 +169,7 @@ priv fn sticky_probe(
 
 /// Exact parity with `StickyRpc.start()`.
 /// Refuses immediately on mismatched `eth_chainId`; skips unreachable endpoints.
-pub fn StickyRpc.start(mut s: StickyRpc, now_ms: i64) needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+pub fn StickyRpc.start(mut s: StickyRpc, now_ms: i64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let last_err: pkg_types.IndexerError = pkg_types.IndexerError.Rpc("no RPC endpoint answered")
     for i in 0u64..s.endpoints.len() {
         let res = try { sticky_verify(mut s, i)? } catch {
@@ -194,7 +194,7 @@ pub fn StickyRpc.start_within(
     budget_ms: i64,
     min_delay_ms: i64,
     max_delay_ms: i64,
-) needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let since_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
     let attempt: u64 = 0u64
     while true {
@@ -225,7 +225,7 @@ pub fn StickyRpc.before_tick(
     mut s: StickyRpc,
     signal: TickSignal,
     now_ms: i64,
-) -> bool needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     if s.endpoints.len() < 2u64 {
         return false
     }
@@ -257,14 +257,14 @@ pub fn StickyRpc.before_tick(
 }
 
 /// Pass-through helpers guaranteed to talk to `s.current_endpoint()` only.
-pub fn StickyRpc.eth_chain_id(s: StickyRpc) -> i64 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+pub fn StickyRpc.eth_chain_id(s: StickyRpc) -> i64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     evm_eth_chain_id(s.current_url())?
 }
 
 pub fn StickyRpc.eth_get_block_by_number(
     s: StickyRpc,
     tag: EvmBlockTag,
-) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     evm_eth_get_block_by_number(s.current_endpoint(), tag)?
 }
 
@@ -273,7 +273,7 @@ pub fn StickyRpc.eth_get_logs(
     from_block: i64,
     to_block: i64,
     addresses: [abi.Address20],
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     evm_eth_get_logs(s.current_url(), from_block, to_block, addresses)?
 }
 
@@ -282,6 +282,6 @@ pub fn StickyRpc.eth_call(
     to: abi.Address20,
     data: [u8],
     block_tag: EvmBlockTag,
-) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     evm_eth_call(s.current_url(), to, data, block_tag)?
 }

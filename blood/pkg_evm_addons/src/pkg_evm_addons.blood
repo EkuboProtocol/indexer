@@ -506,10 +506,15 @@ pub fn json_rpc_post_outcome(
     }
     let attempt: u64 = 0u64
     while true {
-        let req = http.ClientRequest.post(rpc_url)
-            .with_json_body(body)
-            .with_timeout(timeout)
-            .with_max_response_bytes(ADDON_RPC_MAX_RESPONSE_BYTES)
+        let req = try {
+            http.ClientRequest.post(rpc_url)
+                .with_header("Accept", "application/json")?
+                .with_json_body(body)
+                .with_timeout(timeout)
+                .with_max_response_bytes(ADDON_RPC_MAX_RESPONSE_BYTES)
+        } catch {
+            e => return .TransportError("Invalid request header for ${method}: ${e}"),
+        }
         let resp = match (try http.Client.execute(req)) {
             .Ok(r) => r,
             .Err(e) => {
