@@ -570,7 +570,7 @@ test "sticky rpc refuses wrong chain id and fails over on read error" {
     let sticky = StickyRpc.new(move eps, StickyRpcOptions.defaults(4663i64), 1_000_000i64)?
 
     // Wrong chainId must fail immediately
-    let wrong_res = provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let wrong_res = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/rpc", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}")
         try { sticky.start(1_000_000i64)? }
     }
@@ -586,7 +586,7 @@ test "sticky rpc refuses wrong chain id and fails over on read error" {
         StickyEndpoint { label: "http://b.test", url: "http://b.test/b", suspect_log_count: 20_000u64 },
     ]
     let sticky2 = StickyRpc.new(move eps2, StickyRpcOptions.defaults(4663i64), 1_000_000i64)?
-    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
         sticky2.start(1_000_000i64)?
     }
@@ -708,7 +708,7 @@ test "sticky rpc stale head switch behind cursor reject and failback" {
         base_fee_per_gas: .None,
     }
 
-    provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
         sticky.start(now_ms)?
     }
@@ -719,7 +719,7 @@ test "sticky rpc stale head switch behind cursor reject and failback" {
     let _ = std.Vec.replace(mut sticky.verified, 1u64, true) ?? false
 
     // Stale head -> switch to B (200 > 100)
-    let switched = provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let switched = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/b", 200u16, ahead_head_b)
         sticky.before_tick(TickSignal {
             cursor_block: 100i64,
@@ -732,7 +732,7 @@ test "sticky rpc stale head switch behind cursor reject and failback" {
     assert sticky.current_suspect_log_count() == 25_000u64
 
     // Failback probe when A is behind cursor (100 < 150) must stay on B
-    let stayed = provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let stayed = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/a", 200u16, fresh_head_a.clone())
         sticky.before_tick(TickSignal {
             cursor_block: 150i64,
@@ -744,7 +744,7 @@ test "sticky rpc stale head switch behind cursor reject and failback" {
     assert sticky.current_index() == 1u64
 
     // Failback probe after cooldown when A >= cursor must switch back to A
-    let failed_back = provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+    let failed_back = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/a", 200u16, fresh_head_a)
         sticky.before_tick(TickSignal {
             cursor_block: 90i64,
@@ -914,4 +914,43 @@ test "v3 positions protocol fee withholding and ve33 vote weight applied" {
     assert deduped[0u64].swap_protocol_fee == uint.U256.from_u64(99u64)
     assert deduped[0u64].withdrawal_protocol_fee_divisor == uint.U256.from_u64(8u64)
     assert deduped[1u64].address == other_addr
+}
+
+test "tls 1.2 curl fallback config escaping trailer parsing and error helpers" {
+    assert pkg_types.escape_curl_config_quoted("https://example.test/v1/abc\"def\\ghi\n") == "https://example.test/v1/abc\\\"def\\\\ghi\\n"
+    let parsed = pkg_types.parse_curl_status_trailer("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x38\"}\n__HTTP_STATUS__:200")
+    let .Some((code, body)) = parsed else { assert false; return }
+    assert code == 200u16
+    assert body == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x38\"}"
+
+    // Non-ASCII multibyte UTF-8 characters (`límite`, `…`, `日本語`, 4-byte emoji) right before the trailer MUST NOT trap!
+    let utf8_body = "{\"error\":\"límite excedido … 日本語 🚀\"}"
+    let parsed_utf8 = pkg_types.parse_curl_status_trailer("${utf8_body}\n__HTTP_STATUS__:429")
+    let .Some((u_code, u_body)) = parsed_utf8 else { assert false; return }
+    assert u_code == 429u16
+    assert u_body == utf8_body
+
+    assert pkg_types.parse_curl_status_trailer("no trailer límite … 🚀") is .None
+    assert pkg_types.is_tls12_server_hello_err("tls closed: Error.Alert { code: 0, at: Phase.ServerHello }") == true
+    assert pkg_types.is_tls12_server_hello_err("Error.Protocol { rule: ..., at: Phase.ServerHello }") == true
+    assert pkg_types.is_tls12_server_hello_err("connection refused") == false
+    assert pkg_types.sanitize_http_error_preview("  {\n  \"error\": \"Too Many Requests límite …\" \t }\n", 80u64) == "{ \"error\": \"Too Many Requests límite …\" }"
+    // Truncating across multibyte UTF-8 boundaries must retreat to a valid codepoint boundary
+    let trunc_utf8 = pkg_types.sanitize_http_error_preview("límite … 🚀🚀🚀🚀🚀🚀🚀", 14u64)
+    assert trunc_utf8.ends_with("...")
+    assert pkg_types.log_level_rank(pkg_types.EnvMap.empty()) == 2u8
+
+    // `format_evm_http_status_err` MUST redact URL, JSON-escaped `\/` URL, bare key-shaped tokens,
+    // and query values BEFORE the 200-byte preview cut so a key straddling byte 200 never leaks!
+    let secret_key = "SuperSecretApiKey9876543210ABCDEF"
+    let q_secret = "QuerySecretToken1234567890XYZ"
+    let rpc_url = "https://arb.provider.test/custom/${secret_key}?customParam=${q_secret}"
+    let pad_185 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let err_with_boundary_key = "${pad_185} url=https:\\/\\/arb.provider.test\\/custom\\/${secret_key}?customParam=${q_secret} bare=${secret_key} q=${q_secret}"
+    let formatted = format_evm_http_status_err(429u16, rpc_url, err_with_boundary_key)
+    let f_str = "${formatted}"
+    assert !f_str.contains(secret_key)
+    assert !f_str.contains("SuperSecret")
+    assert !f_str.contains(q_secret)
+    assert !f_str.contains("QuerySecret")
 }

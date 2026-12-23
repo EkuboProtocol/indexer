@@ -77,6 +77,13 @@ RUN set -eux; \
             cp -a "$ld" "/rootfs$(dirname "$ld")/"; \
         fi; \
     done; \
+    cp -L /usr/bin/curl /rootfs/usr/local/bin/curl; \
+    chmod 0755 /rootfs/usr/local/bin/curl; \
+    for so in $(ldd /usr/bin/curl | awk '/=> \// {print $3}'); do \
+        mkdir -p "/rootfs$(dirname "$so")"; \
+        cp -L "$so" "/rootfs${so}"; \
+    done; \
+    chroot /rootfs /usr/local/bin/curl --version >/dev/null; \
     cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt; \
     printf 'passwd: files\ngroup: files\nhosts: files dns\n' > /rootfs/etc/nsswitch.conf; \
     printf 'root:x:0:0:root:/app:/bin/sh\nnobody:x:65534:65534:nobody:/app:/bin/sh\n' > /rootfs/etc/passwd; \

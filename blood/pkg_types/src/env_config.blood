@@ -136,7 +136,7 @@ priv fn known_host_env_keys_a() -> [str; 74] {
     ]
 }
 
-priv fn known_host_env_keys_b() -> [str; 36] {
+priv fn known_host_env_keys_b() -> [str; 38] {
     [
         "TOKEN_PRICE_SYNC_INTERVAL_MS",
         "MAX_QUOTER_REQUESTS_PER_MINUTE",
@@ -168,6 +168,8 @@ priv fn known_host_env_keys_b() -> [str; 36] {
         "SUPERVISOR_SHUTDOWN_TIMEOUT_MS",
         "SUPERVISOR_SPAWN_STAGGER_MS",
         "INDEXER_WORKER_NAME",
+        "AUDIT_DELAY_MS",
+        "AUDIT_REPORT_COUNTS",
         "PATH",
         "HOME",
         "TMPDIR",
@@ -586,6 +588,116 @@ priv fn is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
+/// Retreats `pos` to the nearest valid UTF-8 codepoint boundary `<= pos` (and `<= s.len()`),
+/// preventing `utf8_boundary` slice traps on multibyte UTF-8 text.
+pub fn floor_utf8_char_boundary(s: str, pos: u64) -> u64 {
+    if pos >= s.len() {
+        return s.len()
+    }
+    let p = pos
+    while p > 0u64 && (s.byte(p) & 0xC0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+/// Advances `pos` to the nearest valid UTF-8 codepoint boundary `>= pos` (clamped to `s.len()`).
+pub fn ceil_utf8_char_boundary(s: str, pos: u64) -> u64 {
+    if pos >= s.len() {
+        return s.len()
+    }
+    let p = pos
+    while p < s.len() && (s.byte(p) & 0xC0u8) == 0x80u8 {
+        p += 1u64
+    }
+    p
+}
+
+/// Byte-exact ASCII substring test at byte offset `pos` without string slicing (never traps on UTF-8).
+pub fn str_matches_ascii_at(s: str, pos: u64, pat: str) -> bool {
+    let plen = pat.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for k in 0u64..plen {
+        if s.byte(pos + k) != pat.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive ASCII substring test at byte offset `pos` without string slicing (`pat_lower` lowercase ASCII).
+pub fn str_matches_ascii_ignore_case_at(s: str, pos: u64, pat_lower: str) -> bool {
+    let plen = pat_lower.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for k in 0u64..plen {
+        let b = s.byte(pos + k)
+        let bl = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if bl != pat_lower.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `part` looks like a provider API key (`>= 16` `[A-Za-z0-9_-]` chars with a digit or uppercase letter).
+pub fn is_key_shaped_token(part: str) -> bool {
+    if part.len() < 16u64 {
+        return false
+    }
+    let has_digit_or_upper = false
+    for i in 0u64..part.len() {
+        let b = part.byte(i)
+        if !is_key_char(b) {
+            return false
+        }
+        if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') {
+            has_digit_or_upper = true
+        }
+    }
+    has_digit_or_upper
+}
+
+/// Byte-safe `scheme://user:pass@host` -> `scheme://<redacted>@host` scrubber (never slices mid-codepoint).
+pub fn redact_userinfo_bytes(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if str_matches_ascii_at(text, i, "://") {
+            out.push_str("://")
+            i += 3u64
+            let p = i
+            let at_pos: Option<u64> = .None
+            while p < n {
+                let b = text.byte(p)
+                if b == '@' {
+                    at_pos = .Some(p)
+                    break
+                }
+                if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '/' || b == '?' || b == '#' || b == '"' || b == '\'' || b == '\\' || b == '<' || b == '>' {
+                    break
+                }
+                p += 1u64
+            }
+            if at_pos is .Some(ap) {
+                if ap > i {
+                    out.push_str("<redacted>@")
+                    i = ap + 1u64
+                    continue
+                }
+            }
+            continue
+        }
+        out.push_byte(text.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? text
+}
+
 priv fn redact_alchemy_paths(text: str) -> str {
     // Pattern 1 & 2: `(/v\d+/)[A-Za-z0-9_-]{20,}` and `(/rpc/v\d+_\d+/)[A-Za-z0-9_-]{20,}`
     let out = std.bytes.Bytes.with_capacity(text.len())
@@ -601,7 +713,7 @@ priv fn redact_alchemy_paths(text: str) -> str {
                 let k = key_start
                 while k < n && is_key_char(text.byte(k)) { k += 1u64 }
                 if k - key_start >= 20u64 {
-                    out.push_bytes(text[i..key_start])
+                    for c in i..key_start { out.push_byte(text.byte(c)) }
                     out.push_str("<redacted>")
                     i = k
                     continue
@@ -609,7 +721,7 @@ priv fn redact_alchemy_paths(text: str) -> str {
             }
         }
         // Check `/rpc/v\d+_\d+/`
-        if i + 9u64 < n && text[i..(i + 6u64)] == "/rpc/v" && is_digit(text.byte(i + 6u64)) {
+        if i + 9u64 < n && str_matches_ascii_at(text, i, "/rpc/v") && is_digit(text.byte(i + 6u64)) {
             let p: u64 = i + 6u64
             while p < n && is_digit(text.byte(p)) { p += 1u64 }
             if p + 2u64 < n && text.byte(p) == '_' && is_digit(text.byte(p + 1u64)) {
@@ -620,7 +732,7 @@ priv fn redact_alchemy_paths(text: str) -> str {
                     let k = key_start
                     while k < n && is_key_char(text.byte(k)) { k += 1u64 }
                     if k - key_start >= 20u64 {
-                        out.push_bytes(text[i..key_start])
+                        for c in i..key_start { out.push_byte(text.byte(c)) }
                         out.push_str("<redacted>")
                         i = k
                         continue
@@ -650,13 +762,13 @@ priv fn redact_query_keys(text: str) -> str {
             let matched_len: u64 = 0u64
             for p_idx in 0u64..param_names.len() {
                 let pname = param_names[p_idx]
-                if i + pname.len() <= n && std.text.eq_ignore_ascii_case(text[i..(i + pname.len())], pname) {
+                if str_matches_ascii_ignore_case_at(text, i, pname) {
                     matched_len = pname.len()
                     break
                 }
             }
             if matched_len > 0u64 {
-                out.push_bytes(text[i..(i + matched_len)])
+                for c in i..(i + matched_len) { out.push_byte(text.byte(c)) }
                 i += matched_len
                 let val_start = i
                 while i < n {
@@ -679,7 +791,125 @@ priv fn redact_query_keys(text: str) -> str {
     out.to_str() ?? text
 }
 
-/// Exact parity with `src/_shared/redactSecrets.ts::redactSecrets(text, env)` (plus optional extra URLs).
+/// Extracts key-shaped path segments, query parameter values, and userinfo password from `url`
+/// so bare or JSON-escaped (`\/`) echoes in upstream error payloads are scrubbed before truncation.
+pub fn extract_url_secret_parts(raw_url: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let scheme_end = std.text.find_byte_in(raw_url, 0u64, raw_url.len(), ':')
+    let after_scheme: u64 = if str_matches_ascii_at(raw_url, scheme_end, "://") {
+        let auth_start = scheme_end + 3u64
+        let slash_or_end = std.text.find_byte_in(raw_url, auth_start, raw_url.len(), '/')
+        let q_or_end = std.text.find_byte_in(raw_url, auth_start, raw_url.len(), '?')
+        let auth_bound = std.num.min<u64>(slash_or_end, q_or_end)
+        let at_idx = std.text.find_byte_in(raw_url, auth_start, auth_bound, '@')
+        if at_idx < auth_bound {
+            let colon_idx = std.text.find_byte_in(raw_url, auth_start, at_idx, ':')
+            if colon_idx < at_idx {
+                let pw_v: view str = raw_url[(colon_idx + 1u64)..at_idx]
+                let pw = "$pw_v"
+                if pw.len() >= 8u64 {
+                    parts.push(pw)
+                }
+            }
+        }
+        auth_bound
+    } else {
+        0u64
+    }
+
+    if after_scheme < raw_url.len() {
+        let hash_idx = std.text.find_byte_in(raw_url, after_scheme, raw_url.len(), '#')
+        let q_idx = std.text.find_byte_in(raw_url, after_scheme, hash_idx, '?')
+        let path_v: view str = raw_url[after_scheme..q_idx]
+        let path_str = "$path_v"
+        let segs = path_str.split("/")
+        for i in 0u64..segs.len() {
+            if is_key_shaped_token(segs[i]) {
+                parts.push(segs[i].clone())
+            }
+        }
+        if q_idx + 1u64 < hash_idx {
+            let q_v: view str = raw_url[(q_idx + 1u64)..hash_idx]
+            let q_str = "$q_v"
+            let kvs = q_str.split("&")
+            for i in 0u64..kvs.len() {
+                let kv = kvs[i]
+                let eq = std.text.find_byte_in(kv, 0u64, kv.len(), '=')
+                let val: str = if eq + 1u64 < kv.len() {
+                    let vv: view str = kv[(eq + 1u64)..kv.len()]
+                    "$vv"
+                } else if eq == kv.len() {
+                    kv.clone()
+                } else {
+                    ""
+                }
+                if is_key_shaped_token(val) {
+                    parts.push(val)
+                }
+            }
+        }
+    }
+    parts
+}
+
+priv fn apply_single_url_replacements(text: str, raw_url: str, placeholder: str) -> str {
+    let out = text.clone()
+    let u = trim_ws(raw_url)
+    if u.is_empty() {
+        return out
+    }
+    if out.contains(u) {
+        out = out.replace(u, placeholder)
+    }
+    let u_esc = u.replace("/", "\\/")
+    if out.contains(u_esc) {
+        out = out.replace(u_esc, placeholder)
+    }
+    let parsed_u: Option<http.Url> = try { .Some(http.parse_url(u)?) } catch { _e => .None }
+    if parsed_u is .Some(pu) {
+        let norm = http.url_text(pu)
+        if !norm.is_empty() {
+            if out.contains(norm) {
+                out = out.replace(norm, placeholder)
+            }
+            let norm_esc = norm.replace("/", "\\/")
+            if out.contains(norm_esc) {
+                out = out.replace(norm_esc, placeholder)
+            }
+        }
+    }
+    let parts = extract_url_secret_parts(u)
+    // Sort longest secret part first
+    for a in 1u64..parts.len() {
+        let b = a
+        while b > 0u64 && parts[b - 1u64].len() < parts[b].len() {
+            let prev = parts[b - 1u64].clone()
+            let curr = parts[b].clone()
+            let _ = std.Vec.replace(mut parts, b - 1u64, move curr) ?? ""
+            let _ = std.Vec.replace(mut parts, b, move prev) ?? ""
+            b -= 1u64
+        }
+    }
+    for i in 0u64..parts.len() {
+        if out.contains(parts[i]) {
+            out = out.replace(parts[i], "<redacted>")
+        }
+    }
+    out
+}
+
+/// Redacts a single request `url` (whole, normalized, JSON-escaped `\/`, userinfo, key-shaped
+/// path/query tokens, and generic key patterns) BEFORE truncating an upstream HTTP error preview.
+pub fn redact_single_url_and_parts(text: str, url: str) -> str {
+    let out = apply_single_url_replacements(text, url, redacted_url_form(url))
+    out = redact_alchemy_paths(out)
+    out = redact_query_keys(out)
+    redact_userinfo_bytes(out)
+}
+
+/// Exact parity with `src/_shared/redactSecrets.ts::redactSecrets(text, env)` and
+/// `src/price-sync/redactLogs.ts` (including extra URLs, `COINGECKO_API_KEY`, `MONITOR_REPORT_TOKEN`,
+/// and `PG_CONNECTION_STRING`).
 pub fn redact_secrets_with_urls(text: str, env: EnvMap, extra_urls: [str]) -> str {
     let urls: Vec<str> = []
     let vars: [str; 3] = ["EVM_RPC_URL", "STARKNET_RPC_URL", "AUDIT_RPC_URL"]
@@ -714,13 +944,29 @@ pub fn redact_secrets_with_urls(text: str, env: EnvMap, extra_urls: [str]) -> st
     let out = text.clone()
     for u_idx in 0u64..urls.len() {
         let u = urls[u_idx]
-        if out.contains(u) {
-            out = out.replace(u, redacted_url_form(u))
+        out = apply_single_url_replacements(out, u, redacted_url_form(u))
+    }
+    let pg_vars: [str; 2] = ["PG_CONNECTION_STRING", "MONITOR_PG_CONNECTION_STRING"]
+    for p_idx in 0u64..pg_vars.len() {
+        if env.get_non_empty(pg_vars[p_idx]) is .Some(pg_raw) {
+            let pg_u = trim_ws(pg_raw)
+            if pg_u.len() >= 8u64 {
+                out = apply_single_url_replacements(out, pg_u, "<redacted pg connection string>")
+            }
+        }
+    }
+    let tok_vars: [str; 2] = ["COINGECKO_API_KEY", "MONITOR_REPORT_TOKEN"]
+    for t_idx in 0u64..tok_vars.len() {
+        if env.get_non_empty(tok_vars[t_idx]) is .Some(tok_raw) {
+            let tok = trim_ws(tok_raw)
+            if tok.len() >= 8u64 && out.contains(tok) {
+                out = out.replace(tok, "<redacted>")
+            }
         }
     }
     out = redact_alchemy_paths(out)
     out = redact_query_keys(out)
-    out
+    redact_userinfo_bytes(out)
 }
 
 pub fn redact_secrets(text: str, env: EnvMap) -> str {
@@ -792,4 +1038,203 @@ pub fn parse_chains_supervisor_json(json_str: str) -> Vec<ChainSupervisorEntry> 
         idx += 1u64
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Log level helpers (`LOG_LEVEL`: `error=0`, `warn=1`, `info=2`, `debug=3`)
+// ---------------------------------------------------------------------------
+
+pub fn log_level_rank(env: EnvMap) -> u8 {
+    match env.get_non_empty("LOG_LEVEL") {
+        .None => 2u8,
+        .Some(raw) => {
+            let t = trim_ws(raw)
+            if std.text.eq_ignore_ascii_case(t, "error") || std.text.eq_ignore_ascii_case(t, "silent") {
+                0u8
+            } else if std.text.eq_ignore_ascii_case(t, "warn") || std.text.eq_ignore_ascii_case(t, "warning") {
+                1u8
+            } else if std.text.eq_ignore_ascii_case(t, "debug") || std.text.eq_ignore_ascii_case(t, "trace") {
+                3u8
+            } else {
+                2u8
+            }
+        }
+    }
+}
+
+pub fn should_log_warn(env: EnvMap) -> bool { log_level_rank(env) >= 1u8 }
+pub fn should_log_info(env: EnvMap) -> bool { log_level_rank(env) >= 2u8 }
+pub fn should_log_debug(env: EnvMap) -> bool { log_level_rank(env) >= 3u8 }
+
+// ---------------------------------------------------------------------------
+// Zero-argv-secret TLS 1.2 fallback (`curl -K -` via stdin) & HTTP error preview
+// ---------------------------------------------------------------------------
+
+pub const USER_AGENT_HEADER_VALUE: str = "ekubo-indexer/1.0"
+pub const CURL_MAX_RESPONSE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Collapses ASCII whitespace/control bytes to single spaces while preserving valid UTF-8,
+/// then truncates cleanly on a UTF-8 codepoint boundary (`floor_utf8_char_boundary`).
+/// Callers MUST redact secrets before calling this function so partial secret prefixes cannot remain.
+pub fn sanitize_http_error_preview(raw: str, max_len: u64) -> str {
+    let trimmed = trim_ws(raw)
+    if trimmed.is_empty() || max_len == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_space = false
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        if is_ws {
+            if !prev_space && out.len() > 0u64 {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else if b >= 0x20u8 && b != 0x7fu8 {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let collapsed = trim_ws(out.to_str() ?? "")
+    if collapsed.len() <= max_len {
+        return collapsed
+    }
+    let cut = floor_utf8_char_boundary(collapsed, max_len)
+    let sub: view str = collapsed[0u64..cut]
+    let trimmed_sub = trim_ws("$sub")
+    "${trimmed_sub}..."
+}
+
+pub fn escape_curl_config_quoted(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn parse_curl_status_trailer(raw_stdout: str) -> Option<(u16, str)> {
+    let marker = "\n__HTTP_STATUS__:"
+    let mlen = marker.len()
+    if raw_stdout.len() < mlen + 3u64 {
+        return .None
+    }
+    let search_from: u64 = if raw_stdout.len() > mlen + 16u64 {
+        raw_stdout.len() - (mlen + 16u64)
+    } else {
+        0u64
+    }
+    let found: Option<u64> = .None
+    let pos = search_from
+    while pos + mlen <= raw_stdout.len() {
+        // Byte-level ASCII check avoids slicing across multibyte UTF-8 characters near the end of `raw_stdout`!
+        if str_matches_ascii_at(raw_stdout, pos, marker) {
+            found = .Some(pos)
+        }
+        pos += 1u64
+    }
+    let .Some(idx) = found else {
+        return .None
+    }
+    let body_view: view str = raw_stdout[0u64..idx]
+    let code_view: view str = raw_stdout[(idx + mlen)..raw_stdout.len()]
+    let code_trimmed = trim_ws("$code_view")
+    let status = try { std.num.parse_u16(code_trimmed)? } catch {
+        _e => return .None,
+    }
+    .Some((status, "$body_view"))
+}
+
+/// True when Blood's TLS-1.3-only `pkg/tls` handshake fails while awaiting `ServerHello`
+/// (`Error.Alert`, `Error.Protocol`, or `Error.Truncated` at `Phase.ServerHello`), which occurs
+/// when a third-party RPC endpoint (e.g. `bsc-mainnet.nodereal.io`) supports TLS 1.2 only.
+pub fn is_tls12_server_hello_err(err_msg: str) -> bool {
+    err_msg.contains("Phase.ServerHello")
+}
+
+/// Zero-argv-secret TLS 1.2+ HTTP JSON POST fallback via `curl -q -K -` (`stdin` config).
+/// Neither `url` nor `body` nor any secret env var ever appears in `argv` or child `environ`.
+pub fn curl_tls12_json_post(
+    url: str,
+    body: str,
+    label: str,
+    timeout_ms: u64,
+) -> (u16, str) needs { std.sys.Fs, std.sys.Process } fails { IndexerError } {
+    let curl_bin: str = if std.sys.Fs.exists("/usr/local/bin/curl") ?? false {
+        "/usr/local/bin/curl"
+    } else {
+        "/usr/bin/curl"
+    }
+    let max_time_secs = std.num.max<u64>(5u64, (timeout_ms + 999u64) / 1_000u64)
+    let connect_secs = std.num.min<u64>(10u64, max_time_secs)
+    let cfg = std.bytes.Bytes.with_capacity(url.len() + body.len() + 384u64)
+    cfg.push_str("globoff\n")
+    cfg.push_str("proto = \"=https,http\"\n")
+    cfg.push_str("max-filesize = ${CURL_MAX_RESPONSE_BYTES}\n")
+    cfg.push_str("url = \"${escape_curl_config_quoted(url)}\"\n")
+    cfg.push_str("user-agent = \"${USER_AGENT_HEADER_VALUE}\"\n")
+    cfg.push_str("header = \"Content-Type: application/json\"\n")
+    cfg.push_str("header = \"Accept: application/json\"\n")
+    cfg.push_str("connect-timeout = ${connect_secs}\n")
+    cfg.push_str("max-time = ${max_time_secs}\n")
+    cfg.push_str("silent\n")
+    cfg.push_str("show-error\n")
+    cfg.push_str("write-out = \"\\n__HTTP_STATUS__:%{http_code}\"\n")
+    cfg.push_str("data-binary = \"${escape_curl_config_quoted(body)}\"\n")
+
+    let clean_env: Vec<str> = if std.sys.Fs.exists("/etc/ssl/certs/ca-certificates.crt") ?? false {
+        [
+            "PATH=/usr/local/bin:/usr/bin:/bin",
+            "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+            "HOME=/tmp",
+        ]
+    } else {
+        [
+            "PATH=/usr/local/bin:/usr/bin:/bin",
+            "HOME=/tmp",
+        ]
+    }
+
+    let cmd = std.sys.Command {
+        program: curl_bin,
+        args: ["-q", "-K", "-"],
+        cwd: ".",
+        env: .Some(move clean_env),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: (max_time_secs + 5u64) * 1_000_000_000u64,
+        raw_win_args: .None,
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        e => fail IndexerError.Rpc("TLS 1.2 curl fallback spawn failed on ${label}: ${e}"),
+    }
+    let write_res = try { child.write_all(cfg.view_of())? }
+    let out = try { child.close()? } catch {
+        e => fail IndexerError.Rpc("TLS 1.2 curl fallback wait failed on ${label}: ${e}"),
+    }
+    if write_res is .Err(we) {
+        fail IndexerError.Rpc("TLS 1.2 curl fallback stdin failed on ${label}: ${we}")
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let safe_err = sanitize_http_error_preview(redact_single_url_and_parts(out.stderr, url), 200u64)
+        fail IndexerError.Rpc("TLS 1.2 curl fallback failed on ${label}: ${safe_err}")
+    }
+    let .Some((status, resp_body)) = parse_curl_status_trailer(out.stdout) else {
+        fail IndexerError.Rpc("TLS 1.2 curl fallback missing status trailer on ${label}")
+    }
+    (status, resp_body)
 }

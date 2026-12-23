@@ -688,3 +688,39 @@ test "coingecko malformed json and incomplete credits fail explicitly" {
     assert info.remaining == 400_000.0
     assert info.remaining_pct > 79.9 && info.remaining_pct < 80.1
 }
+
+test "multibyte utf8 redaction elision quota scanning and price sync secret scrubbing" {
+    let cl_key = "ChainlinkCustomKey1234567890ABCD"
+    let q_key = "QueryProviderSecret9876543210ZYX"
+    let cg_key = "CG-ProSecretKey1234567890"
+    let pg_pw = "PgSuperSecretPw9876"
+    let cl_url = "https://cl.provider.example/custom/${cl_key}?authKey=${q_key}"
+    let pg_url = "postgresql://ekubo:${pg_pw}@db.example:25060/defaultdb?sslmode=require"
+
+    let env = pkg_types.EnvMap.empty()
+    env.set("COINGECKO_API_KEY", cg_key)
+    env.set("PG_CONNECTION_STRING", pg_url)
+
+    // Multibyte UTF-8 characters (`límite`, `…`, `日本語`, `🚀`) interleaved with URLs, userinfo, and keys
+    let dirty = "Fallo límite … 🚀 en ${cl_url} y https://user:${pg_pw}@other.host/v2/AlchemyKey12345678901234567890?apikey=SecretQ cg=${cg_key} q=${q_key}"
+    let clean = redact_price_sync_text(dirty, [cl_url.clone()], env)
+    assert !clean.contains(cl_key)
+    assert !clean.contains(q_key)
+    assert !clean.contains(cg_key)
+    assert !clean.contains(pg_pw)
+    assert !clean.contains("AlchemyKey12345678901234567890")
+    assert !clean.contains("SecretQ")
+
+    // Monitor `redact_gap_text` -> `elide` -> `redact_gap_text` across `…` (Opus P1-5 regression vector!)
+    let pairs = create_gap_redactor_pairs([cl_url], .Some(pg_url))
+    let long_utf8 = "Error límite … 日本語 🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀 key=${cl_key} q=${q_key} pw=${pg_pw} fin … 🚀"
+    let first_red = redact_gap_text(long_utf8, pairs)
+    let elided = elide(first_red, 55u64)
+    let re_redacted = redact_gap_text(elided, pairs)
+    assert !re_redacted.contains(cl_key)
+    assert !re_redacted.contains(q_key)
+    assert !re_redacted.contains(pg_pw)
+
+    // `contains_error_code_10006` on multibyte UTF-8 error message
+    assert contains_error_code_10006("{\"msg\":\"límite mensual … 🚀\",\"error_code\": 10006}") == true
+}

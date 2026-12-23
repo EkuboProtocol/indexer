@@ -239,7 +239,7 @@ pub fn fetch_json_text(
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
         let err_body = match body_res {
-            .Ok(b) => b,
+            .Ok(b) => pkg_types.sanitize_http_error_preview(pkg_types.redact_single_url_and_parts(b, url), 320u64),
             .Err(msg) => "<undecodable response body: ${msg}>",
         }
         fail PriceSyncError.new(source, operation, "${resp.status}: ${err_body}")
@@ -255,13 +255,14 @@ pub fn fetch_json_text(
 }
 
 /// Performs an HTTP POST with JSON body returning the UTF-8 response body on 2xx.
+/// Falls back to zero-argv-secret `curl -K -` (`stdin`) if a third-party RPC only supports TLS 1.2.
 pub fn post_json_text(
     source: str,
     operation: str,
     url: str,
     json_body: str,
     timeout_ms: u64,
-) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
     let timeout = http.ClientTimeout {
         connect_ms: timeout_ms,
         headers_ms: timeout_ms,
@@ -278,33 +279,56 @@ pub fn post_json_text(
         e => fail PriceSyncError.new(source, operation, "invalid request header: ${e}"),
     }
     let cfg = pkg_types.default_http_fetch_config()
-    let resp = try {
-        provide { http.DnsLookup, http.ClientFetch(cfg) } {
+    let resp_res: Result<http.ClientResponse, str> = try {
+        let r = provide { http.DnsLookup, http.ClientFetch(cfg) } {
             http.Client.execute(req)?
         }
-    } catch {
-        e => fail PriceSyncError.new(source, operation, "${e}"),
-    }
-    let body_res: Result<str, str> = try {
-        Result.Ok(resp.text()?)
+        Result.Ok(r)
     } catch {
         e => Result.Err("${e}"),
     }
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        let err_body = match body_res {
-            .Ok(b) => b,
-            .Err(msg) => "<undecodable response body: ${msg}>",
+    match resp_res {
+        .Err(err_msg) => {
+            if pkg_types.is_tls12_server_hello_err(err_msg) {
+                let (c_status, c_body) = try {
+                    pkg_types.curl_tls12_json_post(url, json_body, source, timeout_ms)?
+                } catch {
+                    ce => fail PriceSyncError.new(source, operation, "${ce}"),
+                }
+                if c_status < 200u16 || c_status >= 300u16 {
+                    let safe_cb = pkg_types.sanitize_http_error_preview(pkg_types.redact_single_url_and_parts(c_body, url), 320u64)
+                    fail PriceSyncError.new(source, operation, "${c_status}: ${safe_cb}")
+                }
+                if pkg_types.trim_ws(c_body).is_empty() {
+                    fail PriceSyncError.new(source, operation, "empty HTTP response body")
+                }
+                return c_body
+            }
+            fail PriceSyncError.new(source, operation, pkg_types.redact_single_url_and_parts(err_msg, url))
         }
-        fail PriceSyncError.new(source, operation, "${resp.status}: ${err_body}")
+        .Ok(resp) => {
+            let body_res: Result<str, str> = try {
+                Result.Ok(resp.text()?)
+            } catch {
+                e => Result.Err("${e}"),
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                let err_body = match body_res {
+                    .Ok(b) => pkg_types.sanitize_http_error_preview(pkg_types.redact_single_url_and_parts(b, url), 320u64),
+                    .Err(msg) => "<undecodable response body: ${msg}>",
+                }
+                fail PriceSyncError.new(source, operation, "${resp.status}: ${err_body}")
+            }
+            let body = match body_res {
+                .Ok(b) => b,
+                .Err(msg) => fail PriceSyncError.new(source, operation, "failed to decode UTF-8 response body: ${msg}"),
+            }
+            if pkg_types.trim_ws(body).is_empty() {
+                fail PriceSyncError.new(source, operation, "empty HTTP response body")
+            }
+            body
+        }
     }
-    let body = match body_res {
-        .Ok(b) => b,
-        .Err(msg) => fail PriceSyncError.new(source, operation, "failed to decode UTF-8 response body: ${msg}"),
-    }
-    if pkg_types.trim_ws(body).is_empty() {
-        fail PriceSyncError.new(source, operation, "empty HTTP response body")
-    }
-    body
 }
 
 /// Minimal percent-encoder for URL query parameter values (keeps unreserved + `,`).

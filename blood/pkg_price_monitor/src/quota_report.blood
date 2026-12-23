@@ -143,7 +143,7 @@ pub fn contains_error_code_10006(msg: str) -> bool {
     let n = msg.len()
     let i: u64 = 0u64
     while i + needle.len() < n {
-        if msg[i..(i + needle.len())] == needle {
+        if pkg_types.str_matches_ascii_at(msg, i, needle) {
             let p = i + needle.len()
             while p < n && (msg.byte(p) == ' ' || msg.byte(p) == '\t' || msg.byte(p) == '\r' || msg.byte(p) == '\n') {
                 p += 1u64
@@ -153,7 +153,7 @@ pub fn contains_error_code_10006(msg: str) -> bool {
                 while p < n && (msg.byte(p) == ' ' || msg.byte(p) == '\t' || msg.byte(p) == '\r' || msg.byte(p) == '\n') {
                     p += 1u64
                 }
-                if p + 5u64 <= n && msg[p..(p + 5u64)] == "10006" {
+                if pkg_types.str_matches_ascii_at(msg, p, "10006") {
                     if p + 5u64 == n { return true }
                     let nxt = msg.byte(p + 5u64)
                     let is_word = (nxt >= 'a' && nxt <= 'z') || (nxt >= 'A' && nxt <= 'Z') || (nxt >= '0' && nxt <= '9') || nxt == '_'
@@ -459,7 +459,7 @@ priv fn extract_kv_field(text: str, name: str) -> Option<str> {
             let prev = text.byte(i - 1u64)
             !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_')
         }
-        if boundary_ok && text[i..(i + pat.len())] == pat {
+        if boundary_ok && pkg_types.str_matches_ascii_at(text, i, pat) {
             let vs = i + pat.len()
             let ve = vs
             while ve < n && text.byte(ve) != ' ' && text.byte(ve) != '\t' && text.byte(ve) != '\r' && text.byte(ve) != '\n' {
@@ -568,7 +568,7 @@ pub fn evaluate_quota_log_rules(
         }
         if due {
             state.last_quota_alert_ms = .Some(ex.at_ms)
-            let end_d = std.num.min<u64>(300u64, ex.text.len())
+            let end_d = pkg_types.floor_utf8_char_boundary(ex.text, std.num.min<u64>(300u64, ex.text.len()))
             let snippet: view str = ex.text[0u64..end_d]
             findings.push(QuotaLogFinding { kind: "quota_exhausted", detail: "${ex.at} ${snippet}" })
         }

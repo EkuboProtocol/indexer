@@ -98,11 +98,17 @@ pub fn NoBlocksWatchdog.elapsed_ms(w: NoBlocksWatchdog, now_ms: i64) -> i64 {
 }
 
 pub fn log_worker_info(wtag: str, msg: str, env: pkg_types.EnvMap) needs { std.sys.Stdio } {
+    if !pkg_types.should_log_info(env) {
+        return
+    }
     let red = pkg_types.redact_secrets(msg, env)
     let _ = try std.sys.Stdio.write_out("[${wtag}] ${red}\n")
 }
 
 pub fn log_worker_warn(wtag: str, msg: str, env: pkg_types.EnvMap) needs { std.sys.Stdio } {
+    if !pkg_types.should_log_warn(env) {
+        return
+    }
     let red = pkg_types.redact_secrets(msg, env)
     std.sys.Stdio.eprintln("[${wtag}] warn: ${red}")
 }

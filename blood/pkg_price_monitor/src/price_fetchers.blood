@@ -675,7 +675,9 @@ pub fn ChainlinkCatalogCache.get_or_fetch(
         .Err(e) => {
             if cache.entries.get_view(catalog_url) is .Some(cached) {
                 let saved = cached.catalog_json.clone()
-                std.sys.Stdio.eprintln("Failed to refresh Chainlink feed catalog ${catalog_url}; using cached catalog: ${e.format()}")
+                let safe_cat = pkg_types.redact_single_url_and_parts(catalog_url, catalog_url)
+                let safe_err = pkg_types.redact_single_url_and_parts(e.format(), catalog_url)
+                std.sys.Stdio.eprintln("Failed to refresh Chainlink feed catalog ${safe_cat}; using cached catalog: ${safe_err}")
                 cache.entries.insert(catalog_url.clone(), CachedCatalogEntry { catalog_json: saved.clone(), last_attempt_ms: now_ms })
                 saved
             } else {
@@ -685,7 +687,7 @@ pub fn ChainlinkCatalogCache.get_or_fetch(
     }
 }
 
-priv fn rpc_call_json_result(rpc_url: str, method: str, params_json: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+priv fn rpc_call_json_result(rpc_url: str, method: str, params_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
     let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params_json}}"
     let body = post_json_text("cl1", "rpc ${method}", rpc_url, payload, PRICE_HTTP_TIMEOUT_MS)?
     let cur = std.json.Cursor.new(body)
@@ -711,7 +713,7 @@ pub fn fetch_chainlink_token_prices_via_rpc(
     chain_id: i64,
     config: ChainlinkChainConfig,
     mut verified_cache: Map<str, bool>,
-) -> (Vec<(abi.Address20, ChainlinkPriceObservation)>, Map<str, bool>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> (Vec<(abi.Address20, ChainlinkPriceObservation)>, Map<str, bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     if config.feeds.is_empty() {
         return ([], verified_cache.clone())
     }
@@ -873,7 +875,7 @@ pub fn run_chainlink_job(
     mut catalog_cache: ChainlinkCatalogCache,
     mut round_tracker: ChainlinkRoundTracker,
     mut verified_cache: Map<str, bool>,
-) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     let feeds_by_tok = Map.new<str, ChainlinkFeedConfig>()
     let feed_keys: Vec<str> = []
     for i in 0u64..cfg.feeds.len() {
@@ -1059,17 +1061,36 @@ pub fn fetch_quoter_tokens_with_tvl(
     out
 }
 
-pub fn run_quoter_job(
+@derive(Copy, Eq, Show)
+pub struct QuoterJobStats {
+    pub inserted: i64
+    pub quoted: u64
+    pub total: u64
+    pub no_route: u64
+    pub impact_skipped: u64
+    pub failed: u64
+}
+
+priv fn is_expected_quoter_no_route(err: PriceSyncError) -> bool {
+    err.message.starts_with("404:") && err.message.contains("insufficient_liquidity")
+}
+
+pub fn run_quoter_job_detailed(
     mut conn: pg.Conn,
     spec: QuoterJobSpec,
     base_url: str,
     spacer: LaunchSpacer,
-) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+    log_each_no_route: bool,
+) -> QuoterJobStats needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     let tokens = fetch_quoter_tokens_with_tvl(mut conn, spec.chain_id)?
+    let total_tokens = tokens.len()
     let amount_out = uint.U256.from_u64(spec.quote_amount).wrapping_mul(pow10_u256(spec.decimals))
     let amount_out_str = std.text.show(amount_out)
-    let updates: Vec<PriceUpdate> = []
-    for i in 0u64..tokens.len() {
+    let quoted_pairs: Vec<(uint.U256, f64)> = []
+    let no_route_count: u64 = 0u64
+    let impact_skipped_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    for i in 0u64..total_tokens {
         let tok = tokens[i]
         let tok_hex = to_hex_token_address(tok.token_address)
         let url = "${base_url}/${spec.chain_id}/-${amount_out_str}/${spec.address}/${tok_hex}"
@@ -1079,31 +1100,84 @@ pub fn run_quoter_job(
         } catch { e => Result.Err(e) }
         match body_res {
             .Err(e) => {
-                std.sys.Stdio.eprintln(e.format())
+                if is_expected_quoter_no_route(e) {
+                    no_route_count += 1u64
+                    if log_each_no_route {
+                        std.sys.Stdio.eprintln(e.format())
+                    }
+                } else {
+                    failed_count += 1u64
+                    std.sys.Stdio.eprintln(e.format())
+                }
             }
             .Ok(body) => {
                 let cur = std.json.Cursor.new(body)
                 let tc_opt = try { cur.opt_field("total_calculated")? } catch { _e => .None }
-                let .Some(tc_cur) = tc_opt else { continue }
-                let tc_str = try { tc_cur.as_str()? } catch { _e => continue }
+                let .Some(tc_cur) = tc_opt else {
+                    failed_count += 1u64
+                    continue
+                }
+                let tc_str = try { tc_cur.as_str()? } catch {
+                    _e => {
+                        failed_count += 1u64
+                        continue
+                    }
+                }
                 let pi_opt: Option<f64> = match try { cur.opt_field("price_impact")? } catch { _e => .None } {
                     .Some(pc) => try { .Some(pc.as_f64()?) } catch { _e => .None },
                     .None => .None,
                 }
-                if price_from_quote(tc_str, pi_opt, tok.token_decimals, spec.quote_amount, spec.max_impact) is .Some(usd_price) {
-                    updates.push(PriceUpdate {
-                        chain_id: spec.chain_id,
-                        token_address: tok.token_address,
-                        timestamp_ms: now_epoch_ms(),
-                        usd_price,
-                        valid_until_ms: .None,
-                    })
+                match price_from_quote(tc_str, pi_opt, tok.token_decimals, spec.quote_amount, spec.max_impact) {
+                    .Some(usd_price) => quoted_pairs.push((tok.token_address, usd_price)),
+                    .None => impact_skipped_count += 1u64,
                 }
             }
         }
     }
-    if updates.is_empty() { return 0i64 }
-    persist_price_updates(mut conn, "qp1", updates, default_price_validity_ms(spec.interval_ms))?
+    let quoted_count = quoted_pairs.len()
+    if quoted_pairs.is_empty() {
+        return QuoterJobStats {
+            inserted: 0i64,
+            quoted: 0u64,
+            total: total_tokens,
+            no_route: no_route_count,
+            impact_skipped: impact_skipped_count,
+            failed: failed_count,
+        }
+    }
+    // Stamp at batch persist time (matching TypeScript `toPriceUpdates` at end of `quoter.plan`)
+    // so early tokens in a multi-token chain receive the full 180s validity window.
+    let stamped_ms = now_epoch_ms()
+    let updates: Vec<PriceUpdate> = Vec.with_capacity(quoted_count)
+    for i in 0u64..quoted_count {
+        let (addr, usd_price) = quoted_pairs[i]
+        updates.push(PriceUpdate {
+            chain_id: spec.chain_id,
+            token_address: addr,
+            timestamp_ms: stamped_ms,
+            usd_price,
+            valid_until_ms: .None,
+        })
+    }
+    let ins = persist_price_updates(mut conn, "qp1", updates, default_price_validity_ms(spec.interval_ms))?
+    QuoterJobStats {
+        inserted: ins,
+        quoted: quoted_count,
+        total: total_tokens,
+        no_route: no_route_count,
+        impact_skipped: impact_skipped_count,
+        failed: failed_count,
+    }
+}
+
+pub fn run_quoter_job(
+    mut conn: pg.Conn,
+    spec: QuoterJobSpec,
+    base_url: str,
+    spacer: LaunchSpacer,
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+    let stats = run_quoter_job_detailed(mut conn, spec, base_url, spacer, false)?
+    stats.inserted
 }
 
 // ---------------------------------------------------------------------------
@@ -1852,19 +1926,40 @@ pub fn create_price_sync_job_metas(cfg: PriceSyncConfig) -> Vec<PriceSyncJobMeta
     out
 }
 
+pub fn collect_chainlink_rpc_urls(cfg: PriceSyncConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..cfg.chainlink_config.len() {
+        let urls = cfg.chainlink_config[i].rpc_urls
+        for j in 0u64..urls.len() {
+            out.push(urls[j].clone())
+        }
+        if cfg.chainlink_config[i].catalog_url is .Some(cu) {
+            if !cu.is_empty() {
+                out.push(cu.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn redact_price_sync_text(text: str, cl_urls: [str], env: pkg_types.EnvMap) -> str {
+    pkg_types.redact_secrets_with_urls(text, env, cl_urls)
+}
+
 /// Executes one deterministic pass of all enabled price-sync jobs + expiration refresh
 /// + optional CoinGecko credits check. Absorbs per-job failures with logged errors.
 pub fn run_price_sync_once(
     env: pkg_types.EnvMap,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     let cfg = load_price_sync_config(env)?
+    let cl_urls = collect_chainlink_rpc_urls(cfg)
     let metas = create_price_sync_job_metas(cfg)
     validate_price_sync_jobs(metas)?
 
     let conn = try {
         pkg_types.connect_postgres_for_env(cfg.pg_connection_string, env, "price-sync")?
     } catch {
-        e => fail PriceSyncError.new("config", "connect postgres", "${e}"),
+        e => fail PriceSyncError.new("config", "connect postgres", redact_price_sync_text("${e}", cl_urls.view_of(), env)),
     }
     defer conn.close()
 
@@ -1888,7 +1983,10 @@ pub fn run_price_sync_once(
                 let n = run_chainlink_job(mut conn, cl_cfg, cfg.chainlink_interval_ms, cfg.chainlink_catalog_refresh_interval_ms, mut cl_cache, mut cl_tracker, mut cl_verified)?
                 let _ = try std.sys.Stdio.write_out("Price sync job ${cl_cfg.chain_id}:cl1 completed: ${n} inserted\n")
             } catch {
-                e => std.sys.Stdio.eprintln("Price sync job ${cl_cfg.chain_id}:cl1 failed: ${e.format()}"),
+                e => {
+                    let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
+                    std.sys.Stdio.eprintln("Price sync job ${cl_cfg.chain_id}:cl1 failed: ${red}")
+                }
             }
         }
     }
@@ -1907,7 +2005,10 @@ pub fn run_price_sync_once(
             let n = run_sushiswap_job(mut conn, sp, cfg.sushiswap_base_url)?
             let _ = try std.sys.Stdio.write_out("Price sync job ${sp.chain_id}:ss1 completed: ${n} inserted\n")
         } catch {
-            e => std.sys.Stdio.eprintln("Price sync job ${sp.chain_id}:ss1 failed: ${e.format()}"),
+            e => {
+                let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
+                std.sys.Stdio.eprintln("Price sync job ${sp.chain_id}:ss1 failed: ${red}")
+            }
         }
     }
 
@@ -1919,7 +2020,10 @@ pub fn run_price_sync_once(
             let n = run_quoter_job(mut conn, sp, cfg.quoter_base_url, spacer)?
             let _ = try std.sys.Stdio.write_out("Price sync job ${sp.chain_id}:qp1 completed: ${n} inserted\n")
         } catch {
-            e => std.sys.Stdio.eprintln("Price sync job ${sp.chain_id}:qp1 failed: ${e.format()}"),
+            e => {
+                let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
+                std.sys.Stdio.eprintln("Price sync job ${sp.chain_id}:qp1 failed: ${red}")
+            }
         }
     }
 
@@ -1930,7 +2034,10 @@ pub fn run_price_sync_once(
                 let n = run_coingecko_native_job(mut conn, cfg.coingecko_native_interval_ms, default_coingecko_native_mappings(), cfg.coingecko_base_url, key, quota_gate)?
                 let _ = try std.sys.Stdio.write_out("Price sync job cgn completed: ${n} inserted\n")
             } catch {
-                e => std.sys.Stdio.eprintln("Price sync job cgn failed: ${e.format()}"),
+                e => {
+                    let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
+                    std.sys.Stdio.eprintln("Price sync job cgn failed: ${red}")
+                }
             }
         }
         if cfg.coingecko_interval_ms > 0i64 {
@@ -1942,7 +2049,10 @@ pub fn run_price_sync_once(
                     let n = run_coingecko_token_job(mut conn, sp, mut st, cfg.coingecko_base_url, key, quota_gate)?
                     let _ = try std.sys.Stdio.write_out("Price sync job ${sp.chain_id}:cg1 completed: ${n} inserted\n")
                 } catch {
-                    e => std.sys.Stdio.eprintln("Price sync job ${sp.chain_id}:cg1 failed: ${e.format()}"),
+                    e => {
+                        let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
+                        std.sys.Stdio.eprintln("Price sync job ${sp.chain_id}:cg1 failed: ${red}")
+                    }
                 }
             }
         }
@@ -1953,20 +2063,29 @@ pub fn run_price_sync_once(
         let n = run_native_mirror_job(mut conn, 1i64, default_native_mirror_to_chains(), cfg.default_interval_ms)?
         let _ = try std.sys.Stdio.write_out("Price sync job em1 completed: ${n} inserted\n")
     } catch {
-        e => std.sys.Stdio.eprintln("Price sync job em1 failed: ${e.format()}"),
+        e => {
+            let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
+            std.sys.Stdio.eprintln("Price sync job em1 failed: ${red}")
+        }
     }
     let _ = try {
         let n = run_bridge_mirror_job(mut conn, default_bridge_mirror_chains(), cfg.default_interval_ms)?
         let _ = try std.sys.Stdio.write_out("Price sync job bm1 completed: ${n} inserted\n")
     } catch {
-        e => std.sys.Stdio.eprintln("Price sync job bm1 failed: ${e.format()}"),
+        e => {
+            let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
+            std.sys.Stdio.eprintln("Price sync job bm1 failed: ${red}")
+        }
     }
 
     // Expire stale prices
     let _ = try {
         refresh_expired_prices(mut conn)?
     } catch {
-        e => std.sys.Stdio.eprintln("Failed to expire stale token prices: ${e.format()}"),
+        e => {
+            let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
+            std.sys.Stdio.eprintln("Failed to expire stale token prices: ${red}")
+        }
     }
 }
 
@@ -2074,7 +2193,16 @@ priv fn run_quoter_worker(
                 match claim.idx {
                     .Some(i) => {
                         let chain_started = now_epoch_ms()
-                        let _ = try { let _ = run_quoter_job(mut conn, quoter_specs[i], quoter_base_url, spacer)? } catch {
+                        let log_no_route = pkg_types.should_log_debug(qp_env)
+                        let _ = try {
+                            let st = run_quoter_job_detailed(mut conn, quoter_specs[i], quoter_base_url, spacer, log_no_route)?
+                            if pkg_types.should_log_info(qp_env) {
+                                let elapsed = now_epoch_ms() - chain_started
+                                let _ = try std.sys.Stdio.write_out(
+                                    "Price sync job ${quoter_specs[i].chain_id}:qp1 completed in ${elapsed} ms: ${st.inserted} updates inserted (${st.quoted}/${st.total} quoted, ${st.no_route} insufficient_liquidity, ${st.impact_skipped} impact_skipped, ${st.failed} errors)\n"
+                                )
+                            }
+                        } catch {
                             e => {
                                 let red = pkg_types.redact_secrets(e.format(), qp_env)
                                 std.sys.Stdio.eprintln("Price sync job ${quoter_specs[i].chain_id}:qp1 failed: ${red}")
@@ -2119,8 +2247,9 @@ priv fn run_quoter_worker(
 pub fn run_price_sync_daemon(
     env: pkg_types.EnvMap,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { PriceSyncError } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { PriceSyncError } {
     let cfg = load_price_sync_config(env)?
+    let cl_urls = collect_chainlink_rpc_urls(cfg)
     let metas = create_price_sync_job_metas(cfg)
     validate_price_sync_jobs(metas)?
 
@@ -2223,7 +2352,14 @@ pub fn run_price_sync_daemon(
                     let sushi_specs = default_sushiswap_specs(cfg.default_interval_ms)
                     for i in 0u64..sushi_specs.len() {
                         if cancel.is_cancelled() || ss_conn.is_closed() { break }
-                        let _ = try { let _ = run_sushiswap_job(mut ss_conn, sushi_specs[i], cfg.sushiswap_base_url)? } catch {
+                        let job_t0 = now_epoch_ms()
+                        let _ = try {
+                            let n = run_sushiswap_job(mut ss_conn, sushi_specs[i], cfg.sushiswap_base_url)?
+                            if pkg_types.should_log_info(ss_env) {
+                                let elapsed = now_epoch_ms() - job_t0
+                                let _ = try std.sys.Stdio.write_out("Price sync job ${sushi_specs[i].chain_id}:ss1 completed in ${elapsed} ms: ${n} updates inserted\n")
+                            }
+                        } catch {
                             e => {
                                 let red = pkg_types.redact_secrets(e.format(), ss_env)
                                 std.sys.Stdio.eprintln("Price sync job ${sushi_specs[i].chain_id}:ss1 failed: ${red}")
@@ -2317,7 +2453,19 @@ pub fn run_price_sync_daemon(
 
                                 let now_cg = now_epoch_ms()
                                 if now_cg >= next_cgn_ms && cfg.coingecko_native_interval_ms > 0i64 {
-                                    let _ = try { let _ = run_coingecko_native_job(mut cg_conn, cfg.coingecko_native_interval_ms, default_coingecko_native_mappings(), cfg.coingecko_base_url, key, quota_gate)? } catch {
+                                    let job_t0 = now_epoch_ms()
+                                    let gate_was_open = quota_gate.is_open()
+                                    let _ = try {
+                                        let n = run_coingecko_native_job(mut cg_conn, cfg.coingecko_native_interval_ms, default_coingecko_native_mappings(), cfg.coingecko_base_url, key, quota_gate)?
+                                        if pkg_types.should_log_info(cg_env) {
+                                            let elapsed = now_epoch_ms() - job_t0
+                                            if !gate_was_open || !quota_gate.is_open() {
+                                                let _ = try std.sys.Stdio.write_out("Price sync job cgn skipped in ${elapsed} ms (quota_paused)\n")
+                                            } else {
+                                                let _ = try std.sys.Stdio.write_out("Price sync job cgn completed in ${elapsed} ms: ${n} updates inserted\n")
+                                            }
+                                        }
+                                    } catch {
                                         e => {
                                             let red = pkg_types.redact_secrets(e.format(), cg_env)
                                             std.sys.Stdio.eprintln("Price sync job cgn failed: ${red}")
@@ -2329,7 +2477,19 @@ pub fn run_price_sync_daemon(
                                     for i in 0u64..cg_specs.len() {
                                         if cancel.is_cancelled() || cg_conn.is_closed() { break }
                                         if now_epoch_ms() >= next_cg1_ms_by_chain[i] {
-                                            let _ = try { let _ = run_coingecko_token_job(mut cg_conn, cg_specs[i], mut cg_states[i], cfg.coingecko_base_url, key, quota_gate)? } catch {
+                                            let job_t0 = now_epoch_ms()
+                                            let gate_was_open = quota_gate.is_open()
+                                            let _ = try {
+                                                let n = run_coingecko_token_job(mut cg_conn, cg_specs[i], mut cg_states[i], cfg.coingecko_base_url, key, quota_gate)?
+                                                if pkg_types.should_log_info(cg_env) {
+                                                    let elapsed = now_epoch_ms() - job_t0
+                                                    if !gate_was_open || !quota_gate.is_open() {
+                                                        let _ = try std.sys.Stdio.write_out("Price sync job ${cg_specs[i].chain_id}:cg1 skipped in ${elapsed} ms (quota_paused)\n")
+                                                    } else {
+                                                        let _ = try std.sys.Stdio.write_out("Price sync job ${cg_specs[i].chain_id}:cg1 completed in ${elapsed} ms: ${n} updates inserted\n")
+                                                    }
+                                                }
+                                            } catch {
                                                 e => {
                                                     let red = pkg_types.redact_secrets(e.format(), cg_env)
                                                     std.sys.Stdio.eprintln("Price sync job ${cg_specs[i].chain_id}:cg1 failed: ${red}")
@@ -2387,9 +2547,16 @@ pub fn run_price_sync_daemon(
                     for i in 0u64..cfg.chainlink_config.len() {
                         if cancel.is_cancelled() || conn.is_closed() { break }
                         let cl_cfg = cfg.chainlink_config[i]
-                        let _ = try { let _ = run_chainlink_job(mut conn, cl_cfg, cfg.chainlink_interval_ms, cfg.chainlink_catalog_refresh_interval_ms, mut cl_cache, mut cl_tracker, mut cl_verified)? } catch {
+                        let job_t0 = now_epoch_ms()
+                        let _ = try {
+                            let n = run_chainlink_job(mut conn, cl_cfg, cfg.chainlink_interval_ms, cfg.chainlink_catalog_refresh_interval_ms, mut cl_cache, mut cl_tracker, mut cl_verified)?
+                            if pkg_types.should_log_info(env) {
+                                let elapsed = now_epoch_ms() - job_t0
+                                let _ = try std.sys.Stdio.write_out("Price sync job ${cl_cfg.chain_id}:cl1 completed in ${elapsed} ms: ${n} updates inserted\n")
+                            }
+                        } catch {
                             e => {
-                                let red = pkg_types.redact_secrets(e.format(), env)
+                                let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
                                 std.sys.Stdio.eprintln("Price sync job ${cl_cfg.chain_id}:cl1 failed: ${red}")
                             }
                         }
@@ -2397,17 +2564,31 @@ pub fn run_price_sync_daemon(
                     next_cl_ms = started + cfg.chainlink_interval_ms
                 }
                 if !cancel.is_cancelled() && !conn.is_closed() {
-                    let _ = try { let _ = run_native_mirror_job(mut conn, 1i64, default_native_mirror_to_chains(), cfg.default_interval_ms)? } catch {
+                    let job_t0 = now_epoch_ms()
+                    let _ = try {
+                        let n = run_native_mirror_job(mut conn, 1i64, default_native_mirror_to_chains(), cfg.default_interval_ms)?
+                        if pkg_types.should_log_info(env) {
+                            let elapsed = now_epoch_ms() - job_t0
+                            let _ = try std.sys.Stdio.write_out("Price sync job em1 completed in ${elapsed} ms: ${n} updates inserted\n")
+                        }
+                    } catch {
                         e => {
-                            let red = pkg_types.redact_secrets(e.format(), env)
+                            let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
                             std.sys.Stdio.eprintln("Price sync job em1 failed: ${red}")
                         }
                     }
                 }
                 if !cancel.is_cancelled() && !conn.is_closed() {
-                    let _ = try { let _ = run_bridge_mirror_job(mut conn, default_bridge_mirror_chains(), cfg.default_interval_ms)? } catch {
+                    let job_t0 = now_epoch_ms()
+                    let _ = try {
+                        let n = run_bridge_mirror_job(mut conn, default_bridge_mirror_chains(), cfg.default_interval_ms)?
+                        if pkg_types.should_log_info(env) {
+                            let elapsed = now_epoch_ms() - job_t0
+                            let _ = try std.sys.Stdio.write_out("Price sync job bm1 completed in ${elapsed} ms: ${n} updates inserted\n")
+                        }
+                    } catch {
                         e => {
-                            let red = pkg_types.redact_secrets(e.format(), env)
+                            let red = redact_price_sync_text(e.format(), cl_urls.view_of(), env)
                             std.sys.Stdio.eprintln("Price sync job bm1 failed: ${red}")
                         }
                     }
