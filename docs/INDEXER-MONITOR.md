@@ -74,6 +74,8 @@ last quota report.
   `REPORT_TOKEN`.
 - `GAP_MONITOR_CHAINS`: the audit's RPC list, `network=url[|maxRange]`, the same
   endpoints and range caps the workstation monitor used.
+  The deploy workflow replaces the `arb-mainnet` entry with
+  `https://arb1.arbitrum.io/rpc`, so change that endpoint in the workflow.
 
 The monitor role (`indexer_gap_monitor`) holds only the reads the checks make:
 

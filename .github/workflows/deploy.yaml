@@ -110,5 +110,12 @@ jobs:
         run: |
           spec="$RUNNER_TEMP/app.yaml"
           trap 'rm -f "$spec"' EXIT
+          # The public Arbitrum RPC in the secret now answers 429 without a key, which
+          # fails every arb-mainnet audit. Use Arbitrum's own public endpoint.
+          if [[ ",$GAP_MONITOR_CHAINS" != *",arb-mainnet="* ]]; then
+            echo "::error::GAP_MONITOR_CHAINS has no arb-mainnet entry"
+            exit 1
+          fi
+          GAP_MONITOR_CHAINS=$(sed -E 's#(^|,)arb-mainnet=[^,]*#\1arb-mainnet=https://arb1.arbitrum.io/rpc#' <<<"$GAP_MONITOR_CHAINS")
           envsubst -no-unset -no-empty -i .do/app.yaml -o "$spec"
           doctl apps create --spec "$spec" --upsert
