@@ -237,7 +237,20 @@ describe("receiver", () => {
     expect(configured.every((c) => c.thresholdSeconds === undefined)).toBe(
       true,
     );
-    const indexers = spec.workers.filter((w) => w.name.endsWith("-mainnet"));
+    expect(spec.workers.map((w) => w.name)).toEqual([
+      "indexer",
+      "indexer-monitor",
+      "token-price-sync",
+    ]);
+    const chainsConfigRaw = spec.workers
+      .find((w) => w.name === "indexer")
+      ?.envs?.find((e) => e.key === "INDEXER_CHAINS_CONFIG")?.value;
+    const configuredChains = JSON.parse(chainsConfigRaw ?? "[]") as {
+      name: string;
+    }[];
+    const indexers = configuredChains.filter((c) =>
+      c.name.endsWith("-mainnet"),
+    );
     expect(indexers).toHaveLength(15);
     expect(EXPECTED.headChains).toHaveLength(15);
     expect(new Set(EXPECTED.gapChains).size).toBe(15);

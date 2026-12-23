@@ -1,0 +1,773 @@
+/// Pure, bounds-checked PostgreSQL v3.0 frontend/backend wire framing codec.
+namespace pg
+
+/// PostgreSQL protocol version 3.0 (`196608`).
+pub const PROTOCOL_V3: u32 = 0x0003_0000u32
+
+/// PostgreSQL `SSLRequest` magic code (`(1234 << 16) | 5679`).
+pub const SSL_REQUEST_CODE: u32 = 80_877_103u32
+
+/// Maximum accepted or emitted frame length (64 MiB, inclusive of the 4-byte length word).
+pub const MAX_MESSAGE_LEN: u64 = 67_108_864u64
+
+priv const MAX_PG_I16_COUNT: u64 = 32_767u64
+priv const MAX_SASL_MECHANISMS: u64 = 256u64
+priv const MIN_FIELD_DESC_BYTES: u64 = 19u64
+priv const MIN_DATA_ROW_COL_BYTES: u64 = 4u64
+
+/// Backend transaction status reported in `ReadyForQuery` (`'Z'`).
+@derive(Copy, Eq, Show)
+pub enum TxStatus {
+    Idle,
+    InTx,
+    Failed,
+}
+
+/// Column metadata reported in `RowDescription` (`'T'`).
+@derive(Eq, Show)
+pub struct FieldDesc {
+    pub name: str,
+    pub table_oid: u32,
+    pub col_attr: i16,
+    pub type_oid: u32,
+    pub type_size: i16,
+    pub type_mod: i32,
+    pub format: u16,
+}
+
+/// Asynchronous notification payload delivered by `NotificationResponse` (`'A'`).
+@derive(Eq, Show)
+pub struct Notification {
+    pub pid: u32,
+    pub channel: str,
+    pub payload: str,
+}
+
+/// Bound parameter for extended-query calls (`Conn.exec` / `Conn.query`).
+@derive(Eq, Show)
+pub struct Param {
+    pub oid: u32,
+    pub binary: bool,
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Decoded PostgreSQL v3.0 backend message.
+@derive(Eq)
+pub enum BackendMsg {
+    AuthOk,
+    AuthCleartext,
+    AuthMd5 { salt: [u8; 4] },
+    AuthSasl { mechanisms: Vec<str> },
+    AuthSaslContinue { data: Vec<u8> },
+    AuthSaslFinal { data: Vec<u8> },
+    AuthUnknown(u32),
+    ParameterStatus { name: str, value: str },
+    BackendKeyData { pid: u32, secret_key: u32 },
+    ReadyForQuery { status: TxStatus },
+    RowDescription { fields: Vec<FieldDesc> },
+    DataRow { values: Vec<Option<Vec<u8>>> },
+    CommandComplete { tag: str },
+    EmptyQueryResponse,
+    ParseComplete,
+    BindComplete,
+    NoData,
+    CloseComplete,
+    PortalSuspended,
+    ErrorResponse(ServerError),
+    NoticeResponse(ServerError),
+    NotificationResponse { pid: u32, channel: str, payload: str },
+    CopyInResponse { format: u8, col_formats: Vec<u16> },
+    CopyOutResponse { format: u8, col_formats: Vec<u16> },
+    CopyData { data: Vec<u8> },
+    CopyDone,
+    Unknown { tag: u8 },
+}
+
+impl std.Show for BackendMsg {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .AuthOk => s.push("AuthOk"),
+            .AuthCleartext => s.push("AuthCleartext"),
+            .AuthMd5 { salt } => {
+                s.push("AuthMd5(")
+                std.enc.push_hex(mut s, salt, 4u64)
+                s.push(")")
+            }
+            .AuthSasl { mechanisms } => { s.push("AuthSasl("); std.Show.show(mechanisms, mut s); s.push(")") }
+            .AuthSaslContinue { data } => { s.push("AuthSaslContinue("); s.push_u64(data.len()); s.push("B)") }
+            .AuthSaslFinal { data } => { s.push("AuthSaslFinal("); s.push_u64(data.len()); s.push("B)") }
+            .AuthUnknown(code) => { s.push("AuthUnknown("); s.push_u64(code.to_u64()); s.push(")") }
+            .ParameterStatus { name, value } => { s.push("ParameterStatus("); s.push(name); s.push("="); s.push(value); s.push(")") }
+            .BackendKeyData { pid, .. } => { s.push("BackendKeyData(pid="); s.push_u64(pid.to_u64()); s.push(")") }
+            .ReadyForQuery { status } => { s.push("ReadyForQuery("); std.Show.show(status, mut s); s.push(")") }
+            .RowDescription { fields } => { s.push("RowDescription("); s.push_u64(fields.len()); s.push(" cols)") }
+            .DataRow { values } => { s.push("DataRow("); s.push_u64(values.len()); s.push(" cols)") }
+            .CommandComplete { tag } => { s.push("CommandComplete("); s.push(tag); s.push(")") }
+            .EmptyQueryResponse => s.push("EmptyQueryResponse"),
+            .ParseComplete => s.push("ParseComplete"),
+            .BindComplete => s.push("BindComplete"),
+            .NoData => s.push("NoData"),
+            .CloseComplete => s.push("CloseComplete"),
+            .PortalSuspended => s.push("PortalSuspended"),
+            .ErrorResponse(e) => { s.push("ErrorResponse("); std.Show.show(e, mut s); s.push(")") }
+            .NoticeResponse(e) => { s.push("NoticeResponse("); std.Show.show(e, mut s); s.push(")") }
+            .NotificationResponse { pid, channel, .. } => { s.push("NotificationResponse(pid="); s.push_u64(pid.to_u64()); s.push(", "); s.push(channel); s.push(")") }
+            .CopyInResponse { format, .. } => { s.push("CopyInResponse("); s.push_u64(format.to_u64()); s.push(")") }
+            .CopyOutResponse { format, .. } => { s.push("CopyOutResponse("); s.push_u64(format.to_u64()); s.push(")") }
+            .CopyData { data } => { s.push("CopyData("); s.push_u64(data.len()); s.push("B)") }
+            .CopyDone => s.push("CopyDone"),
+            .Unknown { tag } => { s.push("Unknown("); s.push_u64(tag.to_u64()); s.push(")") }
+        }
+    }
+}
+
+/// Validates an incoming 4-byte message length word (which includes itself) and returns the
+/// body byte length (`len - 4`).
+priv fn validate_frame_len(len: u32) -> u64 fails { Error } {
+    if len < 4u32 {
+        fail Error.Protocol("message length smaller than 4")
+    }
+    let total: u64 = len.to_u64()
+    if total > MAX_MESSAGE_LEN {
+        fail Error.Protocol("message length exceeds maximum")
+    }
+    total - 4u64
+}
+
+priv fn checked_frame_len(body_len: u64) -> u32 fails { Error } {
+    if body_len > MAX_MESSAGE_LEN - 4u64 {
+        fail Error.Protocol("encoded message exceeds maximum length")
+    }
+    (body_len + 4u64).to_u32()
+}
+
+@inline
+priv fn push_frame_header(tag: u8, body_len: u64, mut out: Vec<u8>) fails { Error } {
+    let total: u32 = checked_frame_len(body_len)?
+    out.reserve_u8(total.to_u64() + 1u64)
+    out.push_byte(tag)
+    out.push_u32_be(total)
+}
+
+priv fn checked_count_i16(n: u64, label: str) -> u16 fails { Error } {
+    if n > MAX_PG_I16_COUNT {
+        fail Error.Protocol("${label} count exceeds 32767")
+    }
+    n.to_u16()
+}
+
+priv fn check_no_nul(s: str, label: str) fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if std.bytes.find_byte(bs, 0u64, n, 0u8) < n {
+        fail Error.Protocol("embedded NUL byte in ${label}")
+    }
+}
+
+priv fn check_cstr_len(acc: u64, s: str, label: str) -> u64 fails { Error } {
+    check_no_nul(s, label)?
+    let slen: u64 = s.len()
+    if slen >= MAX_MESSAGE_LEN || acc > MAX_MESSAGE_LEN - slen - 1u64 {
+        fail Error.Protocol("encoded message exceeds maximum length")
+    }
+    acc + slen + 1u64
+}
+
+priv fn check_add_len(acc: u64, add: u64) -> u64 fails { Error } {
+    if add > MAX_MESSAGE_LEN || acc > MAX_MESSAGE_LEN - add {
+        fail Error.Protocol("encoded message exceeds maximum length")
+    }
+    acc + add
+}
+
+priv fn push_cstr(mut out: Vec<u8>, s: str) {
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+priv fn check_target_kind(kind: u8, label: str) fails { Error } {
+    if kind != 'S' && kind != 'P' {
+        fail Error.Protocol("invalid ${label} target kind")
+    }
+}
+
+/// Encodes a PostgreSQL v3.0 `StartupMessage` (no leading tag byte).
+/// Sets `user`, optional `database`, optional `application_name`, and `client_encoding = UTF8`.
+pub fn encode_startup(user: str, database: str, app_name: str, mut out: Vec<u8>) fails { Error } {
+    let body_len: u64 = 4u64
+    body_len = check_cstr_len(body_len, "user", "startup key")?
+    body_len = check_cstr_len(body_len, user, "user")?
+    if database.len() > 0u64 {
+        body_len = check_cstr_len(body_len, "database", "startup key")?
+        body_len = check_cstr_len(body_len, database, "database")?
+    }
+    if app_name.len() > 0u64 {
+        body_len = check_cstr_len(body_len, "application_name", "startup key")?
+        body_len = check_cstr_len(body_len, app_name, "application_name")?
+    }
+    body_len = check_cstr_len(body_len, "client_encoding", "startup key")?
+    body_len = check_cstr_len(body_len, "UTF8", "startup value")?
+    body_len = check_add_len(body_len, 1u64)?
+    let total: u32 = checked_frame_len(body_len)?
+    out.reserve_u8(total.to_u64())
+    out.push_u32_be(total)
+    out.push_u32_be(PROTOCOL_V3)
+    push_cstr(mut out, "user")
+    push_cstr(mut out, user)
+    if database.len() > 0u64 {
+        push_cstr(mut out, "database")
+        push_cstr(mut out, database)
+    }
+    if app_name.len() > 0u64 {
+        push_cstr(mut out, "application_name")
+        push_cstr(mut out, app_name)
+    }
+    push_cstr(mut out, "client_encoding")
+    push_cstr(mut out, "UTF8")
+    out.push_byte(0u8)
+}
+
+/// Encodes the 8-byte PostgreSQL `SSLRequest` message.
+pub fn encode_ssl_request(mut out: Vec<u8>) {
+    out.push_u32_be(8u32)
+    out.push_u32_be(SSL_REQUEST_CODE)
+}
+
+/// Encodes a cleartext `PasswordMessage` (`'p'`).
+pub fn encode_password(password: str, mut out: Vec<u8>) fails { Error } {
+    let body_len: u64 = check_cstr_len(0u64, password, "password")?
+    push_frame_header('p', body_len, mut out)?
+    push_cstr(mut out, password)
+}
+
+/// Encodes a `SASLInitialResponse` (`'p'`).
+pub fn encode_sasl_initial_response(mechanism: str, data: [u8], mut out: Vec<u8>) fails { Error } {
+    let body_len: u64 = check_cstr_len(0u64, mechanism, "SASL mechanism")?
+    body_len = check_add_len(body_len, 4u64)?
+    body_len = check_add_len(body_len, data.len())?
+    push_frame_header('p', body_len, mut out)?
+    push_cstr(mut out, mechanism)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+/// Encodes a `SASLResponse` (`'p'`).
+pub fn encode_sasl_response(data: [u8], mut out: Vec<u8>) fails { Error } {
+    push_frame_header('p', data.len(), mut out)?
+    out.push_bytes(data)
+}
+
+/// Encodes a simple `Query` (`'Q'`).
+pub fn encode_query(sql: str, mut out: Vec<u8>) fails { Error } {
+    let body_len: u64 = check_cstr_len(0u64, sql, "query")?
+    push_frame_header('Q', body_len, mut out)?
+    push_cstr(mut out, sql)
+}
+
+/// Encodes an extended-protocol `Parse` (`'P'`).
+pub fn encode_parse(stmt_name: str, sql: str, param_oids: [u32], mut out: Vec<u8>) fails { Error } {
+    let n_oids: u16 = checked_count_i16(param_oids.len(), "parameter OID")?
+    let body_len: u64 = check_cstr_len(0u64, stmt_name, "statement name")?
+    body_len = check_cstr_len(body_len, sql, "query")?
+    body_len = check_add_len(body_len, 2u64)?
+    body_len = check_add_len(body_len, param_oids.len() * 4u64)?
+    push_frame_header('P', body_len, mut out)?
+    push_cstr(mut out, stmt_name)
+    push_cstr(mut out, sql)
+    out.push_u16_be(n_oids)
+    for i in 0u64..param_oids.len() {
+        out.push_u32_be(param_oids[i])
+    }
+}
+
+priv fn bind_prefix_len(portal: str, stmt_name: str, n_pf: u16) -> u64 fails { Error } {
+    let body_len: u64 = check_cstr_len(0u64, portal, "portal name")?
+    body_len = check_cstr_len(body_len, stmt_name, "statement name")?
+    body_len = check_add_len(body_len, 2u64 + n_pf.to_u64() * 2u64)?
+    check_add_len(body_len, 2u64)?
+}
+
+priv fn check_bind_value_len(acc: u64, val_len: Option<u64>) -> u64 fails { Error } {
+    let body_len: u64 = check_add_len(acc, 4u64)?
+    if val_len is .Some(n) { check_add_len(body_len, n)? } else { body_len }
+}
+
+priv fn push_bind_header(total: u32, portal: str, stmt_name: str, n_pf: u16, mut out: Vec<u8>) {
+    out.reserve_u8(total.to_u64() + 1u64)
+    out.push_byte('B')
+    out.push_u32_be(total)
+    push_cstr(mut out, portal)
+    push_cstr(mut out, stmt_name)
+    out.push_u16_be(n_pf)
+}
+
+priv fn push_bind_value(val: Option<[u8]>, mut out: Vec<u8>) {
+    match val {
+        .None => out.push_u32_be(0xffff_ffffu32),
+        .Some(bytes) => {
+            out.push_u32_be(bytes.len().to_u32())
+            out.push_bytes(bytes)
+        }
+    }
+}
+
+/// Encodes an extended-protocol `Bind` (`'B'`), writing `-1` (`0xffffffff`) for `None` parameters.
+pub fn encode_bind(
+    portal: str,
+    stmt_name: str,
+    param_formats: [u16],
+    params: [Option<[u8]>],
+    result_formats: [u16],
+    mut out: Vec<u8>,
+) fails { Error } {
+    let n_pf: u16 = checked_count_i16(param_formats.len(), "parameter format")?
+    let n_p: u16 = checked_count_i16(params.len(), "parameter")?
+    let n_rf: u16 = checked_count_i16(result_formats.len(), "result format")?
+    let body_len: u64 = bind_prefix_len(portal, stmt_name, n_pf)?
+    for i in 0u64..params.len() {
+        let vlen: Option<u64> = match params[i] { .None => .None, .Some(val) => .Some(val.len()) }
+        body_len = check_bind_value_len(body_len, vlen)?
+    }
+    let total: u32 = checked_frame_len(check_add_len(body_len, 2u64 + n_rf.to_u64() * 2u64)?)?
+    push_bind_header(total, portal, stmt_name, n_pf, mut out)
+    for i in 0u64..param_formats.len() {
+        out.push_u16_be(param_formats[i])
+    }
+    out.push_u16_be(n_p)
+    for i in 0u64..params.len() {
+        push_bind_value(params[i], mut out)
+    }
+    out.push_u16_be(n_rf)
+    for i in 0u64..result_formats.len() {
+        out.push_u16_be(result_formats[i])
+    }
+}
+
+/// Encodes `Bind` (`'B'`) directly from `[Param]` without copying parameter payloads first.
+pub fn encode_bind_params(
+    portal: str,
+    stmt_name: str,
+    params: [Param],
+    mut out: Vec<u8>,
+) fails { Error } {
+    let n_p: u16 = checked_count_i16(params.len(), "parameter")?
+    let has_binary: bool = for i in 0u64..params.len() {
+        if params[i].binary { break true }
+    } else {
+        false
+    }
+    let n_pf: u16 = if has_binary { n_p } else { 0u16 }
+    let body_len: u64 = bind_prefix_len(portal, stmt_name, n_pf)?
+    for i in 0u64..params.len() {
+        let vlen: Option<u64> = match params[i].bytes { .None => .None, .Some(v) => .Some(v.len()) }
+        body_len = check_bind_value_len(body_len, vlen)?
+    }
+    let total: u32 = checked_frame_len(check_add_len(body_len, 2u64)?)?
+    push_bind_header(total, portal, stmt_name, n_pf, mut out)
+    if has_binary {
+        for i in 0u64..params.len() {
+            out.push_u16_be(if params[i].binary { 1u16 } else { 0u16 })
+        }
+    }
+    out.push_u16_be(n_p)
+    for i in 0u64..params.len() {
+        match params[i].bytes {
+            .None => push_bind_value(.None, mut out),
+            .Some(v) => push_bind_value(.Some(v.view_of()), mut out),
+        }
+    }
+    // Result format count 0 requests text format for all result columns.
+    out.push_u16_be(0u16)
+}
+
+/// Encodes `Describe` (`'D'`). `kind` must be `'S'` (statement) or `'P'` (portal).
+pub fn encode_describe(kind: u8, name: str, mut out: Vec<u8>) fails { Error } {
+    check_target_kind(kind, "Describe")?
+    let body_len: u64 = check_cstr_len(1u64, name, "Describe name")?
+    push_frame_header('D', body_len, mut out)?
+    out.push_byte(kind)
+    push_cstr(mut out, name)
+}
+
+/// Encodes `Execute` (`'E'`). `max_rows == 0` fetches all remaining rows.
+/// Rejects `max_rows > 2147483647` because PostgreSQL encodes the row limit as signed `Int32`.
+pub fn encode_execute(portal: str, max_rows: u32, mut out: Vec<u8>) fails { Error } {
+    if max_rows > 0x7fff_ffffu32 {
+        fail Error.Protocol("Execute max_rows exceeds 2147483647")
+    }
+    let body_len: u64 = check_cstr_len(0u64, portal, "portal name")?
+    body_len = check_add_len(body_len, 4u64)?
+    push_frame_header('E', body_len, mut out)?
+    push_cstr(mut out, portal)
+    out.push_u32_be(max_rows)
+}
+
+/// Encodes `Close` (`'C'`). `kind` must be `'S'` (statement) or `'P'` (portal).
+pub fn encode_close(kind: u8, name: str, mut out: Vec<u8>) fails { Error } {
+    check_target_kind(kind, "Close")?
+    let body_len: u64 = check_cstr_len(1u64, name, "Close name")?
+    push_frame_header('C', body_len, mut out)?
+    out.push_byte(kind)
+    push_cstr(mut out, name)
+}
+
+/// Encodes `Sync` (`'S'`).
+pub fn encode_sync(mut out: Vec<u8>) {
+    out.push_byte('S')
+    out.push_u32_be(4u32)
+}
+
+/// Encodes `Flush` (`'H'`).
+pub fn encode_flush(mut out: Vec<u8>) {
+    out.push_byte('H')
+    out.push_u32_be(4u32)
+}
+
+/// Encodes `CopyData` (`'d'`).
+pub fn encode_copy_data(data: [u8], mut out: Vec<u8>) fails { Error } {
+    push_frame_header('d', data.len(), mut out)?
+    out.push_bytes(data)
+}
+
+/// Encodes `CopyDone` (`'c'`).
+pub fn encode_copy_done(mut out: Vec<u8>) {
+    out.push_byte('c')
+    out.push_u32_be(4u32)
+}
+
+/// Encodes `CopyFail` (`'f'`).
+pub fn encode_copy_fail(msg: str, mut out: Vec<u8>) fails { Error } {
+    let body_len: u64 = check_cstr_len(0u64, msg, "CopyFail message")?
+    push_frame_header('f', body_len, mut out)?
+    push_cstr(mut out, msg)
+}
+
+/// Encodes `Terminate` (`'X'`).
+pub fn encode_terminate(mut out: Vec<u8>) {
+    out.push_byte('X')
+    out.push_u32_be(4u32)
+}
+
+priv fn read_u8(body: [u8], mut pos: u64, label: str) -> u8 fails { Error } {
+    if pos >= body.len() {
+        fail Error.Protocol("truncated ${label}")
+    }
+    let b: u8 = body[pos]
+    pos += 1u64
+    b
+}
+
+@inline
+priv fn read_u16_be(body: [u8], mut pos: u64, label: str) -> u16 fails { Error } {
+    if pos > body.len() || body.len() - pos < 2u64 {
+        fail Error.Protocol("truncated ${label}")
+    }
+    let v: u16 = std.bytes.load_u16_be(body, pos)
+    pos += 2u64
+    v
+}
+
+/// Reads a big-endian `u32` from `body[pos..pos + 4]`, advancing `pos`.
+@inline
+priv fn read_u32_be(body: [u8], mut pos: u64, label: str) -> u32 fails { Error } {
+    if pos > body.len() || body.len() - pos < 4u64 {
+        fail Error.Protocol("truncated ${label}")
+    }
+    let v: u32 = std.bytes.load_u32_be(body, pos)
+    pos += 4u64
+    v
+}
+
+@inline
+priv fn u16_to_i16_bits(v: u16) -> i16 {
+    if v < 0x8000u16 { v.to_i16() } else { (v.to_i32() - 65_536i32).to_i16() }
+}
+
+@inline
+priv fn u32_to_i32_bits(v: u32) -> i32 {
+    if v < 0x8000_0000u32 { v.to_i32() } else { (v.to_i64() - 4_294_967_296i64).to_i32() }
+}
+
+@inline
+priv fn copy_bytes_vec(src: [u8]) -> Vec<u8> {
+    if src.len() == 0u64 { return [] }
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn check_exact_end(body: [u8], pos: u64, label: str) fails { Error } {
+    if pos != body.len() {
+        fail Error.Protocol("trailing bytes in ${label}")
+    }
+}
+
+priv fn check_empty_body(body: [u8], label: str) fails { Error } {
+    if body.len() != 0u64 {
+        fail Error.Protocol("expected empty body in ${label}")
+    }
+}
+
+priv fn decode_auth(body: [u8]) -> BackendMsg fails { Error } {
+    let pos: u64 = 0u64
+    let code: u32 = read_u32_be(body, mut pos, "Authentication")?
+    if code == 0u32 {
+        check_exact_end(body, pos, "AuthenticationOk")?
+        return .AuthOk
+    }
+    if code == 3u32 {
+        check_exact_end(body, pos, "AuthenticationCleartextPassword")?
+        return .AuthCleartext
+    }
+    if code == 5u32 {
+        if body.len() - pos != 4u64 {
+            fail Error.Protocol("invalid AuthenticationMD5Password salt length")
+        }
+        let salt: [u8; 4] = [body[pos], body[pos + 1u64], body[pos + 2u64], body[pos + 3u64]]
+        return .AuthMd5 { salt }
+    }
+    if code == 10u32 {
+        let mechs: Vec<str> = []
+        while pos < body.len() {
+            if body[pos] == 0u8 {
+                pos += 1u64
+                check_exact_end(body, pos, "AuthenticationSASL")?
+                return .AuthSasl { mechanisms: mechs }
+            }
+            if mechs.len() >= MAX_SASL_MECHANISMS {
+                fail Error.Protocol("too many AuthenticationSASL mechanisms")
+            }
+            let m: str = read_cstr(body, mut pos, "AuthenticationSASL mechanism")?
+            mechs.push(m)
+        }
+        fail Error.Protocol("missing AuthenticationSASL terminator")
+    }
+    if code == 11u32 {
+        return .AuthSaslContinue { data: copy_bytes_vec(body[pos..]) }
+    }
+    if code == 12u32 {
+        return .AuthSaslFinal { data: copy_bytes_vec(body[pos..]) }
+    }
+    .AuthUnknown(code)
+}
+
+priv fn decode_copy_response(body: [u8], label: str) -> (u8, Vec<u16>) fails { Error } {
+    let pos: u64 = 0u64
+    let fmt: u8 = read_u8(body, mut pos, label)?
+    if fmt != 0u8 && fmt != 1u8 {
+        fail Error.Protocol("invalid format code in ${label}")
+    }
+    let raw_ncols: u64 = read_u16_be(body, mut pos, label)?.to_u64()
+    let ncols: u64 = checked_count_i16(raw_ncols, label)?.to_u64()
+    if body.len() - pos != ncols * 2u64 {
+        fail Error.Protocol("invalid column format count in ${label}")
+    }
+    let cols: Vec<u16> = Vec.with_capacity<u16>(ncols)
+    for _i in 0u64..ncols {
+        let cf: u16 = read_u16_be(body, mut pos, label)?
+        if cf != 0u16 && cf != 1u16 {
+            fail Error.Protocol("invalid column format code in ${label}")
+        }
+        cols.push(cf)
+    }
+    (fmt, cols)
+}
+
+/// Decodes a single PostgreSQL v3.0 backend message given its 1-byte `tag` and `body`
+/// (excluding the 5-byte tag + length header).
+pub fn decode_backend(tag: u8, body: [u8]) -> BackendMsg fails { Error } {
+    if tag == 'R' {
+        return decode_auth(body)?
+    }
+    if tag == 'S' {
+        let pos: u64 = 0u64
+        let name: str = read_cstr(body, mut pos, "ParameterStatus name")?
+        let value: str = read_cstr(body, mut pos, "ParameterStatus value")?
+        check_exact_end(body, pos, "ParameterStatus")?
+        return .ParameterStatus { name, value }
+    }
+    if tag == 'K' {
+        let pos: u64 = 0u64
+        let pid: u32 = read_u32_be(body, mut pos, "BackendKeyData")?
+        let secret_key: u32 = read_u32_be(body, mut pos, "BackendKeyData")?
+        check_exact_end(body, pos, "BackendKeyData")?
+        return .BackendKeyData { pid, secret_key }
+    }
+    if tag == 'Z' {
+        if body.len() != 1u64 {
+            fail Error.Protocol("invalid ReadyForQuery length")
+        }
+        let b: u8 = body[0u64]
+        if b == 'I' { return .ReadyForQuery { status: .Idle } }
+        if b == 'T' { return .ReadyForQuery { status: .InTx } }
+        if b == 'E' { return .ReadyForQuery { status: .Failed } }
+        fail Error.Protocol("unknown ReadyForQuery transaction status")
+    }
+    if tag == 'T' {
+        let pos: u64 = 0u64
+        let raw_ncols: u64 = read_u16_be(body, mut pos, "RowDescription")?.to_u64()
+        let ncols: u64 = checked_count_i16(raw_ncols, "RowDescription")?.to_u64()
+        let max_cols: u64 = (body.len() - pos) / MIN_FIELD_DESC_BYTES
+        let cap: u64 = if ncols < max_cols { ncols } else { max_cols }
+        let fields: Vec<FieldDesc> = Vec.with_capacity<FieldDesc>(cap)
+        for _i in 0u64..ncols {
+            let name: str = read_cstr(body, mut pos, "RowDescription field name")?
+            if body.len() - pos < 18u64 {
+                fail Error.Protocol("truncated RowDescription")
+            }
+            let table_oid: u32 = std.bytes.load_u32_be(body, pos)
+            let col_attr: i16 = u16_to_i16_bits(std.bytes.load_u16_be(body, pos + 4u64))
+            let type_oid: u32 = std.bytes.load_u32_be(body, pos + 6u64)
+            let type_size: i16 = u16_to_i16_bits(std.bytes.load_u16_be(body, pos + 10u64))
+            let type_mod: i32 = u32_to_i32_bits(std.bytes.load_u32_be(body, pos + 12u64))
+            let format: u16 = std.bytes.load_u16_be(body, pos + 16u64)
+            pos += 18u64
+            if format != 0u16 && format != 1u16 {
+                fail Error.Protocol("invalid RowDescription format code")
+            }
+            fields.push(FieldDesc { name, table_oid, col_attr, type_oid, type_size, type_mod, format })
+        }
+        check_exact_end(body, pos, "RowDescription")?
+        return .RowDescription { fields }
+    }
+    if tag == 'D' {
+        let pos: u64 = 0u64
+        let raw_ncols: u64 = read_u16_be(body, mut pos, "DataRow")?.to_u64()
+        let ncols: u64 = checked_count_i16(raw_ncols, "DataRow")?.to_u64()
+        let max_cols: u64 = (body.len() - pos) / MIN_DATA_ROW_COL_BYTES
+        let cap: u64 = if ncols < max_cols { ncols } else { max_cols }
+        let values: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(cap)
+        for _i in 0u64..ncols {
+            let raw_len: u32 = read_u32_be(body, mut pos, "DataRow column length")?
+            if raw_len == 0xffff_ffffu32 {
+                values.push(.None)
+            } else if (raw_len & 0x8000_0000u32) != 0u32 {
+                fail Error.Protocol("invalid negative DataRow column length")
+            } else {
+                let clen: u64 = raw_len.to_u64()
+                if clen > body.len() - pos {
+                    fail Error.Protocol("truncated DataRow column value")
+                }
+                values.push(.Some(copy_bytes_vec(body[pos..(pos + clen)])))
+                pos += clen
+            }
+        }
+        check_exact_end(body, pos, "DataRow")?
+        return .DataRow { values }
+    }
+    if tag == 'C' {
+        let pos: u64 = 0u64
+        let cmd: str = read_cstr(body, mut pos, "CommandComplete")?
+        check_exact_end(body, pos, "CommandComplete")?
+        return .CommandComplete { tag: cmd }
+    }
+    if tag == 'I' {
+        check_empty_body(body, "EmptyQueryResponse")?
+        return .EmptyQueryResponse
+    }
+    if tag == '1' {
+        check_empty_body(body, "ParseComplete")?
+        return .ParseComplete
+    }
+    if tag == '2' {
+        check_empty_body(body, "BindComplete")?
+        return .BindComplete
+    }
+    if tag == 'n' {
+        check_empty_body(body, "NoData")?
+        return .NoData
+    }
+    if tag == '3' {
+        check_empty_body(body, "CloseComplete")?
+        return .CloseComplete
+    }
+    if tag == 's' {
+        check_empty_body(body, "PortalSuspended")?
+        return .PortalSuspended
+    }
+    if tag == 'E' {
+        return .ErrorResponse(parse_server_error(body)?)
+    }
+    if tag == 'N' {
+        return .NoticeResponse(parse_server_error(body)?)
+    }
+    if tag == 'A' {
+        let pos: u64 = 0u64
+        let pid: u32 = read_u32_be(body, mut pos, "NotificationResponse")?
+        let channel: str = read_cstr(body, mut pos, "NotificationResponse channel")?
+        let payload: str = read_cstr(body, mut pos, "NotificationResponse payload")?
+        check_exact_end(body, pos, "NotificationResponse")?
+        return .NotificationResponse { pid, channel, payload }
+    }
+    if tag == 'G' {
+        let (format, col_formats): (u8, Vec<u16>) = decode_copy_response(body, "CopyInResponse")?
+        return .CopyInResponse { format, col_formats }
+    }
+    if tag == 'H' {
+        let (format, col_formats): (u8, Vec<u16>) = decode_copy_response(body, "CopyOutResponse")?
+        return .CopyOutResponse { format, col_formats }
+    }
+    if tag == 'd' {
+        return .CopyData { data: copy_bytes_vec(body) }
+    }
+    if tag == 'c' {
+        check_empty_body(body, "CopyDone")?
+        return .CopyDone
+    }
+    .Unknown { tag }
+}
+
+@inline
+@overflow(wrap)
+priv fn parse_nonneg_i64_from(bs: [u8], start: u64) -> i64 {
+    let n: u64 = bs.len()
+    if start >= n { return 0i64 }
+    let acc: u64 = 0u64
+    if n - start <= 18u64 {
+        for i in start..n {
+            let d: u8 = bs[i] - 48u8
+            if d > 9u8 { return 0i64 }
+            acc = acc * 10u64 + d.to_u64()
+        }
+        return acc.to_i64()
+    }
+    let max_i64: u64 = 9_223_372_036_854_775_807u64
+    for i in start..n {
+        let d: u8 = bs[i] - 48u8
+        if d > 9u8 { return 0i64 }
+        let du: u64 = d.to_u64()
+        if acc > (max_i64 - du) / 10u64 { return 0i64 }
+        acc = acc * 10u64 + du
+    }
+    acc.to_i64()
+}
+
+/// Extracts the affected/returned row count from a PostgreSQL `CommandComplete` tag
+/// (`INSERT oid rows`, `UPDATE rows`, `DELETE rows`, `SELECT rows`, `MOVE rows`, `FETCH rows`,
+/// `COPY rows`, `MERGE rows`), returning `0` for DDL and other commands without a row count.
+pub fn parse_command_tag_rows(tag: str) -> i64 {
+    let bs: [u8] = tag
+    let n: u64 = bs.len()
+    if n < 6u64 { return 0i64 }
+    match bs[0u64] {
+        'I' => {
+            if n >= 10u64 && bs[6u64] == ' ' && std.bytes.eq(bs[0u64..6u64], b"INSERT") {
+                let start2: u64 = 7u64
+                let sp2: u64 = std.bytes.find_byte(bs, start2, n, ' ')
+                if sp2 < n && sp2 > start2 { return parse_nonneg_i64_from(bs, sp2 + 1u64) }
+            }
+            0i64
+        },
+        'S' => if n >= 8u64 && bs[6u64] == ' ' && std.bytes.eq(bs[0u64..6u64], b"SELECT") { parse_nonneg_i64_from(bs, 7u64) } else { 0i64 },
+        'U' => if n >= 8u64 && bs[6u64] == ' ' && std.bytes.eq(bs[0u64..6u64], b"UPDATE") { parse_nonneg_i64_from(bs, 7u64) } else { 0i64 },
+        'D' => if n >= 8u64 && bs[6u64] == ' ' && std.bytes.eq(bs[0u64..6u64], b"DELETE") { parse_nonneg_i64_from(bs, 7u64) } else { 0i64 },
+        'M' => {
+            if bs[4u64] == ' ' && std.bytes.eq(bs[0u64..4u64], b"MOVE") { return parse_nonneg_i64_from(bs, 5u64) }
+            if n >= 7u64 && bs[5u64] == ' ' && std.bytes.eq(bs[0u64..5u64], b"MERGE") { return parse_nonneg_i64_from(bs, 6u64) }
+            0i64
+        },
+        'F' => if n >= 7u64 && bs[5u64] == ' ' && std.bytes.eq(bs[0u64..5u64], b"FETCH") { parse_nonneg_i64_from(bs, 6u64) } else { 0i64 },
+        'C' => if bs[4u64] == ' ' && std.bytes.eq(bs[0u64..4u64], b"COPY") { parse_nonneg_i64_from(bs, 5u64) } else { 0i64 },
+        _ => 0i64,
+    }
+}

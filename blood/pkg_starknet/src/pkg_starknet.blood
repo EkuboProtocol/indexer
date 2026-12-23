@@ -1,0 +1,38 @@
+/// `pkg_starknet`: Starknet JSON-RPC v0.10 client & event stream, felt/ByteArray/PoolKey parsers,
+/// all 29 ordinary Ekubo Starknet event processors, and Starknet Launchy integration.
+namespace pkg_starknet
+
+/// Counts total planned filter-id dispatches in a `StreamStarknetBlock`.
+pub fn get_planned_events(block: pkg_types.StreamStarknetBlock) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..block.logs.len() {
+        total += block.logs[i].filter_ids.len()
+    }
+    total
+}
+
+/// Builds the full active filter list (29 ordinary filters + optional Launchy filters).
+pub fn build_starknet_stream_filters(
+    cfg: StarknetEventProcessorConfig,
+    launchy_ready: bool,
+    capture_boundary: Option<i64>,
+) -> Vec<StarknetStreamFilter> {
+    let filters = build_ordinary_filters(cfg)
+    let launchy = active_launchy_filters(ORDINARY_PROCESSOR_COUNT + 1u32, launchy_ready, capture_boundary)
+    for i in 0u64..launchy.len() {
+        filters.push(launchy[i].clone())
+    }
+    filters
+}
+
+/// Returns true if a block contains any Launchy filter hit (`filter_id > 29`).
+pub fn block_has_launchy_events(block: pkg_types.StreamStarknetBlock) -> bool {
+    for i in 0u64..block.logs.len() {
+        for j in 0u64..block.logs[i].filter_ids.len() {
+            if block.logs[i].filter_ids[j] > ORDINARY_PROCESSOR_COUNT {
+                return true
+            }
+        }
+    }
+    false
+}

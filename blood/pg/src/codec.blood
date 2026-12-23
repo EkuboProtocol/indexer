@@ -1,0 +1,472 @@
+/// Text-format PostgreSQL value codecs shared with higher-level adapters.
+namespace pg
+
+/// Encodes a boolean in PostgreSQL text format (`"t"` or `"f"`).
+pub fn encode_bool(v: bool) -> str { if v { "t" } else { "f" } }
+
+/// Decodes a PostgreSQL text-format boolean (`"t"` or `"f"`).
+pub fn decode_bool(s: str) -> bool fails { Error } {
+    if s == "t" { return true }
+    if s == "f" { return false }
+    fail Error.Codec("invalid bool text: ${s}")
+}
+
+/// Decodes a PostgreSQL text-format 16-bit signed integer.
+pub fn decode_i16(s: str) -> i16 fails { Error } {
+    try { std.num.parse_i16(s)? } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid i16 text"),
+        std.Overflow { .. } => fail Error.Codec("i16 overflow"),
+    }
+}
+
+/// Decodes a PostgreSQL text-format 32-bit signed integer.
+pub fn decode_i32(s: str) -> i32 fails { Error } {
+    try { std.num.parse_i32(s)? } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid i32 text"),
+        std.Overflow { .. } => fail Error.Codec("i32 overflow"),
+    }
+}
+
+/// Decodes a PostgreSQL text-format 64-bit signed integer.
+pub fn decode_i64(s: str) -> i64 fails { Error } {
+    try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid i64 text"),
+        std.Overflow { .. } => fail Error.Codec("i64 overflow"),
+    }
+}
+
+/// Decodes a PostgreSQL text-format 32-bit float (including `NaN`, `Infinity`, `-Infinity`).
+pub fn decode_f32(s: str) -> f32 fails { Error } {
+    try { std.num.parse_f32(s)? } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid f32 text")
+    }
+}
+
+/// Decodes a PostgreSQL text-format 64-bit float (including `NaN`, `Infinity`, `-Infinity`).
+pub fn decode_f64(s: str) -> f64 fails { Error } {
+    try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid f64 text")
+    }
+}
+
+/// Encodes `data` in PostgreSQL hex `bytea` format (`\x` followed by lowercase hex digits).
+pub fn encode_bytea_hex(data: [u8]) -> str {
+    let out: str = "\\x"
+    std.enc.push_hex(mut out, data, data.len())
+    out
+}
+
+/// Decodes PostgreSQL hex `bytea` text (`\x...`). Rejects missing prefix, odd length, or non-hex.
+pub fn decode_bytea_hex(s: str) -> Vec<u8> fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n < 2u64 || bs[0u64] != '\\' || bs[1u64] != 'x' {
+        fail Error.Codec("bytea must start with \\x")
+    }
+    let hex_len: u64 = n - 2u64
+    if (hex_len & 1u64) != 0u64 {
+        fail Error.Codec("bytea hex length must be even")
+    }
+    try { std.enc.hex_decode_vec(s[2u64..])? } catch {
+        std.Malformed { .. } => fail Error.Codec("invalid hex digit in bytea")
+    }
+}
+
+/// Decodes PostgreSQL text-format `bytea` in either hex (`\x...`) or legacy octal/text format.
+///
+/// Inputs beginning with lowercase `\x` dispatch to `decode_bytea_hex`. Otherwise decodes `\\` as
+/// `\`, three-digit octal sequences `\000`..`\377` as the corresponding byte, rejects invalid or
+/// truncated backslash sequences, octal values above `255`, and raw NUL bytes, and passes all
+/// other UTF-8 bytes through unchanged (matching PostgreSQL `byteain`).
+pub fn decode_bytea_text(s: str) -> Vec<u8> fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n >= 2u64 && bs[0u64] == '\\' && bs[1u64] == 'x' {
+        return decode_bytea_hex(s)?
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let hit: u64 = std.bytes.find_byte2(bs, i, n, '\\', 0u8)
+        if hit > i {
+            out.push_bytes(bs[i..hit])
+            i = hit
+            if i >= n { break }
+        }
+        if bs[i] == 0u8 {
+            fail Error.Codec("embedded NUL byte in bytea text")
+        }
+        if i + 1u64 >= n {
+            fail Error.Codec("unterminated backslash sequence in bytea")
+        }
+        let b1: u8 = bs[i + 1u64]
+        if b1 == '\\' {
+            out.push_byte('\\')
+            i += 2u64
+        } else if i + 3u64 < n {
+            let b2: u8 = bs[i + 2u64]
+            let b3: u8 = bs[i + 3u64]
+            if b1 >= '0' && b1 <= '3' && b2 >= '0' && b2 <= '7' && b3 >= '0' && b3 <= '7' {
+                let val: u8 = (b1 - '0') * 64u8 + (b2 - '0') * 8u8 + (b3 - '0')
+                out.push_byte(val)
+                i += 4u64
+            } else {
+                fail Error.Codec("invalid octal sequence in bytea")
+            }
+        } else {
+            fail Error.Codec("invalid backslash sequence in bytea")
+        }
+    }
+    out.into_vec()
+}
+
+@overflow(wrap)
+priv fn needs_array_quotes(val: str) -> bool {
+    let bs: [u8] = val
+    let n: u64 = bs.len()
+    if n == 0u64 || (n == 4u64 && std.text.eq_ignore_ascii_case(val, "NULL")) {
+        return true
+    }
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let v_sp: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let v_cm: simd<u8, 32> = std.simd.u8x32.splat(',')
+        let v_qt: simd<u8, 32> = std.simd.u8x32.splat('"')
+        let v_bs: simd<u8, 32> = std.simd.u8x32.splat('\\')
+        let v_lb: simd<u8, 32> = std.simd.u8x32.splat('{')
+        let v_rb: simd<u8, 32> = std.simd.u8x32.splat('}')
+        let v_del: simd<u8, 32> = std.simd.u8x32.splat(0x7fu8)
+        let lim: u64 = n - 32u64
+        while i <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+            let m: u32 = (((v <= v_sp) | (v == v_cm)) | ((v == v_qt) | (v == v_bs)) | ((v == v_lb) | (v == v_rb)) | (v == v_del)).bitmask()
+            if m != 0u32 { return true }
+            i += 32u64
+        }
+        if i < n {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, lim)
+            let m: u32 = (((v <= v_sp) | (v == v_cm)) | ((v == v_qt) | (v == v_bs)) | ((v == v_lb) | (v == v_rb)) | (v == v_del)).bitmask()
+            if m != 0u32 { return true }
+        }
+        return false
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if b == ',' || b == '"' || b == '\\' || b == '{' || b == '}' || b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_text_array_elem(mut out: str, val: str) {
+    if needs_array_quotes(val) {
+        out.push("\"")
+        let vbs: [u8] = val
+        let vlen: u64 = vbs.len()
+        let j: u64 = 0u64
+        while j < vlen {
+            let hit: u64 = std.bytes.find_byte2(vbs, j, vlen, '\\', '"')
+            if hit > j { out.push(val[j..hit]) }
+            if hit >= vlen { break }
+            out.push(if vbs[hit] == '\\' { "\\\\" } else { "\\\"" })
+            j = hit + 1u64
+        }
+        out.push("\"")
+    } else {
+        out.push(val)
+    }
+}
+
+priv fn encode_text_array_values(items: [str]) -> str {
+    let cap: u64 = 2u64 + items.len()
+    for i in 0u64..items.len() {
+        cap += items[i].len() + 2u64
+    }
+    let out: str = std.text.with_capacity(cap)
+    out.push("{")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(",") }
+        push_text_array_elem(mut out, items[i])
+    }
+    out.push("}")
+    out
+}
+
+/// Encodes a slice of nullable strings as a 1-D PostgreSQL `text[]` literal.
+pub fn encode_text_array(items: [Option<str>]) -> str {
+    let cap: u64 = 2u64 + items.len()
+    for i in 0u64..items.len() {
+        match items[i] {
+            .None => { cap += 4u64 },
+            .Some(val) => { cap += val.len() + 2u64 },
+        }
+    }
+    let out: str = std.text.with_capacity(cap)
+    out.push("{")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(",") }
+        match items[i] {
+            .None => out.push("NULL"),
+            .Some(val) => push_text_array_elem(mut out, val),
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn skip_array_space(bs: [u8], start: u64, limit: u64) -> u64 {
+    let i: u64 = start
+    while i < limit && std.bytes.is_space(bs[i]) { i += 1u64 }
+    i
+}
+
+@overflow(wrap)
+priv fn text_array_has_special(bs: [u8], start: u64, limit: u64) -> bool {
+    let i: u64 = start
+    if limit >= 32u64 && limit - i >= 32u64 {
+        let v_sp: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let v_qt: simd<u8, 32> = std.simd.u8x32.splat('"')
+        let v_bs: simd<u8, 32> = std.simd.u8x32.splat('\\')
+        let v_lb: simd<u8, 32> = std.simd.u8x32.splat('{')
+        let v_rb: simd<u8, 32> = std.simd.u8x32.splat('}')
+        let lim: u64 = limit - 32u64
+        while i <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, i)
+            if ((v <= v_sp) | (v == v_qt) | (v == v_bs) | (v == v_lb) | (v == v_rb)).bitmask() != 0u32 {
+                return true
+            }
+            i += 32u64
+        }
+        if i < limit {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bs, lim)
+            if ((v <= v_sp) | (v == v_qt) | (v == v_bs) | (v == v_lb) | (v == v_rb)).bitmask() != 0u32 {
+                return true
+            }
+        }
+        return false
+    }
+    while i < limit {
+        let b: u8 = bs[i]
+        if b <= 0x20u8 || b == '"' || b == '\\' || b == '{' || b == '}' { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Decodes a 1-D PostgreSQL `text[]` literal, distinguishing unquoted `NULL` from quoted `"NULL"`.
+pub fn decode_text_array(s: str) -> Vec<Option<str>> fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n < 2u64 || bs[0u64] != '{' || bs[n - 1u64] != '}' {
+        fail Error.Codec("text array must be enclosed in braces")
+    }
+    let limit: u64 = n - 1u64
+    if limit == 1u64 { return [] }
+    if !text_array_has_special(bs, 1u64, limit) {
+        let count: u64 = std.bytes.count_byte(bs[1u64..limit], ',') + 1u64
+        let cap: u64 = if count < 1024u64 { count } else { 1024u64 }
+        let out: Vec<Option<str>> = Vec.with_capacity<Option<str>>(cap)
+        let i: u64 = 1u64
+        while true {
+            if i >= limit {
+                fail Error.Codec("unexpected trailing comma in text array")
+            }
+            let hit: u64 = std.bytes.find_byte(bs, i, limit, ',')
+            if hit == i {
+                fail Error.Codec("empty unquoted element in text array")
+            }
+            if hit - i == 4u64 && std.text.eq_ignore_ascii_case(s[i..hit], "NULL") {
+                out.push(.None)
+            } else {
+                out.push(.Some(s[i..hit].clone()))
+            }
+            if hit == limit { break }
+            i = hit + 1u64
+        }
+        return out
+    }
+    let out: Vec<Option<str>> = []
+    let i: u64 = skip_array_space(bs, 1u64, limit)
+    if i >= limit { return out }
+    while true {
+        i = skip_array_space(bs, i, limit)
+        if i >= limit {
+            fail Error.Codec("unexpected trailing comma in text array")
+        }
+        if bs[i] == '"' {
+            i += 1u64
+            let qstart: u64 = i
+            let hit: u64 = std.bytes.find_byte2(bs, i, limit, '\\', '"')
+            if hit < limit && bs[hit] == '"' {
+                out.push(.Some(s[qstart..hit].clone()))
+                i = hit + 1u64
+            } else {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hit - qstart + 16u64)
+                if hit > qstart { buf.push_bytes(bs[qstart..hit]) }
+                i = hit
+                let closed: bool = false
+                while i < limit {
+                    let next: u64 = std.bytes.find_byte2(bs, i, limit, '\\', '"')
+                    if next > i { buf.push_bytes(bs[i..next]); i = next }
+                    if i >= limit { break }
+                    let b: u8 = bs[i]
+                    i += 1u64
+                    if b == '\\' {
+                        if i >= limit {
+                            fail Error.Codec("unterminated escape in text array")
+                        }
+                        buf.push_byte(bs[i])
+                        i += 1u64
+                    } else {
+                        closed = true
+                        break
+                    }
+                }
+                if !closed {
+                    fail Error.Codec("unterminated quoted element in text array")
+                }
+                let elem: str = try { buf.into_str()? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid UTF-8 in text array")
+                }
+                out.push(.Some(elem))
+            }
+            i = skip_array_space(bs, i, limit)
+            if i == limit { break }
+            if bs[i] != ',' {
+                fail Error.Codec("expected comma after quoted element in text array")
+            }
+            i += 1u64
+        } else {
+            let ustart: u64 = i
+            let hit: u64 = std.bytes.find_byte(bs, i, limit, ',')
+            let has_special: bool = std.bytes.find_byte2(bs, ustart, hit, '\\', '"') < hit
+                || std.bytes.find_byte2(bs, ustart, hit, '{', '}') < hit
+            if !has_special {
+                let uend: u64 = hit
+                while uend > ustart && std.bytes.is_space(bs[uend - 1u64]) { uend -= 1u64 }
+                if uend == ustart {
+                    fail Error.Codec("empty unquoted element in text array")
+                }
+                if std.text.eq_ignore_ascii_case(s[ustart..uend], "NULL") {
+                    out.push(.None)
+                } else {
+                    out.push(.Some(s[ustart..uend].clone()))
+                }
+                i = hit
+            } else {
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hit - ustart)
+                let had_escape: bool = false
+                let trimmed_len: u64 = 0u64
+                while i < limit && bs[i] != ',' {
+                    let b: u8 = bs[i]
+                    if b == '{' || b == '}' || b == '"' {
+                        fail Error.Codec("unexpected delimiter in unquoted text array element")
+                    }
+                    i += 1u64
+                    if b == '\\' {
+                        if i >= limit {
+                            fail Error.Codec("unterminated escape in text array")
+                        }
+                        had_escape = true
+                        buf.push_byte(bs[i])
+                        trimmed_len = buf.len()
+                        i += 1u64
+                    } else {
+                        buf.push_byte(b)
+                        if !std.bytes.is_space(b) {
+                            trimmed_len = buf.len()
+                        }
+                    }
+                }
+                buf.truncate(trimmed_len)
+                if buf.len() == 0u64 {
+                    fail Error.Codec("empty unquoted element in text array")
+                }
+                let elem: str = try { buf.into_str()? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid UTF-8 in text array")
+                }
+                if !had_escape && std.text.eq_ignore_ascii_case(elem, "NULL") {
+                    out.push(.None)
+                } else {
+                    out.push(.Some(elem))
+                }
+            }
+            if i == limit { break }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Encodes a slice of signed 64-bit integers as a 1-D PostgreSQL integer array literal.
+pub fn encode_int_array(items: [i64]) -> str {
+    let n: u64 = items.len()
+    let out: str = std.text.with_capacity(n * 4u64 + 2u64)
+    out.push("{")
+    for i in 0u64..n {
+        if i > 0u64 { out.push(",") }
+        std.text.push_i64(mut out, items[i])
+    }
+    out.push("}")
+    out
+}
+
+priv fn decode_int_array_slow(s: str) -> Vec<i64> fails { Error } {
+    let raw: Vec<Option<str>> = decode_text_array(s)?
+    let out: Vec<i64> = Vec.with_capacity<i64>(raw.len())
+    for i in 0u64..raw.len() {
+        match raw[i] {
+            .None => fail Error.Codec("unexpected NULL element in integer array"),
+            .Some(elem) => out.push(decode_i64(elem)?),
+        }
+    }
+    out
+}
+
+/// Decodes a 1-D PostgreSQL integer array literal (`{1,-2,3}`), rejecting `NULL` elements.
+@overflow(wrap)
+pub fn decode_int_array(s: str) -> Vec<i64> fails { Error } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n < 2u64 || bs[0u64] != '{' || bs[n - 1u64] != '}' {
+        return decode_int_array_slow(s)?
+    }
+    if n == 2u64 { return [] }
+    let limit: u64 = n - 1u64
+    let est: u64 = (n >> 2u64) + 1u64
+    let cap: u64 = if est < 1024u64 { est } else { 1024u64 }
+    let out: Vec<i64> = Vec.with_capacity<i64>(cap)
+    let i: u64 = 1u64
+    while true {
+        if i >= limit {
+            fail Error.Codec("unexpected trailing comma in text array")
+        }
+        let first: u8 = bs[i]
+        if first == ',' {
+            fail Error.Codec("empty unquoted element in text array")
+        }
+        let neg: bool = first == '-'
+        if neg { i += 1u64 }
+        let dstart: u64 = i
+        let mag: u64 = 0u64
+        while i < limit {
+            let d: u8 = bs[i] - '0'
+            if d > 9u8 { break }
+            if i - dstart >= 18u64 {
+                return decode_int_array_slow(s)?
+            }
+            mag = mag * 10u64 + d.to_u64()
+            i += 1u64
+        }
+        if i == dstart || (i < limit && bs[i] != ',') {
+            return decode_int_array_slow(s)?
+        }
+        let v: i64 = if neg { 0i64 - mag.to_i64() } else { mag.to_i64() }
+        out.push(v)
+        if i == limit { break }
+        i += 1u64
+    }
+    out
+}

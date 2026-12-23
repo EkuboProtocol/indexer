@@ -1,0 +1,276 @@
+/// Pure-Blood RFC 5802 / RFC 7677 `SCRAM-SHA-256` client state machine.
+namespace pg
+
+/// Upper bound on server-requested PBKDF2 iterations (guards against CPU exhaustion).
+pub const SCRAM_MAX_ITERATIONS: u32 = 1_000_000u32
+
+priv fn xor32(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = a[i] ^ b[i]
+    }
+    out
+}
+
+/// Computes `PBKDF2-HMAC-SHA-256` (32-byte derived key, single block) using a forked
+/// `std.crypto.HmacSha256` state. Rejects `iterations == 0` or `> SCRAM_MAX_ITERATIONS`.
+priv fn pbkdf2_hmac_sha256(password: [u8], salt: [u8], iterations: u32) -> [u8; 32] fails { Error } {
+    if iterations == 0u32 || iterations > SCRAM_MAX_ITERATIONS {
+        fail Error.Auth("SCRAM iteration count out of range")
+    }
+    let base: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(password)
+    defer base.wipe()
+    let m1: std.crypto.HmacSha256 = base.fork()
+    m1.update(salt)
+    let block_idx: [u8; 4] = [0u8, 0u8, 0u8, 1u8]
+    m1.update(block_idx)
+    let u: [u8; 32] = m1.finish()
+    let out: [u8; 32] = u
+    let step: u32 = 1u32
+    while step < iterations {
+        let mi: std.crypto.HmacSha256 = base.fork()
+        mi.update(u)
+        let next_u: [u8; 32] = mi.finish()
+        u = next_u
+        for j in 0u64..32u64 {
+            out[j] = out[j] ^ u[j]
+        }
+        step += 1u32
+    }
+    out
+}
+
+priv fn has_nul(bs: [u8], start: u64, end: u64) -> bool {
+    std.bytes.find_byte(bs, start, end, 0u8) < end
+}
+
+priv fn validate_nonce(nonce: str, label: str) fails { Error } {
+    let bs: [u8] = nonce
+    if bs.len() == 0u64 {
+        fail Error.Auth("empty ${label}")
+    }
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        // RFC 5802 section 5.1: printable = %x21-2B / %x2D-7E (excludes space, CTL, and ',').
+        if b < 0x21u8 || b > 0x7eu8 || b == ',' {
+            fail Error.Auth("invalid byte in ${label}")
+        }
+    }
+}
+
+priv fn escape_sasl_name(user: str) -> str fails { Error } {
+    let bs: [u8] = user
+    let n: u64 = bs.len()
+    if has_nul(bs, 0u64, n) {
+        fail Error.Auth("NUL byte not allowed in SASL username")
+    }
+    let hit: u64 = std.bytes.find_byte2(bs, 0u64, n, ',', '=')
+    if hit == n {
+        return user.clone()
+    }
+    let out: str = std.text.with_capacity(n.saturating_add(4u64))
+    let at: u64 = 0u64
+    let cur: u64 = hit
+    while cur < n {
+        if cur > at { out.push(user[at..cur]) }
+        out.push(if bs[cur] == ',' { "=2C" } else { "=3D" })
+        at = cur + 1u64
+        cur = std.bytes.find_byte2(bs, at, n, ',', '=')
+    }
+    if at < n { out.push(user[at..n]) }
+    out
+}
+
+/// Stateful client handshake for `SCRAM-SHA-256` (RFC 5802 / RFC 7677).
+/// Usernames and passwords are sent and hashed as UTF-8 bytes without RFC 4013 SASLprep (NFKC) normalization until `std` provides NFKC.
+pub struct ScramClient {
+    priv client_nonce: str,
+    priv client_first_bare: str,
+    priv expected_server_sig: [u8; 32],
+    priv has_server_sig: bool,
+}
+
+/// Begins a `SCRAM-SHA-256` exchange with an empty SASL authorization/username (`n,,n=,r=<nonce>`),
+/// matching PostgreSQL's convention of using the `StartupMessage` user instead.
+pub fn ScramClient.client_first(nonce: str) -> (ScramClient, str) fails { Error } {
+    ScramClient.client_first_with_user("", nonce)?
+}
+
+/// Begins a `SCRAM-SHA-256` exchange with an explicit SASL username (`n,,n=<escaped>,r=<nonce>`).
+pub fn ScramClient.client_first_with_user(user: str, nonce: str) -> (ScramClient, str) fails { Error } {
+    validate_nonce(nonce, "SCRAM client nonce")?
+    let esc: str = escape_sasl_name(user)?
+    let bare: str = "n=${esc},r=${nonce}"
+    let msg: str = "n,,${bare}"
+    let sc: ScramClient = ScramClient {
+        client_nonce: nonce.clone(),
+        client_first_bare: bare,
+        expected_server_sig: [0u8; 32],
+        has_server_sig: false,
+    }
+    (sc, msg)
+}
+
+priv fn parse_positive_u32(s: str) -> u32 fails { Error } {
+    let bs: [u8] = s
+    if bs.len() == 0u64 || bs[0u64] == '0' {
+        fail Error.Auth("invalid SCRAM iteration count")
+    }
+    for i in 0u64..bs.len() {
+        if !std.text.is_ascii_digit(bs[i]) {
+            fail Error.Auth("invalid SCRAM iteration count")
+        }
+    }
+    try { std.num.parse_u32(s)? } catch {
+        std.Malformed { .. } => fail Error.Auth("invalid SCRAM iteration count"),
+        std.Overflow { .. } => fail Error.Auth("SCRAM iteration count out of range"),
+    }
+}
+
+/// Processes a `server-first-message` (`r=...,s=...,i=...`), verifies that the server nonce
+/// strictly extends `client_nonce`, validates the base64 salt and iteration count, stores the
+/// expected `ServerSignature`, and returns the `client-final-message`.
+pub fn ScramClient.handle_server_first(mut sc: ScramClient, password: str, msg: str) -> str fails { Error } {
+    if sc.has_server_sig {
+        fail Error.Auth("SCRAM server-first already processed")
+    }
+    let bs: [u8] = msg
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        fail Error.Auth("empty SCRAM server-first message")
+    }
+    let r0: u64 = 0u64; let r1: u64 = 0u64; let has_r: bool = false
+    let s0: u64 = 0u64; let s1: u64 = 0u64; let has_s: bool = false
+    let i0: u64 = 0u64; let i1: u64 = 0u64; let has_i: bool = false
+    let pos: u64 = 0u64
+    while pos <= n {
+        let end: u64 = std.bytes.find_byte(bs, pos, n, ',')
+        let len: u64 = end - pos
+        if len < 3u64 || bs[pos + 1u64] != '=' {
+            fail Error.Auth("malformed SCRAM server-first attribute")
+        }
+        let key: u8 = bs[pos]
+        let vstart: u64 = pos + 2u64
+        if !std.text.is_ascii_alpha(key) || has_nul(bs, vstart, end) {
+            fail Error.Auth("malformed SCRAM server-first attribute")
+        }
+        if key == 'm' {
+            fail Error.Auth("unsupported mandatory SCRAM extension")
+        } else if key == 'r' {
+            if has_r || has_s || has_i { fail Error.Auth("unexpected SCRAM 'r' attribute") }
+            r0 = vstart; r1 = end; has_r = true
+        } else if key == 's' {
+            if !has_r || has_s || has_i { fail Error.Auth("unexpected SCRAM 's' attribute") }
+            s0 = vstart; s1 = end; has_s = true
+        } else if key == 'i' {
+            if !has_r || !has_s || has_i { fail Error.Auth("unexpected SCRAM 'i' attribute") }
+            i0 = vstart; i1 = end; has_i = true
+        } else {
+            if !has_r || !has_s || !has_i {
+                fail Error.Auth("unexpected SCRAM extension before required attribute")
+            }
+        }
+        if end == n { break }
+        pos = end + 1u64
+    }
+    if !has_r || !has_s || !has_i {
+        fail Error.Auth("incomplete SCRAM server-first message")
+    }
+    let full_nonce: str = msg[r0..r1]
+    validate_nonce(full_nonce, "SCRAM server nonce")?
+    if !std.text.starts_with(full_nonce, sc.client_nonce) || full_nonce.len() <= sc.client_nonce.len() {
+        fail Error.Auth("SCRAM server nonce does not extend client nonce")
+    }
+    let salt: Vec<u8> = try { std.enc.base64_decode_vec(bs[s0..s1], .Standard)? } catch {
+        std.Malformed { .. } => fail Error.Auth("invalid base64 in SCRAM salt")
+    }
+    if salt.len() == 0u64 {
+        fail Error.Auth("empty SCRAM salt")
+    }
+    let iters: u32 = parse_positive_u32(msg[i0..i1])?
+    let salted: [u8; 32] = pbkdf2_hmac_sha256(password, salt.view_of(), iters)?
+    let client_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Client Key")
+    let stored_key: [u8; 32] = std.crypto.sha256(client_key)
+    let client_final_wo: str = "c=biws,r=${full_nonce}"
+    let auth_msg: str = "${sc.client_first_bare},${msg},${client_final_wo}"
+    let client_sig: [u8; 32] = std.crypto.hmac_sha256(stored_key, auth_msg)
+    let client_proof: [u8; 32] = xor32(client_key, client_sig)
+    let server_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Server Key")
+    sc.expected_server_sig = std.crypto.hmac_sha256(server_key, auth_msg)
+    sc.has_server_sig = true
+    let proof_b64: str = std.enc.base64_str(client_proof, .Standard)
+    "${client_final_wo},p=${proof_b64}"
+}
+
+/// Verifies a `server-final-message` (`v=<base64>`) against the expected `ServerSignature`
+/// using constant-time comparison (`std.crypto.ct_eq`).
+pub fn ScramClient.verify_server_final(sc: ScramClient, msg: str) fails { Error } {
+    if !sc.has_server_sig {
+        fail Error.Auth("SCRAM server-final received before server-first")
+    }
+    let bs: [u8] = msg
+    let n: u64 = bs.len()
+    if n < 3u64 || bs[1u64] != '=' {
+        fail Error.Auth("malformed SCRAM server-final message")
+    }
+    let v0: u64 = 0u64; let v1: u64 = 0u64; let has_v: bool = false
+    let e0: u64 = 0u64; let e1: u64 = 0u64; let has_e: bool = false
+    let pos: u64 = 0u64
+    while pos <= n {
+        let end: u64 = std.bytes.find_byte(bs, pos, n, ',')
+        let len: u64 = end - pos
+        if len < 3u64 || bs[pos + 1u64] != '=' {
+            fail Error.Auth("malformed SCRAM server-final attribute")
+        }
+        let key: u8 = bs[pos]
+        let vstart: u64 = pos + 2u64
+        if !std.text.is_ascii_alpha(key) || has_nul(bs, vstart, end) {
+            fail Error.Auth("malformed SCRAM server-final attribute")
+        }
+        if key == 'm' {
+            fail Error.Auth("unsupported mandatory SCRAM extension")
+        } else if key == 'e' {
+            if pos != 0u64 {
+                fail Error.Auth("unexpected SCRAM 'e' attribute")
+            }
+            e0 = vstart; e1 = end; has_e = true
+        } else if key == 'v' {
+            if has_v {
+                fail Error.Auth("duplicate SCRAM verifier")
+            }
+            if pos != 0u64 {
+                fail Error.Auth("unexpected SCRAM 'v' attribute")
+            }
+            v0 = vstart; v1 = end; has_v = true
+        } else {
+            if !has_v && !has_e {
+                fail Error.Auth("unexpected SCRAM extension before verifier")
+            }
+        }
+        if end == n { break }
+        pos = end + 1u64
+    }
+    if has_e {
+        let val: str = msg[e0..e1]
+        fail Error.Auth("SCRAM server error: ${val}")
+    }
+    if !has_v {
+        fail Error.Auth("missing SCRAM server verifier")
+    }
+    let sig_slice: [u8] = bs[v0..v1]
+    let matched: bool = if sig_slice.len() == 44u64 {
+        let sig_buf: [u8; 36] = [0u8; 36]
+        let dec_len: u64 = try { std.enc.base64_decode_into(sig_slice, .Standard, mut sig_buf)? } catch {
+            std.Malformed { .. } => fail Error.Auth("invalid base64 in SCRAM server verifier")
+        }
+        dec_len == 32u64 && std.crypto.ct_eq(sig_buf[0u64..32u64], sc.expected_server_sig)
+    } else {
+        let _sig: Vec<u8> = try { std.enc.base64_decode_vec(sig_slice, .Standard)? } catch {
+            std.Malformed { .. } => fail Error.Auth("invalid base64 in SCRAM server verifier")
+        }
+        false
+    }
+    if !matched {
+        fail Error.Auth("SCRAM server signature mismatch")
+    }
+}

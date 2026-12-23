@@ -1,0 +1,845 @@
+/// ZeroSeedLaunch pinned deployments, strict ABI event decoders, geometry/metadata
+/// validation, and filter descriptors.
+/// Exact port of:
+/// - `src/evm/zeroSeedLaunchConfig.ts`
+/// - `src/evm/zeroSeedLaunchProcessors.ts`
+/// - `src/evm/abis_zero_seed_launch.ts` (events)
+namespace pkg_evm_addons
+
+pub const ZERO_SEED_LAUNCH_SOURCE_COMMIT: str = "853b608ec26d4c80bdad6e394cb8ba686e1ae615"
+
+pub const ZERO_SEED_LAUNCH_EXTENSION_HEX: str = "0x517621Ea1bf51F31826819b118fa4dfEb4D198D2"
+pub const ZERO_SEED_LAUNCH_PERIPHERY_HEX: str = "0x52378E3Cf26554bc83bBA4fa9ADe6d70Cfa23921"
+pub const ZERO_SEED_LAUNCH_CORE_HEX: str = "0x00000000000014aA86C5d3c41765bb24e11bd701"
+pub const ZERO_SEED_LAUNCH_CODEHASH_HEX: str =
+    "0xa66e365089d80b017edeb98237831260bf9e1b7d5f3965d42be5672de6b0d70e"
+
+pub const EMPTY_RUNTIME_CODEHASH_HEX: str =
+    "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+
+pub const ZERO_SEED_LAUNCH_EXTENSION_ADDRESS: abi.Address20 = abi.Address20 {
+    bytes: [
+        0x51u8, 0x76u8, 0x21u8, 0xeau8, 0x1bu8, 0xf5u8, 0x1fu8, 0x31u8, 0x82u8, 0x68u8,
+        0x19u8, 0xb1u8, 0x18u8, 0xfau8, 0x4du8, 0xfeu8, 0xb4u8, 0xd1u8, 0x98u8, 0xd2u8,
+    ]
+}
+
+pub const ZERO_SEED_LAUNCH_PERIPHERY_ADDRESS: abi.Address20 = abi.Address20 {
+    bytes: [
+        0x52u8, 0x37u8, 0x8eu8, 0x3cu8, 0xf2u8, 0x65u8, 0x54u8, 0xbcu8, 0x83u8, 0xbbu8,
+        0xa4u8, 0xfau8, 0x9au8, 0xdeu8, 0x6du8, 0x70u8, 0xcfu8, 0xa2u8, 0x39u8, 0x21u8,
+    ]
+}
+
+pub const ZERO_SEED_LAUNCH_CORE_ADDRESS: abi.Address20 = abi.Address20 {
+    bytes: [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x14u8, 0xaau8, 0x86u8, 0xc5u8,
+        0xd3u8, 0xc4u8, 0x17u8, 0x65u8, 0xbbu8, 0x24u8, 0xe1u8, 0x1bu8, 0xd7u8, 0x01u8,
+    ]
+}
+
+pub const ZERO_SEED_LAUNCH_CODEHASH: uint.U256 = uint.U256.from_be_bytes([
+    0xa6u8, 0x6eu8, 0x36u8, 0x50u8, 0x89u8, 0xd8u8, 0x0bu8, 0x01u8,
+    0x7eu8, 0xdeu8, 0xb9u8, 0x82u8, 0x37u8, 0x83u8, 0x12u8, 0x60u8,
+    0xbfu8, 0x9eu8, 0x1bu8, 0x7du8, 0x5fu8, 0x39u8, 0x65u8, 0xd4u8,
+    0x2bu8, 0xe5u8, 0x67u8, 0x2du8, 0xe6u8, 0xb0u8, 0xd7u8, 0x0eu8,
+])
+
+pub const EMPTY_RUNTIME_CODEHASH: uint.U256 = uint.U256.from_be_bytes([
+    0xc5u8, 0xd2u8, 0x46u8, 0x01u8, 0x86u8, 0xf7u8, 0x23u8, 0x3cu8,
+    0x92u8, 0x7eu8, 0x7du8, 0xb2u8, 0xdcu8, 0xc7u8, 0x03u8, 0xc0u8,
+    0xe5u8, 0x00u8, 0xb6u8, 0x53u8, 0xcau8, 0x82u8, 0x27u8, 0x3bu8,
+    0x7bu8, 0xfau8, 0xd8u8, 0x04u8, 0x5du8, 0x85u8, 0xa4u8, 0x70u8,
+])
+
+/// `MAX_LAUNCH_SUPPLY = 10^30`.
+pub const ZSL_MAX_LAUNCH_SUPPLY: uint.U256 = uint.U256.from_limbs([
+    0x4674edea40000000u64,
+    0x0000000c9f2c9cd0u64,
+    0u64,
+    0u64,
+])
+pub const ZSL_MIN_TICK: i32 = -88722835i32
+pub const ZSL_MAX_TICK: i32 = 88722835i32
+
+/// `topics[2]` of `LaunchCreated` is the launch token address.
+pub const LAUNCH_CREATED_TOKEN_TOPIC: u64 = 2u64
+
+@derive(Eq, Show)
+pub struct ZeroSeedLaunchPin {
+    pub chain_id: i64
+    pub address: abi.Address20
+    pub runtime_codehash: uint.U256
+    pub periphery: abi.Address20
+    pub core: abi.Address20
+    pub deployment_block: i64
+    pub local: bool
+    pub source: str
+}
+
+@derive(Eq, Show)
+pub struct ZeroSeedLaunchEnv {
+    pub chain_id: Option<i64> = .None
+    pub address: Option<abi.Address20> = .None
+    pub runtime_codehash: Option<uint.U256> = .None
+    pub core_address: Option<abi.Address20> = .None
+    pub production: bool = false
+    pub pins: Option<Vec<ZeroSeedLaunchPin>> = .None
+}
+
+@derive(Eq, Show)
+pub struct ZeroSeedLaunchPinResult {
+    pub pin: Option<ZeroSeedLaunchPin>
+    pub warnings: Vec<str>
+}
+
+pub fn is_invalid_codehash(codehash: uint.U256) -> bool {
+    codehash.is_zero() || codehash == EMPTY_RUNTIME_CODEHASH
+}
+
+/// All 14 reviewed deployments of `EkuboProtocol/evm-contracts` commit `853b608` (DeployAll, babfa14).
+pub fn zero_seed_launch_pins() -> Vec<ZeroSeedLaunchPin> {
+    let deployments: [(i64, i64); 14] = [
+        (1i64, 26_572_476i64),
+        (10i64, 160_488_606i64),
+        (56i64, 137_798_202i64),
+        (100i64, 49_651_882i64),
+        (130i64, 65_827_630i64),
+        (137i64, 98_580_329i64),
+        (143i64, 128_489_372i64),
+        (480i64, 38_620_175i64),
+        (4326i64, 33_778_978i64),
+        (4663i64, 106_030_313i64),
+        (8453i64, 66_928_056i64),
+        (42161i64, 530_841_901i64),
+        (57073i64, 63_077_576i64),
+        (99901i64, 18_632_184i64),
+    ]
+    let out: Vec<ZeroSeedLaunchPin> = Vec.with_capacity(14u64)
+    for i in 0u64..deployments.len() {
+        out.push(ZeroSeedLaunchPin {
+            chain_id: deployments[i].0,
+            address: ZERO_SEED_LAUNCH_EXTENSION_ADDRESS,
+            runtime_codehash: ZERO_SEED_LAUNCH_CODEHASH,
+            periphery: ZERO_SEED_LAUNCH_PERIPHERY_ADDRESS,
+            core: ZERO_SEED_LAUNCH_CORE_ADDRESS,
+            deployment_block: deployments[i].1,
+            local: false,
+            source: "EkuboProtocol/evm-contracts 853b608 (DeployAll, babfa14)",
+        })
+    }
+    out
+}
+
+priv fn check_zsl_pin(pin: ZeroSeedLaunchPin, env: ZeroSeedLaunchEnv) fails { pkg_types.IndexerError } {
+    match env.core_address {
+        .Some(core) => {
+            if core != pin.core {
+                fail pkg_types.IndexerError.Config("ZeroSeedLaunch Core does not match the pin")
+            }
+        }
+        .None => {
+            fail pkg_types.IndexerError.Config("ZeroSeedLaunch Core does not match the pin")
+        }
+    }
+    match env.runtime_codehash {
+        .Some(ch) => {
+            if ch != pin.runtime_codehash {
+                fail pkg_types.IndexerError.Config(
+                    "ZERO_SEED_LAUNCH_RUNTIME_CODEHASH does not match the pin for ${pin.address.to_checksum()} on chain ${pin.chain_id}"
+                )
+            }
+        }
+        .None => {
+            fail pkg_types.IndexerError.Config(
+                "ZERO_SEED_LAUNCH_RUNTIME_CODEHASH does not match the pin for ${pin.address.to_checksum()} on chain ${pin.chain_id}"
+            )
+        }
+    }
+    if pin.periphery == abi.Address20.ZERO || is_invalid_codehash(pin.runtime_codehash) {
+        fail pkg_types.IndexerError.Config(
+            "The pin for ${pin.address.to_checksum()} has no deployed contracts"
+        )
+    }
+    if pin.local && env.production {
+        fail pkg_types.IndexerError.Config(
+            "The pin for ${pin.address.to_checksum()} is a local fixture and cannot be used in production"
+        )
+    }
+}
+
+/// Exact port of `resolveZeroSeedLaunchPin` returning any warning messages alongside the resolved pin.
+pub fn resolve_zero_seed_launch_pin(
+    env: ZeroSeedLaunchEnv,
+) -> ZeroSeedLaunchPinResult fails { pkg_types.IndexerError } {
+    let warnings: Vec<str> = []
+    let .Some(address) = env.address else {
+        return ZeroSeedLaunchPinResult { pin: .None, warnings: move warnings }
+    }
+    let .Some(runtime_codehash) = env.runtime_codehash else {
+        warnings.push(
+            "ZERO_SEED_LAUNCH_ADDRESS is set without ZERO_SEED_LAUNCH_RUNTIME_CODEHASH; launch indexing is off"
+        )
+        return ZeroSeedLaunchPinResult { pin: .None, warnings: move warnings }
+    }
+    if is_invalid_codehash(runtime_codehash) {
+        fail pkg_types.IndexerError.Config(
+            "ZERO_SEED_LAUNCH_RUNTIME_CODEHASH ${hex_word_64(runtime_codehash)} is not a deployed runtime"
+        )
+    }
+    let pins = match env.pins {
+        .Some(custom) => custom.clone(),
+        .None => zero_seed_launch_pins(),
+    }
+    let chain_id_opt = env.chain_id
+    let chain_pin_count: u64 = 0u64
+    let matched: Option<ZeroSeedLaunchPin> = .None
+    for i in 0u64..pins.len() {
+        let p = pins[i]
+        let same_chain = match chain_id_opt {
+            .Some(cid) => p.chain_id == cid,
+            .None => false,
+        }
+        if same_chain {
+            chain_pin_count += 1u64
+            if p.address == address {
+                matched = .Some(p.clone())
+            }
+        }
+    }
+    let .Some(pin) = matched else {
+        if chain_pin_count > 0u64 {
+            let cid_str = match chain_id_opt {
+                .Some(cid) => "${cid}",
+                .None => "undefined",
+            }
+            fail pkg_types.IndexerError.Config(
+                "ZERO_SEED_LAUNCH_ADDRESS ${address.to_checksum()} is not a pinned launch for chain ${cid_str}"
+            )
+        }
+        let cid_str = match chain_id_opt {
+            .Some(cid) => "${cid}",
+            .None => "undefined",
+        }
+        warnings.push("No ZeroSeedLaunch pin for chain ${cid_str}; launch indexing is off")
+        return ZeroSeedLaunchPinResult { pin: .None, warnings: move warnings }
+    }
+    check_zsl_pin(pin, env)?
+    ZeroSeedLaunchPinResult { pin: .Some(move pin), warnings: move warnings }
+}
+
+// ---------------------------------------------------------------------------
+// Event topic0 signatures (frozen 853b608 ABIs)
+// ---------------------------------------------------------------------------
+
+pub fn zsl_launch_created_topic() -> uint.U256 {
+    event_topic0("LaunchCreated(bytes32,address,address,(address,address,bytes32),bytes32,uint128,(bytes32,bytes32,uint128,address,int32,int32,uint64,uint64,uint64,uint64,bytes32),string)")
+}
+
+pub fn zsl_launch_swapped_topic() -> uint.U256 {
+    event_topic0("LaunchSwapped(bytes32,address,int128,int128,uint64,uint128,bool)")
+}
+
+pub fn zsl_creator_fees_claimed_topic() -> uint.U256 {
+    event_topic0("CreatorFeesClaimed(bytes32,address,uint128,uint128)")
+}
+
+pub fn zsl_periphery_owner_changed_topic() -> uint.U256 {
+    event_topic0("LaunchOwnerChanged(bytes32,address,address)")
+}
+
+pub fn zsl_periphery_fees_claimed_topic() -> uint.U256 {
+    event_topic0("LaunchFeesClaimed(bytes32,address,address,uint128,uint128)")
+}
+
+pub fn zsl_token_transfer_topic() -> uint.U256 {
+    event_topic0("Transfer(address,address,uint256)")
+}
+
+pub fn zsl_token_approval_topic() -> uint.U256 {
+    event_topic0("Approval(address,address,uint256)")
+}
+
+// ---------------------------------------------------------------------------
+// Packed metadata strings & UTF-8 validation
+// ---------------------------------------------------------------------------
+
+/// Content of a canonical Solady `LibString.packOne` word: byte 0 is length `1..=31`,
+/// then `length` content bytes, then all zeros.
+pub fn unpack_launch_string(word: uint.U256) -> Option<Vec<u8>> {
+    let be = word.to_be_bytes()
+    let length = be[0u64].to_u64()
+    if length < 1u64 || length > 31u64 {
+        return .None
+    }
+    for i in (1u64 + length)..32u64 {
+        if be[i] != 0u8 {
+            return .None
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(length)
+    for i in 0u64..length {
+        out.push(be[1u64 + i])
+    }
+    .Some(move out)
+}
+
+/// Bytes as Postgres-storable text: valid UTF-8 without NUL (`0x00`), else `.None`.
+pub fn storable_text(bytes: [u8]) -> Option<str> {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 0u8 {
+            return .None
+        }
+    }
+    let owned: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        owned.push(bytes[i])
+    }
+    try {
+        .Some(std.text.from_utf8(owned)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Launch range geometry (exact mathematical floor division)
+// ---------------------------------------------------------------------------
+
+priv fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r > 0i64) != (b > 0i64)) {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AlignedLaunchRange {
+    pub tick_spacing: i32
+    pub aligned_ask_tick: i32
+    pub aligned_upper_tick: i32
+}
+
+pub fn align_launch_range(ask_tick: i32, upper_tick: i32) -> AlignedLaunchRange {
+    let ask = ask_tick.to_i64()
+    let upper = upper_tick.to_i64()
+    let s = floor_div_i64(upper - ask + 255i64, 256i64)
+    let aligned_ask = -floor_div_i64(-ask, s) * s
+    let aligned_upper = floor_div_i64(upper, s) * s
+    AlignedLaunchRange {
+        tick_spacing: s.to_i32(),
+        aligned_ask_tick: aligned_ask.to_i32(),
+        aligned_upper_tick: aligned_upper.to_i32(),
+    }
+}
+
+pub fn launch_pool_bounds(token_is_1: bool, aligned_ask_tick: i32, aligned_upper_tick: i32) -> (i32, i32) {
+    if token_is_1 {
+        (-aligned_upper_tick, -aligned_ask_tick)
+    } else {
+        (aligned_ask_tick, aligned_upper_tick)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoded LaunchCreated intermediate & consistency checks
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DecodedLaunchCreated {
+    pub pool_id: uint.U256
+    pub token: abi.Address20
+    pub controller: abi.Address20
+    pub pool_token0: abi.Address20
+    pub pool_token1: abi.Address20
+    pub pool_config: uint.U256
+    pub position_id: uint.U256
+    pub liquidity: uint.U256
+    pub name_word: uint.U256
+    pub symbol_word: uint.U256
+    pub requested_supply: uint.U256
+    pub quote_token: abi.Address20
+    pub ask_tick: i32
+    pub upper_tick: i32
+    pub trading_start: uint.U256
+    pub decay_rate_x32: uint.U256
+    pub initial_fee: uint.U256
+    pub final_fee: uint.U256
+    pub salt: uint.U256
+    pub logo_url_bytes: Vec<u8>
+}
+
+pub fn decode_launch_created_log(
+    log: pkg_types.StreamEvmLog,
+) -> DecodedLaunchCreated fails { pkg_types.IndexerError } {
+    if log.topics.len() != 4u64 || log.topics[0u64] != zsl_launch_created_topic() {
+        fail pkg_types.IndexerError.Decode("Not a ZeroSeedLaunch.LaunchCreated log")
+    }
+    let pool_id = log.topics[1u64]
+    let token = address_from_topic_u256_strict(log.topics[2u64], "LaunchCreated.token")?
+    let controller = address_from_topic_u256_strict(log.topics[3u64], "LaunchCreated.controller")?
+
+    let data = log.data.view_of()
+    // 17 static head words (poolKey:3, positionId:1, liquidity:1, params:11, logoUrl offset:1)
+    if data.len() < 18u64 * 32u64 {
+        fail pkg_types.IndexerError.Decode("LaunchCreated data too short: ${data.len()} bytes")
+    }
+    let pool_token0 = read_address_word_strict(data, 0u64 * 32u64, "poolKey.token0")?
+    let pool_token1 = read_address_word_strict(data, 1u64 * 32u64, "poolKey.token1")?
+    let pool_config = read_u256_be(data, 2u64 * 32u64, "poolKey.config")?
+    let position_id = read_u256_be(data, 3u64 * 32u64, "positionId")?
+    let liquidity = uint.U256.from_u128(read_u128_word_strict(data, 4u64 * 32u64, "liquidity")?)
+
+    let name_word = read_u256_be(data, 5u64 * 32u64, "parameters.name")?
+    let symbol_word = read_u256_be(data, 6u64 * 32u64, "parameters.symbol")?
+    let requested_supply = uint.U256.from_u128(read_u128_word_strict(data, 7u64 * 32u64, "parameters.supply")?)
+    let quote_token = read_address_word_strict(data, 8u64 * 32u64, "parameters.quoteToken")?
+    let ask_tick = read_i32_word_strict(data, 9u64 * 32u64, "parameters.askTick")?
+    let upper_tick = read_i32_word_strict(data, 10u64 * 32u64, "parameters.upperTick")?
+    let trading_start = uint.U256.from_u64(read_u64_word_strict(data, 11u64 * 32u64, "parameters.tradingStart")?)
+    let decay_rate_x32 = uint.U256.from_u64(read_u64_word_strict(data, 12u64 * 32u64, "parameters.decayRateX32")?)
+    let initial_fee = uint.U256.from_u64(read_u64_word_strict(data, 13u64 * 32u64, "parameters.initialFee")?)
+    let final_fee = uint.U256.from_u64(read_u64_word_strict(data, 14u64 * 32u64, "parameters.finalFee")?)
+    let salt = read_u256_be(data, 15u64 * 32u64, "parameters.salt")?
+
+    let logo_offset_u256 = read_u256_be(data, 16u64 * 32u64, "logoUrl offset")?
+    let logo_offset = try { logo_offset_u256.to_u64_checked()? } catch {
+        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("LaunchCreated logoUrl offset overflow"),
+    }
+    if logo_offset != 17u64 * 32u64 {
+        fail pkg_types.IndexerError.Decode("LaunchCreated non-canonical logoUrl offset: ${logo_offset}")
+    }
+    let logo_len_u256 = read_u256_be(data, logo_offset, "logoUrl length")?
+    let logo_len = try { logo_len_u256.to_u64_checked()? } catch {
+        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("LaunchCreated logoUrl length overflow"),
+    }
+    let padded_len = if logo_len == 0u64 { 0u64 } else { ((logo_len + 31u64) / 32u64) * 32u64 }
+    let expected_total = logo_offset + 32u64 + padded_len
+    if data.len() != expected_total {
+        fail pkg_types.IndexerError.Decode(
+            "LaunchCreated non-canonical data length: got ${data.len()}, expected ${expected_total}"
+        )
+    }
+    let logo_start = logo_offset + 32u64
+    for i in (logo_start + logo_len)..expected_total {
+        if data[i] != 0u8 {
+            fail pkg_types.IndexerError.Decode("LaunchCreated logoUrl has non-zero padding bytes")
+        }
+    }
+    let logo_url_bytes: Vec<u8> = Vec.with_capacity(logo_len)
+    for i in 0u64..logo_len {
+        logo_url_bytes.push(data[logo_start + i])
+    }
+
+    DecodedLaunchCreated {
+        pool_id,
+        token,
+        controller,
+        pool_token0,
+        pool_token1,
+        pool_config,
+        position_id,
+        liquidity,
+        name_word,
+        symbol_word,
+        requested_supply,
+        quote_token,
+        ask_tick,
+        upper_tick,
+        trading_start,
+        decay_rate_x32,
+        initial_fee,
+        final_fee,
+        salt,
+        logo_url_bytes: move logo_url_bytes,
+    }
+}
+
+/// Checks every contract & geometry invariant on a decoded `LaunchCreated` event.
+pub fn launch_created_problems(
+    emitter: abi.Address20,
+    ev: DecodedLaunchCreated,
+) -> Vec<str> {
+    let problems: Vec<str> = []
+    if ev.token == ev.quote_token {
+        problems.push("launch token is the quote")
+    }
+    if unpack_launch_string(ev.name_word) is .None || unpack_launch_string(ev.symbol_word) is .None {
+        problems.push("name or symbol is not a canonical packed string")
+    }
+    if ev.liquidity.is_zero() {
+        problems.push("liquidity is 0")
+    }
+    if ev.requested_supply.is_zero() || ev.requested_supply.gt(ZSL_MAX_LAUNCH_SUPPLY) {
+        problems.push("requested supply is outside 1..1e30")
+    }
+    if !(ZSL_MIN_TICK <= ev.ask_tick && ev.ask_tick < ev.upper_tick && ev.upper_tick <= ZSL_MAX_TICK) {
+        problems.push("ticks are outside MIN_TICK <= ask < upper <= MAX_TICK")
+    }
+    if ev.final_fee.gt(ev.initial_fee) {
+        problems.push("final fee above initial fee")
+    }
+
+    let cfg = parse_v2_pool_key_config(ev.pool_config)
+    let token_is_1 = ev.token.to_u256().gt(ev.quote_token.to_u256())
+    let expected_t0 = if token_is_1 { ev.quote_token } else { ev.token }
+    let expected_t1 = if token_is_1 { ev.token } else { ev.quote_token }
+    let pos = parse_position_id_word(ev.position_id)
+
+    if cfg.extension() != emitter {
+        problems.push("pool extension is not the emitter")
+    }
+    if to_pool_id(ev.pool_token0, ev.pool_token1, ev.pool_config) != ev.pool_id {
+        problems.push("poolId != id of poolKey")
+    }
+    if ev.pool_token0 != expected_t0 || ev.pool_token1 != expected_t1 {
+        problems.push("pool tokens are not (token, quoteToken) in order")
+    }
+    if cfg.fee() != 0u64 {
+        problems.push("Core fee is not 0")
+    }
+
+    if ev.ask_tick < ev.upper_tick {
+        let aligned = align_launch_range(ev.ask_tick, ev.upper_tick)
+        let (lower, upper) = launch_pool_bounds(token_is_1, aligned.aligned_ask_tick, aligned.aligned_upper_tick)
+        let spacing_ok = match cfg {
+            .Concentrated { tick_spacing, .. } => tick_spacing == aligned.tick_spacing,
+            .Stableswap { .. } => false,
+        }
+        if !spacing_ok {
+            problems.push("pool tick spacing is not the derived spacing")
+        }
+        if !pos.salt.is_zero() || pos.lower != lower || pos.upper != upper {
+            problems.push("position is not (salt 0, aligned pool bounds)")
+        }
+    } else {
+        problems.push("pool tick spacing is not the derived spacing")
+        problems.push("position is not (salt 0, aligned pool bounds)")
+    }
+    problems
+}
+
+pub fn launch_created_row(
+    ev: DecodedLaunchCreated,
+    core_address: abi.Address20,
+) -> pkg_types.ZeroSeedLaunchCreatedInsert fails { pkg_types.IndexerError } {
+    let .Some(name_bytes) = unpack_launch_string(ev.name_word) else {
+        fail pkg_types.IndexerError.Decode("LaunchCreated.name is not a canonical packed string")
+    }
+    let .Some(symbol_bytes) = unpack_launch_string(ev.symbol_word) else {
+        fail pkg_types.IndexerError.Decode("LaunchCreated.symbol is not a canonical packed string")
+    }
+    let aligned = align_launch_range(ev.ask_tick, ev.upper_tick)
+    let name_opt = storable_text(name_bytes.view_of())
+    let symbol_opt = storable_text(symbol_bytes.view_of())
+    let logo_url_opt = storable_text(ev.logo_url_bytes.view_of())
+    pkg_types.ZeroSeedLaunchCreatedInsert {
+        core_address: core_address.to_u256(),
+        pool_id: ev.pool_id,
+        token: ev.token.to_u256(),
+        controller: ev.controller.to_u256(),
+        quote_token: ev.quote_token.to_u256(),
+        position_id: ev.position_id,
+        liquidity: ev.liquidity,
+        requested_supply: ev.requested_supply,
+        name_word: ev.name_word,
+        symbol_word: ev.symbol_word,
+        name: move name_opt,
+        symbol: move symbol_opt,
+        logo_url_bytes: ev.logo_url_bytes.clone(),
+        logo_url: move logo_url_opt,
+        ask_tick: ev.ask_tick,
+        upper_tick: ev.upper_tick,
+        tick_spacing: aligned.tick_spacing,
+        aligned_ask_tick: aligned.aligned_ask_tick,
+        aligned_upper_tick: aligned.aligned_upper_tick,
+        trading_start: ev.trading_start,
+        decay_rate_x32: ev.decay_rate_x32,
+        initial_fee: ev.initial_fee,
+        final_fee: ev.final_fee,
+        salt: ev.salt,
+    }
+}
+
+priv fn join_strs(xs: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_str(sep) }
+        out.push_str(xs[i])
+    }
+    out.into_str_lossy()
+}
+
+pub fn decode_zsl_launch_created_op(
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+    core_address: abi.Address20,
+) -> pkg_types.DaoOp fails { pkg_types.IndexerError } {
+    let ev = decode_launch_created_log(log)?
+    let problems = launch_created_problems(log.address, ev)
+    if !problems.is_empty() {
+        fail pkg_types.IndexerError.Validation(
+            "Refusing LaunchCreated for pool ${hex_word_64(ev.pool_id)}: ${join_strs(problems.view_of(), "; ")}"
+        )
+    }
+    let row = launch_created_row(ev, core_address)?
+    .ZeroSeedLaunchCreated { key, data: move row }
+}
+
+pub fn decode_zsl_launch_swapped_op(
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+    core_address: abi.Address20,
+) -> pkg_types.DaoOp fails { pkg_types.IndexerError } {
+    if log.topics.len() != 3u64 || log.topics[0u64] != zsl_launch_swapped_topic() {
+        fail pkg_types.IndexerError.Decode("Not a ZeroSeedLaunch.LaunchSwapped log")
+    }
+    let data = log.data.view_of()
+    if data.len() != 5u64 * 32u64 {
+        fail pkg_types.IndexerError.Decode("LaunchSwapped data must be 5 words, got ${data.len()} bytes")
+    }
+    let pool_id = log.topics[1u64]
+    let locker = address_from_topic_u256_strict(log.topics[2u64], "LaunchSwapped.locker")?
+    let delta0 = read_i128_word_strict(data, 0u64, "LaunchSwapped.delta0")?
+    let delta1 = read_i128_word_strict(data, 32u64, "LaunchSwapped.delta1")?
+    let fee_rate = uint.U256.from_u64(read_u64_word_strict(data, 64u64, "LaunchSwapped.feeRate")?)
+    let fee_amount = uint.U256.from_u128(read_u128_word_strict(data, 96u64, "LaunchSwapped.feeAmount")?)
+    let fee_is_token1 = read_bool_word_strict(data, 128u64, "LaunchSwapped.feeIsToken1")?
+    .ZeroSeedLaunchSwapped {
+        key,
+        data: pkg_types.ZeroSeedLaunchSwappedInsert {
+            core_address: core_address.to_u256(),
+            pool_id,
+            locker: locker.to_u256(),
+            delta0,
+            delta1,
+            fee_rate,
+            fee_amount,
+            fee_is_token1,
+        },
+    }
+}
+
+pub fn decode_zsl_creator_fees_claimed_op(
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+    core_address: abi.Address20,
+) -> pkg_types.DaoOp fails { pkg_types.IndexerError } {
+    if log.topics.len() != 3u64 || log.topics[0u64] != zsl_creator_fees_claimed_topic() {
+        fail pkg_types.IndexerError.Decode("Not a ZeroSeedLaunch.CreatorFeesClaimed log")
+    }
+    let data = log.data.view_of()
+    if data.len() != 2u64 * 32u64 {
+        fail pkg_types.IndexerError.Decode("CreatorFeesClaimed data must be 2 words, got ${data.len()} bytes")
+    }
+    let pool_id = log.topics[1u64]
+    let controller = address_from_topic_u256_strict(log.topics[2u64], "CreatorFeesClaimed.controller")?
+    let amount0 = uint.U256.from_u128(read_u128_word_strict(data, 0u64, "CreatorFeesClaimed.amount0")?)
+    let amount1 = uint.U256.from_u128(read_u128_word_strict(data, 32u64, "CreatorFeesClaimed.amount1")?)
+    .ZeroSeedLaunchFeesClaimed {
+        key,
+        data: pkg_types.ZeroSeedLaunchFeesClaimedInsert {
+            core_address: core_address.to_u256(),
+            pool_id,
+            controller: controller.to_u256(),
+            amount0,
+            amount1,
+        },
+    }
+}
+
+pub fn decode_zsl_owner_changed_op(
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+    core_address: abi.Address20,
+    extension: abi.Address20,
+) -> pkg_types.DaoOp fails { pkg_types.IndexerError } {
+    if log.topics.len() != 4u64 || log.topics[0u64] != zsl_periphery_owner_changed_topic() {
+        fail pkg_types.IndexerError.Decode("Not a ZeroSeedLaunchPeriphery.LaunchOwnerChanged log")
+    }
+    if !log.data.is_empty() {
+        fail pkg_types.IndexerError.Decode("LaunchOwnerChanged expects empty data, got ${log.data.len()} bytes")
+    }
+    let pool_id = log.topics[1u64]
+    let previous_owner = address_from_topic_u256_strict(log.topics[2u64], "LaunchOwnerChanged.previousOwner")?
+    let new_owner = address_from_topic_u256_strict(log.topics[3u64], "LaunchOwnerChanged.newOwner")?
+    .ZeroSeedLaunchOwnerChanged {
+        key,
+        data: pkg_types.ZeroSeedLaunchOwnerChangedInsert {
+            core_address: core_address.to_u256(),
+            pool_id,
+            extension: extension.to_u256(),
+            previous_owner: previous_owner.to_u256(),
+            new_owner: new_owner.to_u256(),
+        },
+    }
+}
+
+pub fn decode_zsl_fees_paid_op(
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+    core_address: abi.Address20,
+    extension: abi.Address20,
+) -> pkg_types.DaoOp fails { pkg_types.IndexerError } {
+    if log.topics.len() != 4u64 || log.topics[0u64] != zsl_periphery_fees_claimed_topic() {
+        fail pkg_types.IndexerError.Decode("Not a ZeroSeedLaunchPeriphery.LaunchFeesClaimed log")
+    }
+    let data = log.data.view_of()
+    if data.len() != 2u64 * 32u64 {
+        fail pkg_types.IndexerError.Decode("LaunchFeesClaimed data must be 2 words, got ${data.len()} bytes")
+    }
+    let pool_id = log.topics[1u64]
+    let owner = address_from_topic_u256_strict(log.topics[2u64], "LaunchFeesClaimed.owner")?
+    let recipient = address_from_topic_u256_strict(log.topics[3u64], "LaunchFeesClaimed.recipient")?
+    let amount0 = uint.U256.from_u128(read_u128_word_strict(data, 0u64, "LaunchFeesClaimed.amount0")?)
+    let amount1 = uint.U256.from_u128(read_u128_word_strict(data, 32u64, "LaunchFeesClaimed.amount1")?)
+    .ZeroSeedLaunchFeesPaid {
+        key,
+        data: pkg_types.ZeroSeedLaunchFeesPaidInsert {
+            core_address: core_address.to_u256(),
+            pool_id,
+            extension: extension.to_u256(),
+            owner: owner.to_u256(),
+            recipient: recipient.to_u256(),
+            amount0,
+            amount1,
+        },
+    }
+}
+
+pub fn decode_zsl_token_event_op(
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+) -> pkg_types.DaoOp fails { pkg_types.IndexerError } {
+    if log.topics.len() != 3u64 {
+        fail pkg_types.IndexerError.Decode("LaunchToken event expects 3 topics, got ${log.topics.len()}")
+    }
+    let data = log.data.view_of()
+    if data.len() != 32u64 {
+        fail pkg_types.IndexerError.Decode("LaunchToken event expects 32 bytes data, got ${data.len()}")
+    }
+    let topic0 = log.topics[0u64]
+    let kind: pkg_types.ZeroSeedTokenEventKind = if topic0 == zsl_token_transfer_topic() {
+        .Transfer
+    } else if topic0 == zsl_token_approval_topic() {
+        .Approval
+    } else {
+        fail pkg_types.IndexerError.Decode("Not a LaunchToken Transfer or Approval event")
+    }
+    let from_or_owner = address_from_topic_u256_strict(log.topics[1u64], "LaunchToken.fromOrOwner")?
+    let to_or_spender = address_from_topic_u256_strict(log.topics[2u64], "LaunchToken.toOrSpender")?
+    let value = read_u256_be(data, 0u64, "LaunchToken.amount")?
+    .ZeroSeedLaunchTokenEvent {
+        key,
+        data: pkg_types.ZeroSeedLaunchTokenEventInsert {
+            kind,
+            from_or_owner: from_or_owner.to_u256(),
+            to_or_spender: to_or_spender.to_u256(),
+            value,
+        },
+    }
+}
+
+/// Filter descriptors for a pinned ZeroSeedLaunch instance (7 filters per pin:
+/// 3 extension events, 2 periphery events, 2 `discovered_by` LaunchToken events).
+pub fn zero_seed_launch_filters(
+    core_address: abi.Address20,
+    pins: [ZeroSeedLaunchPin],
+) -> Vec<EvmFilterDescriptor> fails { pkg_types.IndexerError } {
+    let out: Vec<EvmFilterDescriptor> = []
+    let launch_created_t0 = zsl_launch_created_topic()
+    for i in 0u64..pins.len() {
+        let pin = pins[i]
+        if pin.core != core_address {
+            fail pkg_types.IndexerError.Config("ZeroSeedLaunch pin is for another Core")
+        }
+        out.push(EvmFilterDescriptor {
+            address: pin.address,
+            topics: [.Some(launch_created_t0)],
+            strict: false,
+            discovered_by: .None,
+        })
+        out.push(EvmFilterDescriptor {
+            address: pin.address,
+            topics: [.Some(zsl_launch_swapped_topic())],
+            strict: false,
+            discovered_by: .None,
+        })
+        out.push(EvmFilterDescriptor {
+            address: pin.address,
+            topics: [.Some(zsl_creator_fees_claimed_topic())],
+            strict: false,
+            discovered_by: .None,
+        })
+        out.push(EvmFilterDescriptor {
+            address: pin.periphery,
+            topics: [.Some(zsl_periphery_owner_changed_topic())],
+            strict: false,
+            discovered_by: .None,
+        })
+        out.push(EvmFilterDescriptor {
+            address: pin.periphery,
+            topics: [.Some(zsl_periphery_fees_claimed_topic())],
+            strict: false,
+            discovered_by: .None,
+        })
+        let discovered_by = pkg_types.DiscoveredAddressSource {
+            kind: .ZeroSeedLaunchToken,
+            address: pin.address,
+            topic0: launch_created_t0,
+            topic_index: LAUNCH_CREATED_TOKEN_TOPIC,
+        }
+        out.push(EvmFilterDescriptor {
+            address: pin.address,
+            topics: [.Some(zsl_token_transfer_topic())],
+            strict: false,
+            discovered_by: .Some(discovered_by),
+        })
+        out.push(EvmFilterDescriptor {
+            address: pin.address,
+            topics: [.Some(zsl_token_approval_topic())],
+            strict: false,
+            discovered_by: .Some(discovered_by),
+        })
+    }
+    out
+}
+
+/// Decodes a ZeroSeedLaunch extension/periphery/token log belonging to `pin` into its `DaoOp`.
+pub fn process_zero_seed_launch_log(
+    pin: ZeroSeedLaunchPin,
+    core_address: abi.Address20,
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+) -> Option<pkg_types.DaoOp> fails { pkg_types.IndexerError } {
+    if log.topics.is_empty() {
+        return .None
+    }
+    let t0 = log.topics[0u64]
+    if log.address == pin.address {
+        if t0 == zsl_launch_created_topic() {
+            return .Some(decode_zsl_launch_created_op(key, log, core_address)?)
+        }
+        if t0 == zsl_launch_swapped_topic() {
+            return .Some(decode_zsl_launch_swapped_op(key, log, core_address)?)
+        }
+        if t0 == zsl_creator_fees_claimed_topic() {
+            return .Some(decode_zsl_creator_fees_claimed_op(key, log, core_address)?)
+        }
+    }
+    if log.address == pin.periphery {
+        if t0 == zsl_periphery_owner_changed_topic() {
+            return .Some(decode_zsl_owner_changed_op(key, log, core_address, pin.address)?)
+        }
+        if t0 == zsl_periphery_fees_claimed_topic() {
+            return .Some(decode_zsl_fees_paid_op(key, log, core_address, pin.address)?)
+        }
+    }
+    if t0 == zsl_token_transfer_topic() || t0 == zsl_token_approval_topic() {
+        return .Some(decode_zsl_token_event_op(key, log)?)
+    }
+    .None
+}

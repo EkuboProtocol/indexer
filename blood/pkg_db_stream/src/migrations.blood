@@ -1,0 +1,297 @@
+/// Exact `postgres-shift` SQL migration runner (`scripts/migrate.ts` +
+/// `node_modules/postgres-shift/index.js`).
+namespace pkg_db_stream
+
+@derive(Eq, Show)
+pub struct MigrationEntry {
+    pub file: str
+    pub path: str
+    pub is_dir: bool
+    pub migration_id: i32
+    pub name: str
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Returns `true` when `name` matches `^[0-9]{5}_`.
+pub fn is_migration_filename(name: str) -> bool {
+    if name.len() < 6u64 {
+        return false
+    }
+    for i in 0u64..5u64 {
+        if !is_ascii_digit(name.byte(i)) {
+            return false
+        }
+    }
+    name.byte(5u64) == '_'
+}
+
+/// Exact `postgres-shift` naming rule: `entry[6..].replace("-", " ")` (underscores stay underscores).
+pub fn migration_display_name(entry_name: str) -> str {
+    let tail: view str = entry_name[6u64..entry_name.len()]
+    "$tail".replace("-", " ")
+}
+
+priv fn join_migration_path(dir: str, leaf: str) -> str {
+    if dir.is_empty() {
+        return leaf.clone()
+    }
+    if dir.byte(dir.len() - 1u64) == '/' {
+        "${dir}${leaf}"
+    } else {
+        "${dir}/${leaf}"
+    }
+}
+
+priv fn parse_migration_id(entry_name: str) -> i32 fails { pkg_types.IndexerError } {
+    let prefix: view str = entry_name[0u64..5u64]
+    let id = try { std.num.parse_i32("$prefix")? } catch {
+        _e => fail pkg_types.IndexerError.Validation("Invalid migration id in ${entry_name}"),
+    }
+    if id <= 0i32 {
+        fail pkg_types.IndexerError.Validation("Migration id must be positive in ${entry_name}")
+    }
+    id
+}
+
+/// Filters, sorts lexicographically, parses `migration_id`/`name`, and validates strict
+/// sequential numbering `1..N` matching `postgres-shift`.
+pub fn parse_migration_entries(
+    dir: str,
+    entries: [std.sys.DirEntry],
+) -> Vec<MigrationEntry> fails { pkg_types.IndexerError } {
+    let out: Vec<MigrationEntry> = []
+    for i in 0u64..entries.len() {
+        let entry = entries[i]
+        let is_dir = entry.kind is .Dir
+        let is_file = entry.kind is .File
+        if !is_dir && !is_file {
+            continue
+        }
+        if !is_migration_filename(entry.name) {
+            continue
+        }
+        let id = parse_migration_id(entry.name)?
+        let disp = migration_display_name(entry.name)
+        let full_path = join_migration_path(dir, entry.name)
+        out.push(MigrationEntry {
+            file: entry.name.clone(),
+            path: move full_path,
+            is_dir,
+            migration_id: id,
+            name: move disp,
+        })
+    }
+
+    // Sort lexicographically by `file` (insertion sort preserves simplicity in Blood).
+    for i in 1u64..out.len() {
+        let j = i
+        while j > 0u64 && out[j - 1u64].file > out[j].file {
+            let prev = out[j - 1u64].clone()
+            let curr = out[j].clone()
+            try {
+                let _ = std.Vec.replace(mut out, j - 1u64, move curr)?
+            } catch {
+                std.NotFound { .. } => (),
+            }
+            try {
+                let _ = std.Vec.replace(mut out, j, move prev)?
+            } catch {
+                std.NotFound { .. } => (),
+            }
+            j -= 1u64
+        }
+    }
+
+    if out.is_empty() {
+        fail pkg_types.IndexerError.Validation("No migrations found in ${dir}")
+    }
+
+    validate_migration_numbering(out)?
+    out
+}
+
+/// Validates that `migrations` are numbered sequentially `1..N`, matching `postgres-shift`'s
+/// exact error message.
+pub fn validate_migration_numbering(migrations: [MigrationEntry]) fails { pkg_types.IndexerError } {
+    if migrations.is_empty() {
+        return
+    }
+    let latest = migrations[migrations.len() - 1u64]
+    if latest.migration_id.to_i64() != migrations.len().to_i64() {
+        let gaps: Vec<str> = []
+        for i in 0u64..migrations.len() {
+            if i == 0u64 || i + 1u64 == migrations.len() {
+                continue
+            }
+            if migrations[i].migration_id + 1i32 != migrations[i + 1u64].migration_id {
+                gaps.push(std.text.show(migrations[i].migration_id))
+            }
+        }
+        let joined = std.text.join(gaps, ", ")
+        fail pkg_types.IndexerError.Validation("Inconsistency in migration numbering at: ${joined}")
+    }
+    // Also reject duplicate/non-sequential entries even if the last id happens to equal len().
+    for i in 0u64..migrations.len() {
+        let expected = (i + 1u64).to_i32()
+        if migrations[i].migration_id != expected {
+            fail pkg_types.IndexerError.Validation(
+                "Inconsistency in migration numbering at: ${migrations[i].migration_id}"
+            )
+        }
+    }
+}
+
+priv fn ensure_migrations_table(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let check_res = try { conn.simple_query("SELECT to_regclass('public.migrations')")? } catch {
+        e => fail pkg_types.IndexerError.Db("Failed to check migrations table: ${e}"),
+    }
+    let exists: bool = if !check_res.is_empty() && !check_res[0u64].rows.is_empty() {
+        pkg_types.cell_opt_str(check_res[0u64].rows[0u64], 0u64, "to_regclass")?.is_some()
+    } else {
+        false
+    }
+    if !exists {
+        let create_sql = "create table migrations (\n  migration_id serial primary key,\n  created_at timestamp with time zone not null default now(),\n  name text\n)"
+        try { let _ = conn.simple_query(create_sql)? } catch {
+            e => fail pkg_types.IndexerError.Db("Failed to create migrations table: ${e}"),
+        }
+    }
+}
+
+priv fn get_current_migration_id(mut conn: pg.Conn) -> i32 needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let res = try { conn.simple_query("select migration_id as id from migrations order by migration_id desc limit 1")? } catch {
+        e => fail pkg_types.IndexerError.Db("Failed to read current migration id: ${e}"),
+    }
+    if res.is_empty() || res[0u64].rows.is_empty() {
+        return 0i32
+    }
+    pkg_types.cell_req_i32(res[0u64].rows[0u64], 0u64, "id")?
+}
+
+priv fn read_migration_sql(m: MigrationEntry) -> str needs { std.sys.Fs } fails { pkg_types.IndexerError } {
+    if m.is_dir {
+        let js_path = join_migration_path(m.path, "index.js")
+        let has_js = std.sys.Fs.exists(js_path) ?? false
+        if has_js {
+            fail pkg_types.IndexerError.Validation("JS migration is unsupported in Blood runner: ${js_path}")
+        }
+        let sql_path = join_migration_path(m.path, "index.sql")
+        let has_sql = std.sys.Fs.exists(sql_path) ?? false
+        if !has_sql {
+            fail pkg_types.IndexerError.Validation("Missing index.sql in migration directory: ${m.path}")
+        }
+        try { std.sys.Fs.read_text(sql_path)? } catch {
+            std.sys.IoError { .. } => fail pkg_types.IndexerError.Io("Failed to read migration ${sql_path}"),
+            std.Malformed { .. } => fail pkg_types.IndexerError.Validation("Migration ${sql_path} is not valid UTF-8"),
+        }
+    } else {
+        if !m.path.ends_with(".sql") {
+            fail pkg_types.IndexerError.Validation("Unsupported non-SQL migration file: ${m.path}")
+        }
+        try { std.sys.Fs.read_text(m.path)? } catch {
+            std.sys.IoError { .. } => fail pkg_types.IndexerError.Io("Failed to read migration ${m.path}"),
+            std.Malformed { .. } => fail pkg_types.IndexerError.Validation("Migration ${m.path} is not valid UTF-8"),
+        }
+    }
+}
+
+priv fn run_migrations_impl(
+    mut conn: pg.Conn,
+    migrations_dir: str,
+    print_progress: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let entries = try { std.sys.Fs.list(migrations_dir)? } catch {
+        std.sys.IoError { .. } => fail pkg_types.IndexerError.Io("Failed to list migrations directory: ${migrations_dir}"),
+    }
+    let migrations = parse_migration_entries(migrations_dir, entries)?
+    ensure_migrations_table(mut conn)?
+    let current_id = get_current_migration_id(mut conn)?
+    let start_idx: u64 = if current_id > 0i32 { current_id.to_u64() } else { 0u64 }
+    if start_idx >= migrations.len() {
+        return 0u64
+    }
+
+    pkg_types.pg_begin(mut conn)?
+    let applied: u64 = 0u64
+    for i in start_idx..migrations.len() {
+        let m = migrations[i]
+        let sql_text = try { read_migration_sql(m)? } catch {
+            e => {
+                pkg_types.pg_rollback_quiet(mut conn)
+                fail e
+            }
+        }
+        if print_progress {
+            let line = "Migrating ${m.migration_id} ${m.name}\n"
+            let _ = try std.sys.Stdio.write_out(line)
+        }
+        let exec_res = try { conn.simple_query(sql_text)? } catch {
+            e => {
+                pkg_types.pg_rollback_quiet(mut conn)
+                fail pkg_types.IndexerError.Db("Migration ${m.migration_id} (${m.name}) failed: ${e}")
+            }
+        }
+        let _ = exec_res
+        let params: [pg.Param; 2] = [
+            pkg_types.param_i32(m.migration_id),
+            pkg_types.param_text(m.name),
+        ]
+        try {
+            let _ = conn.exec(
+                "insert into migrations (migration_id, name) values ($1, $2)",
+                params,
+                0u64,
+                .None,
+            )?
+        } catch {
+            e => {
+                pkg_types.pg_rollback_quiet(mut conn)
+                fail pkg_types.IndexerError.Db("Failed to record migration ${m.migration_id}: ${e}")
+            }
+        }
+        applied += 1u64
+    }
+    pkg_types.pg_commit(mut conn)?
+    applied
+}
+
+/// Applies all unapplied SQL migrations in `migrations_dir` inside one transaction,
+/// printing `"Migrating <id> <name>"` for each migration (matching `scripts/migrate.ts`).
+/// Temporarily disables the per-operation worker read deadline (`io_timeout_ms = 0`) while
+/// DDL/backfill statements execute and restores the caller's `io_timeout_ms` on return.
+/// Returns the count of newly applied migrations.
+pub fn run_migrations(
+    mut conn: pg.Conn,
+    migrations_dir: str,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let saved_timeout = conn.io_timeout_ms()
+    conn.set_io_timeout_ms(0u64)
+    let res: Result<u64, pkg_types.IndexerError> = try {
+        run_migrations_impl(mut conn, migrations_dir, true)?
+    }
+    conn.set_io_timeout_ms(saved_timeout)
+    match res {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Same as `run_migrations` without printing progress lines.
+pub fn run_migrations_quiet(
+    mut conn: pg.Conn,
+    migrations_dir: str,
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let saved_timeout = conn.io_timeout_ms()
+    conn.set_io_timeout_ms(0u64)
+    let res: Result<u64, pkg_types.IndexerError> = try {
+        run_migrations_impl(mut conn, migrations_dir, false)?
+    }
+    conn.set_io_timeout_ms(saved_timeout)
+    match res {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}

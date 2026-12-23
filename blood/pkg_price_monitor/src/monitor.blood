@@ -1,0 +1,1117 @@
+/// In-network indexer monitor (head-lag + event-gap audit) mirroring
+/// `scripts/{productionMonitor.ts,productionMonitorRules.ts,headLagRead.ts,headLagRules.ts,eventGapAudit.ts,eventGapRules.ts}`.
+namespace pkg_price_monitor
+
+pub const MONITOR_REPORT_TIMEOUT_MS: u64 = 15_000u64
+pub const EVENT_GAP_ERROR_MAX_LENGTH: u64 = 1_000u64
+pub const MIN_SECRET_LENGTH: u64 = 8u64
+pub const GAP_FINDINGS_PREVIEW_LIMIT: u64 = 20u64
+
+// ---------------------------------------------------------------------------
+// Head-lag rules (`scripts/headLagRules.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct HeadLagChainConfig {
+    pub chain_id: str
+    pub name: str
+    /// `None` means use `default_threshold_seconds`; `Some(-1)` means `"off"`.
+    pub threshold_seconds: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct HeadLagConfig {
+    pub chains: Vec<HeadLagChainConfig>
+    pub default_threshold_seconds: i64
+    pub sustain_checks: i64
+    pub realert_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct CursorRow {
+    pub chain_id: str
+    pub head_block_number: Option<str>
+    pub lag_seconds: Option<f64>
+    pub updated_seconds_ago: f64
+}
+
+@derive(Eq, Show)
+pub struct HeadLagChainState {
+    pub chain_id: str
+    pub breaches: i64
+    pub alerted_at_ms: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct HeadLagState {
+    pub chains: Vec<HeadLagChainState>
+    pub check_failures: i64 = 0i64
+    pub check_failed_alerted_at_ms: Option<i64> = .None
+}
+
+pub fn HeadLagState.empty() -> HeadLagState {
+    HeadLagState { chains: [] }
+}
+
+@derive(Eq, Show)
+pub struct HeadLagChainResult {
+    pub chain_id: str
+    pub name: str
+    pub threshold_seconds: i64
+    pub lag_seconds: Option<f64>
+    pub head_block_number: Option<str>
+    pub over: bool
+    pub breaches: i64
+}
+
+@derive(Eq, Show)
+pub enum HeadLagFinding {
+    HeadLag {
+        chain_id: str
+        name: str
+        lag_seconds: Option<f64>
+        threshold_seconds: i64
+        breaches: i64
+        head_block_number: Option<str>
+    }
+    CheckFailed {
+        failures: i64
+        error: str
+    }
+}
+
+priv fn is_chain_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '.' || b == '-'
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parses `HEAD_LAG_CHAINS`: `chainId=name[:seconds|off],...`.
+pub fn parse_head_lag_chains(raw: str) -> Vec<HeadLagChainConfig> fails { pkg_types.IndexerError } {
+    let out: Vec<HeadLagChainConfig> = []
+    let parts = raw.split(",")
+    for i in 0u64..parts.len() {
+        let entry = pkg_types.trim_ws(parts[i])
+        if entry.is_empty() { continue }
+        let eq = std.text.find_byte_in(entry, 0u64, entry.len(), '=')
+        if eq == 0u64 || eq >= entry.len() {
+            fail pkg_types.IndexerError.Config("HEAD_LAG_CHAINS entry must be chainId=name[:seconds|off], got ${entry}")
+        }
+        let cid_v: view str = entry[0u64..eq]
+        let cid = "$cid_v"
+        if !is_all_digits(cid) {
+            fail pkg_types.IndexerError.Config("HEAD_LAG_CHAINS entry must be chainId=name[:seconds|off], got ${entry}")
+        }
+        let rest_start = eq + 1u64
+        let colon = std.text.find_byte_in(entry, rest_start, entry.len(), ':')
+        let name_v: view str = entry[rest_start..colon]
+        let name = "$name_v"
+        if name.is_empty() {
+            fail pkg_types.IndexerError.Config("HEAD_LAG_CHAINS entry must be chainId=name[:seconds|off], got ${entry}")
+        }
+        for j in 0u64..name.len() {
+            if !is_chain_name_char(name.byte(j)) {
+                fail pkg_types.IndexerError.Config("HEAD_LAG_CHAINS entry must be chainId=name[:seconds|off], got ${entry}")
+            }
+        }
+        let threshold_seconds: Option<i64> = if colon < entry.len() {
+            let tv: view str = entry[(colon + 1u64)..entry.len()]
+            let ts = "$tv"
+            if ts == "off" {
+                .Some(-1i64)
+            } else if is_all_digits(ts) {
+                let parsed = try { std.num.parse_i64(ts)? } catch {
+                    _e => fail pkg_types.IndexerError.Config("HEAD_LAG_CHAINS entry must be chainId=name[:seconds|off], got ${entry}"),
+                }
+                .Some(parsed)
+            } else {
+                fail pkg_types.IndexerError.Config("HEAD_LAG_CHAINS entry must be chainId=name[:seconds|off], got ${entry}")
+            }
+        } else {
+            .None
+        }
+        // Replace existing entry with same chainId (matches JS Map.set)
+        let replaced = false
+        for k in 0u64..out.len() {
+            if out[k].chain_id == cid {
+                let _ = std.Vec.replace(mut out, k, HeadLagChainConfig { chain_id: cid.clone(), name: name.clone(), threshold_seconds }) ?? HeadLagChainConfig { chain_id: "", name: "" }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.push(HeadLagChainConfig { chain_id: cid, name, threshold_seconds })
+        }
+    }
+    out
+}
+
+priv fn find_chain_cfg(cfg: HeadLagConfig, cid: str) -> Option<HeadLagChainConfig> {
+    for i in 0u64..cfg.chains.len() {
+        if cfg.chains[i].chain_id == cid {
+            return .Some(HeadLagChainConfig {
+                chain_id: cfg.chains[i].chain_id.clone(),
+                name: cfg.chains[i].name.clone(),
+                threshold_seconds: cfg.chains[i].threshold_seconds,
+            })
+        }
+    }
+    .None
+}
+
+priv fn find_chain_state(st: HeadLagState, cid: str) -> Option<HeadLagChainState> {
+    for i in 0u64..st.chains.len() {
+        if st.chains[i].chain_id == cid {
+            return .Some(HeadLagChainState {
+                chain_id: st.chains[i].chain_id.clone(),
+                breaches: st.chains[i].breaches,
+                alerted_at_ms: st.chains[i].alerted_at_ms,
+            })
+        }
+    }
+    .None
+}
+
+priv fn find_cursor_row(rows: [CursorRow], cid: str) -> Option<CursorRow> {
+    for i in 0u64..rows.len() {
+        if rows[i].chain_id == cid {
+            return .Some(CursorRow {
+                chain_id: rows[i].chain_id.clone(),
+                head_block_number: rows[i].head_block_number.clone(),
+                lag_seconds: rows[i].lag_seconds,
+                updated_seconds_ago: rows[i].updated_seconds_ago,
+            })
+        }
+    }
+    .None
+}
+
+priv fn is_alert_due(alerted_at_ms: Option<i64>, now_ms: i64, realert_ms: i64) -> bool {
+    match alerted_at_ms {
+        .None => true,
+        .Some(prev) => now_ms - prev >= realert_ms,
+    }
+}
+
+priv fn sort_chain_id_strs(mut ids: Vec<str>) -> Vec<str> {
+    for a in 1u64..ids.len() {
+        let b = a
+        while b > 0u64 {
+            let ua = try { uint.U256.parse_dec(ids[b - 1u64])? } catch { _e => uint.U256.ZERO }
+            let ub = try { uint.U256.parse_dec(ids[b])? } catch { _e => uint.U256.ZERO }
+            if ua.gt(ub) {
+                let prev = ids[b - 1u64].clone()
+                let curr = ids[b].clone()
+                let _ = std.Vec.replace(mut ids, b - 1u64, move curr) ?? ""
+                let _ = std.Vec.replace(mut ids, b, move prev) ?? ""
+                b -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let out: Vec<str> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() { out.push(ids[i].clone()) }
+    out
+}
+
+pub fn evaluate_head_lag(
+    rows: [CursorRow],
+    cfg: HeadLagConfig,
+    state: HeadLagState,
+    now_ms: i64,
+) -> (Vec<HeadLagChainResult>, Vec<HeadLagFinding>, HeadLagState) {
+    let seen = Map.new<str, bool>()
+    let ids: Vec<str> = []
+    for i in 0u64..cfg.chains.len() {
+        let cid = cfg.chains[i].chain_id
+        if !seen.contains(cid) {
+            seen.insert(cid.clone(), true)
+            ids.push(cid.clone())
+        }
+    }
+    for i in 0u64..rows.len() {
+        let cid = rows[i].chain_id
+        if !seen.contains(cid) {
+            seen.insert(cid.clone(), true)
+            ids.push(cid.clone())
+        }
+    }
+    let sorted_ids = sort_chain_id_strs(mut ids)
+
+    let results: Vec<HeadLagChainResult> = []
+    let findings: Vec<HeadLagFinding> = []
+    let next_chains: Vec<HeadLagChainState> = []
+
+    for i in 0u64..sorted_ids.len() {
+        let cid = sorted_ids[i]
+        let ccfg_opt = find_chain_cfg(cfg, cid)
+        let threshold_opt: Option<i64> = match ccfg_opt {
+            .Some(cc) => match cc.threshold_seconds {
+                .Some(t) => if t < 0i64 { .None } else { .Some(t) },
+                .None => .Some(cfg.default_threshold_seconds),
+            },
+            .None => .Some(cfg.default_threshold_seconds),
+        }
+        let .Some(threshold) = threshold_opt else { continue }
+        let name = match ccfg_opt {
+            .Some(cc) => cc.name,
+            .None => "chain-${cid}",
+        }
+        let row_opt = find_cursor_row(rows, cid)
+        let lag_seconds: Option<f64> = match row_opt {
+            .None => .None,
+            .Some(r) => match r.lag_seconds {
+                .Some(ls) => .Some(ls),
+                .None => .Some(r.updated_seconds_ago),
+            },
+        }
+        let head_block_number: Option<str> = match row_opt {
+            .None => .None,
+            .Some(r) => r.head_block_number,
+        }
+        let over = match lag_seconds {
+            .None => true,
+            .Some(ls) => ls > threshold.to_f64(),
+        }
+        let prev_opt = find_chain_state(state, cid)
+        let prev_breaches = match prev_opt { .Some(p) => p.breaches, .None => 0i64 }
+        let prev_alert: Option<i64> = match prev_opt { .Some(p) => p.alerted_at_ms, .None => .None }
+        let next_st = if !over {
+            HeadLagChainState { chain_id: cid.clone(), breaches: 0i64, alerted_at_ms: .None }
+        } else {
+            HeadLagChainState { chain_id: cid.clone(), breaches: prev_breaches + 1i64, alerted_at_ms: prev_alert }
+        }
+        if next_st.breaches >= cfg.sustain_checks && is_alert_due(next_st.alerted_at_ms, now_ms, cfg.realert_ms) {
+            findings.push(HeadLagFinding.HeadLag {
+                chain_id: cid.clone(),
+                name: name.clone(),
+                lag_seconds,
+                threshold_seconds: threshold,
+                breaches: next_st.breaches,
+                head_block_number: head_block_number.clone(),
+            })
+        }
+        results.push(HeadLagChainResult {
+            chain_id: cid.clone(),
+            name,
+            threshold_seconds: threshold,
+            lag_seconds,
+            head_block_number,
+            over,
+            breaches: next_st.breaches,
+        })
+        next_chains.push(move next_st)
+    }
+
+    (move results, move findings, HeadLagState { chains: move next_chains, check_failures: 0i64, check_failed_alerted_at_ms: .None })
+}
+
+pub fn evaluate_head_lag_failure(
+    error: str,
+    cfg: HeadLagConfig,
+    state: HeadLagState,
+    now_ms: i64,
+) -> (Vec<HeadLagFinding>, HeadLagState) {
+    let next_chains: Vec<HeadLagChainState> = []
+    for i in 0u64..state.chains.len() {
+        next_chains.push(HeadLagChainState {
+            chain_id: state.chains[i].chain_id.clone(),
+            breaches: state.chains[i].breaches,
+            alerted_at_ms: state.chains[i].alerted_at_ms,
+        })
+    }
+    let failures = state.check_failures + 1i64
+    let findings: Vec<HeadLagFinding> = []
+    if failures >= cfg.sustain_checks && is_alert_due(state.check_failed_alerted_at_ms, now_ms, cfg.realert_ms) {
+        let cap = std.num.min<u64>(500u64, error.len())
+        let sub: view str = error[0u64..cap]
+        findings.push(HeadLagFinding.CheckFailed { failures, error: "$sub" })
+    }
+    let next_state = HeadLagState {
+        chains: move next_chains,
+        check_failures: failures,
+        check_failed_alerted_at_ms: state.check_failed_alerted_at_ms,
+    }
+    (move findings, move next_state)
+}
+
+pub fn mark_head_lag_alerted(
+    state_in: HeadLagState,
+    findings: [HeadLagFinding],
+    now_ms: i64,
+) -> HeadLagState {
+    let next_chains: Vec<HeadLagChainState> = Vec.with_capacity(state_in.chains.len())
+    for j in 0u64..state_in.chains.len() {
+        next_chains.push(HeadLagChainState {
+            chain_id: state_in.chains[j].chain_id.clone(),
+            breaches: state_in.chains[j].breaches,
+            alerted_at_ms: state_in.chains[j].alerted_at_ms,
+        })
+    }
+    let next_cf_alert = state_in.check_failed_alerted_at_ms
+    for i in 0u64..findings.len() {
+        match findings[i] {
+            .CheckFailed { .. } => {
+                next_cf_alert = .Some(now_ms)
+            }
+            .HeadLag { chain_id, .. } => {
+                for j in 0u64..next_chains.len() {
+                    if next_chains[j].chain_id == chain_id {
+                        let br = next_chains[j].breaches
+                        let _ = std.Vec.replace(mut next_chains, j, HeadLagChainState {
+                            chain_id: chain_id.clone(),
+                            breaches: br,
+                            alerted_at_ms: .Some(now_ms),
+                        }) ?? HeadLagChainState { chain_id: "", breaches: 0i64 }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    HeadLagState {
+        chains: move next_chains,
+        check_failures: state_in.check_failures,
+        check_failed_alerted_at_ms: next_cf_alert,
+    }
+}
+
+pub fn describe_head_lag_finding(f: HeadLagFinding) -> str {
+    match f {
+        .CheckFailed { failures, error } => {
+            let cap = std.num.min<u64>(160u64, error.len())
+            let sub: view str = error[0u64..cap]
+            "head-lag check failed ${failures}x in a row (${sub})"
+        }
+        .HeadLag { chain_id, name, lag_seconds, threshold_seconds, breaches, head_block_number } => {
+            let lag_desc = match lag_seconds {
+                .None => "no indexer_cursor row",
+                .Some(ls) => {
+                    let rounded = (ls + 0.5).to_i64()
+                    let blk = head_block_number ?? "?"
+                    "head ${rounded}s old at block ${blk}"
+                }
+            }
+            "${name} (${chain_id}): ${lag_desc}, threshold ${threshold_seconds}s, ${breaches} checks in a row"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event-gap chain parsing & error redaction (`scripts/eventGapAudit.ts`, `eventGapRules.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct GapChain {
+    /// `network`, or `starknet/network` for Starknet.
+    pub label: str
+    pub network: str
+    pub network_type: str
+    pub rpc_url: str
+    pub max_range: Option<i64> = .None
+}
+
+pub fn parse_gap_chains(raw: str) -> Vec<GapChain> fails { pkg_types.IndexerError } {
+    let out: Vec<GapChain> = []
+    let parts = raw.split(",")
+    for i in 0u64..parts.len() {
+        let entry = pkg_types.trim_ws(parts[i])
+        if entry.is_empty() { continue }
+        let at = std.text.find_byte_in(entry, 0u64, entry.len(), '=')
+        if at == 0u64 || at >= entry.len() {
+            fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS entry ${i + 1u64} must be network=rpcUrl")
+        }
+        let label_v: view str = entry[0u64..at]
+        let label = "$label_v"
+        let (network_type, network): (str, str) = if label.starts_with("starknet/") {
+            let nv: view str = label[9u64..label.len()]
+            ("starknet", "$nv")
+        } else {
+            ("evm", label.clone())
+        }
+        let rest_start = at + 1u64
+        let pipe = std.text.find_byte_in(entry, rest_start, entry.len(), '|')
+        let url_v: view str = entry[rest_start..pipe]
+        let rpc_url = "$url_v"
+        let max_range: Option<i64> = if pipe < entry.len() {
+            let mr_v: view str = entry[(pipe + 1u64)..entry.len()]
+            let mr_s = "$mr_v"
+            if !is_all_digits(mr_s) {
+                fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS maxRange must be a positive integer, got ${mr_s} in ${label}")
+            }
+            let mr = try { std.num.parse_i64(mr_s)? } catch {
+                _e => fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS maxRange must be a positive integer, got ${mr_s} in ${label}"),
+            }
+            if mr <= 0i64 {
+                fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS maxRange must be a positive integer, got ${mr_s} in ${label}")
+            }
+            .Some(mr)
+        } else {
+            .None
+        }
+        out.push(GapChain { label, network, network_type, rpc_url, max_range })
+    }
+    out
+}
+
+pub fn elide(text: str, max_len: u64) -> str {
+    if text.len() <= max_len { return text.clone() }
+    let head = max_len / 3u64
+    let tail_len = max_len - head - 3u64
+    let h_v: view str = text[0u64..head]
+    let t_v: view str = text[(text.len() - tail_len)..text.len()]
+    "${h_v} … ${t_v}"
+}
+
+priv fn is_key_shaped(part: str) -> bool {
+    if part.len() < 16u64 { return false }
+    let has_digit_or_upper = false
+    for i in 0u64..part.len() {
+        let b = part.byte(i)
+        let is_word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !is_word { return false }
+        if (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') {
+            has_digit_or_upper = true
+        }
+    }
+    has_digit_or_upper
+}
+
+priv fn redact_userinfo(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 3u64 < n && text[i..(i + 3u64)] == "://" {
+            out.push_str("://")
+            i += 3u64
+            let p = i
+            let at_pos: Option<u64> = .None
+            while p < n {
+                let b = text.byte(p)
+                if b == '@' {
+                    at_pos = .Some(p)
+                    break
+                }
+                if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '/' || b == '?' || b == '#' || b == '"' || b == '\'' || b == '\\' || b == '<' || b == '>' {
+                    break
+                }
+                p += 1u64
+            }
+            if at_pos is .Some(ap) {
+                if ap > i {
+                    out.push_str("<redacted>@")
+                    i = ap + 1u64
+                    continue
+                }
+            }
+            continue
+        }
+        out.push_byte(text.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? text
+}
+
+pub struct RedactPair {
+    pub secret: str
+    pub placeholder: str
+}
+
+priv fn add_url_redactions(mut pairs: Vec<RedactPair>, raw: str, placeholder: str) {
+    if raw.len() >= MIN_SECRET_LENGTH {
+        pairs.push(RedactPair { secret: raw.clone(), placeholder: placeholder.clone() })
+    }
+    let parsed_u: Option<http.Url> = try { .Some(http.parse_url(raw)?) } catch { _e => .None }
+    if parsed_u is .Some(u) {
+        let norm = http.url_text(u)
+        if norm.len() >= MIN_SECRET_LENGTH {
+            pairs.push(RedactPair { secret: norm, placeholder: placeholder.clone() })
+        }
+        let path_parts = u.target.split("/")
+        for i in 0u64..path_parts.len() {
+            if is_key_shaped(path_parts[i]) {
+                pairs.push(RedactPair { secret: path_parts[i].clone(), placeholder: "<redacted>" })
+            }
+        }
+    }
+    // Also extract password from postgres://user:pass@host
+    let scheme_end = std.text.find_byte_in(raw, 0u64, raw.len(), ':')
+    if scheme_end + 3u64 < raw.len() && raw[scheme_end..(scheme_end + 3u64)] == "://" {
+        let auth_start = scheme_end + 3u64
+        let at_idx = std.text.find_byte_in(raw, auth_start, raw.len(), '@')
+        if at_idx < raw.len() {
+            let colon_idx = std.text.find_byte_in(raw, auth_start, at_idx, ':')
+            if colon_idx < at_idx {
+                let pw_v: view str = raw[(colon_idx + 1u64)..at_idx]
+                let pw = "$pw_v"
+                if pw.len() >= MIN_SECRET_LENGTH {
+                    pairs.push(RedactPair { secret: pw, placeholder: "<redacted>" })
+                }
+            }
+        }
+    }
+}
+
+pub fn create_gap_redactor_pairs(rpc_urls: [str], pg_connection_string: Option<str>) -> Vec<RedactPair> {
+    let pairs: Vec<RedactPair> = []
+    for i in 0u64..rpc_urls.len() {
+        add_url_redactions(mut pairs, rpc_urls[i], "<redacted rpc url>")
+    }
+    if pg_connection_string is .Some(pg_url) {
+        add_url_redactions(mut pairs, pg_url, "<redacted pg connection string>")
+    }
+    // Sort longest secret first
+    for a in 1u64..pairs.len() {
+        let b = a
+        while b > 0u64 && pairs[b - 1u64].secret.len() < pairs[b].secret.len() {
+            let prev = RedactPair { secret: pairs[b - 1u64].secret.clone(), placeholder: pairs[b - 1u64].placeholder.clone() }
+            let curr = RedactPair { secret: pairs[b].secret.clone(), placeholder: pairs[b].placeholder.clone() }
+            let _ = std.Vec.replace(mut pairs, b - 1u64, move curr) ?? RedactPair { secret: "", placeholder: "" }
+            let _ = std.Vec.replace(mut pairs, b, move prev) ?? RedactPair { secret: "", placeholder: "" }
+            b -= 1u64
+        }
+    }
+    pairs
+}
+
+pub fn redact_gap_text(text: str, pairs: [RedactPair]) -> str {
+    let out = text.clone()
+    for i in 0u64..pairs.len() {
+        if out.contains(pairs[i].secret) {
+            out = out.replace(pairs[i].secret, pairs[i].placeholder)
+        }
+    }
+    let env = pkg_types.EnvMap.empty()
+    out = pkg_types.redact_secrets(out, env)
+    redact_userinfo(out)
+}
+
+priv fn is_noise_line(line: str) -> bool {
+    if line.contains("injected env (") { return true }
+    if line.starts_with("at ") { return true }
+    if line.starts_with("Bun v") { return true }
+    if line.len() > 0u64 {
+        let all_carets = true
+        for i in 0u64..line.len() {
+            if line.byte(i) != '^' { all_carets = false; break }
+        }
+        if all_carets { return true }
+    }
+    // `^\d+ \| `
+    let d: u64 = 0u64
+    while d < line.len() && line.byte(d) >= '0' && line.byte(d) <= '9' { d += 1u64 }
+    if d > 0u64 && d + 3u64 <= line.len() && line[d..(d + 3u64)] == " | " {
+        return true
+    }
+    false
+}
+
+pub fn failure_text(stdout: str, stderr: str) -> str {
+    let combined = "${stdout}\n${stderr}"
+    let raw_lines = combined.lines()
+    let last_error_msg: Option<str> = .None
+    let fallback: Vec<str> = []
+    for i in 0u64..raw_lines.len() {
+        let line = pkg_types.trim_ws(raw_lines[i])
+        if line.is_empty() { continue }
+        if line.byte(0u64) == '{' {
+            let cur = std.json.Cursor.new(line)
+            let lvl_opt = try { cur.opt_field("level")? } catch { _e => .None }
+            let msg_opt = try { cur.opt_field("message")? } catch { _e => .None }
+            let kind_opt = try { cur.opt_field("kind")? } catch { _e => .None }
+            if lvl_opt is .Some(lc) {
+                let lvl = try { lc.as_str()? } catch { _e => "" }
+                if msg_opt is .Some(mc) {
+                    let msg_res: Option<str> = try { .Some(mc.as_str()?) } catch { _e => .None }
+                    if msg_res is .Some(msg) {
+                        if lvl == "error" {
+                            last_error_msg = .Some(msg.clone())
+                        }
+                        if lvl == "error" || lvl == "warn" {
+                            let ml = msg.lines()
+                            for j in 0u64..ml.len() {
+                                let t = pkg_types.trim_ws(ml[j])
+                                if !t.is_empty() { fallback.push(move t) }
+                            }
+                        }
+                    }
+                }
+            } else if kind_opt is .None {
+                fallback.push(line)
+            }
+        } else if !is_noise_line(line) {
+            fallback.push(line)
+        }
+    }
+    match last_error_msg {
+        .Some(em) => {
+            let ml = em.lines()
+            let parts: Vec<str> = []
+            for j in 0u64..ml.len() {
+                let t = pkg_types.trim_ws(ml[j])
+                if !t.is_empty() { parts.push(move t) }
+            }
+            std.text.join(parts, " | ")
+        }
+        .None => std.text.join(fallback, " | "),
+    }
+}
+
+pub fn check_error(outcome: str, stdout: str, stderr: str, pairs: [RedactPair]) -> str {
+    let raw = failure_text(stdout, stderr)
+    let redacted = redact_gap_text(raw, pairs)
+    let body = if redacted.is_empty() { "no output" } else { redacted }
+    "${outcome}, no summary: ${elide(body, EVENT_GAP_ERROR_MAX_LENGTH)}"
+}
+
+// ---------------------------------------------------------------------------
+// Monitor reports (`scripts/productionMonitorRules.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum GapOutcome {
+    Ok
+    Gap
+    CheckFailed
+}
+
+pub fn GapOutcome.as_str(o: GapOutcome) -> str {
+    match o {
+        .Ok => "ok",
+        .Gap => "gap",
+        .CheckFailed => "check_failed",
+    }
+}
+
+@derive(Eq, Show)
+pub struct GapSummary {
+    pub chain_id: str
+    pub from_block: i64
+    pub to_block: i64
+    pub blocks_on_chain: u64
+    pub events_on_chain: u64
+    pub rows: u64
+    pub missing: u64
+    pub hash_mismatch: u64
+    pub count_mismatch: u64
+    pub extra: u64
+    pub missing_events: u64
+    pub findings_preview: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct GapResult {
+    pub network: str
+    pub outcome: GapOutcome
+    pub summary: Option<GapSummary> = .None
+    pub error: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum HeadLagReport {
+    Ok { chains: Vec<str>, lagging: Vec<str> }
+    ReadFailed
+}
+
+pub fn build_head_lag_report(results: [HeadLagChainResult], sustain_checks: i64) -> HeadLagReport {
+    let chains: Vec<str> = []
+    let lagging: Vec<str> = []
+    for i in 0u64..results.len() {
+        chains.push(results[i].name.clone())
+        if results[i].over && results[i].breaches >= sustain_checks {
+            lagging.push(results[i].name.clone())
+        }
+    }
+    HeadLagReport.Ok { chains: move chains, lagging: move lagging }
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte('"')
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn json_str_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 12u64 + 2u64)
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(json_escape_str(items[i]))
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+pub fn encode_head_lag_report_json(report: HeadLagReport) -> str {
+    match report {
+        .ReadFailed => "{\"kind\":\"head-lag\",\"ok\":false,\"error\":\"read_failed\"}",
+        .Ok { chains, lagging } => {
+            let cs = json_str_array(chains)
+            let ls = json_str_array(lagging)
+            "{\"kind\":\"head-lag\",\"ok\":true,\"chains\":${cs},\"lagging\":${ls}}"
+        }
+    }
+}
+
+pub fn encode_gap_report_json(results: [GapResult]) -> str {
+    let out = std.bytes.Bytes.with_capacity(results.len() * 48u64 + 32u64)
+    out.push_str("{\"kind\":\"event-gaps\",\"chains\":[")
+    for i in 0u64..results.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"chain\":")
+        out.push_str(json_escape_str(results[i].network))
+        out.push_str(",\"outcome\":")
+        out.push_str(json_escape_str(results[i].outcome.as_str()))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"kind\":\"event-gaps\",\"chains\":[]}"
+}
+
+pub fn delay_until_next(started_at_ms: i64, now_ms: i64, interval_ms: i64) -> i64 {
+    let rem = started_at_ms + interval_ms - now_ms
+    if rem > 0i64 { rem } else { 0i64 }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only DB queries & single-hop report poster
+// ---------------------------------------------------------------------------
+
+pub const READ_CURSORS_SQL: str = "SELECT chain_id::text, head_block_number::text, EXTRACT(EPOCH FROM now() - head_block_time)::float8, EXTRACT(EPOCH FROM now() - last_updated)::float8 FROM indexer_cursor"
+
+pub fn read_cursors_read_only(
+    pg_connection_string: str,
+    env: pkg_types.EnvMap,
+) -> Vec<CursorRow> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pkg_types.IndexerError } {
+    let conn = pkg_types.connect_postgres_for_env(pg_connection_string, env, "indexer-monitor")?
+    defer conn.close()
+    pkg_types.pg_begin_read_only(mut conn, 15u64)?
+    let res = try {
+        conn.query(READ_CURSORS_SQL, [], 0u64, .None)?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail pkg_types.IndexerError.Db("read cursors failed: ${e}")
+        }
+    }
+    pkg_types.pg_rollback_quiet(mut conn)
+    let out: Vec<CursorRow> = Vec.with_capacity(res.rows.len())
+    for i in 0u64..res.rows.len() {
+        let row = res.rows[i]
+        out.push(CursorRow {
+            chain_id: pkg_types.cell_req_str(row, 0u64, "chain_id")?,
+            head_block_number: pkg_types.cell_opt_str(row, 1u64, "head_block_number")?,
+            lag_seconds: pkg_types.cell_opt_f64(row, 2u64, "lag_seconds")?,
+            updated_seconds_ago: pkg_types.cell_req_f64(row, 3u64, "updated_seconds_ago")?,
+        })
+    }
+    out
+}
+
+pub fn post_monitor_report(
+    report_url: str,
+    report_token: str,
+    json_body: str,
+    kind: str,
+) -> Option<u16> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    post_json_report_single_hop(report_url, report_token, json_body, "MONITOR_REPORT kind=${kind}")
+}
+
+// ---------------------------------------------------------------------------
+// Event-gap comparison against `blocks` table (`scripts/auditEventGaps.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct AuditBlockDigest {
+    pub block_number: i64
+    pub block_hash: uint.U256
+    pub num_events: u64
+}
+
+@derive(Eq, Show)
+pub struct StoredBlockRow {
+    pub block_number: i64
+    pub block_hash: uint.U256
+    pub num_events: u64
+}
+
+pub fn compare_stored_and_chain_blocks(
+    chain_id: str,
+    from_block: i64,
+    to_block: i64,
+    chain_blocks: [AuditBlockDigest],
+    stored_blocks: [StoredBlockRow],
+) -> GapSummary {
+    let by_num = Map.new<i64, StoredBlockRow>()
+    for i in 0u64..stored_blocks.len() {
+        by_num.insert(stored_blocks[i].block_number, StoredBlockRow {
+            block_number: stored_blocks[i].block_number,
+            block_hash: stored_blocks[i].block_hash,
+            num_events: stored_blocks[i].num_events,
+        })
+    }
+    let blocks_on_chain: u64 = 0u64
+    let events_on_chain: u64 = 0u64
+    let missing: u64 = 0u64
+    let hash_mismatch: u64 = 0u64
+    let count_mismatch: u64 = 0u64
+    let missing_events: u64 = 0u64
+    let findings_preview: Vec<str> = []
+    for i in 0u64..chain_blocks.len() {
+        let b = chain_blocks[i]
+        blocks_on_chain += 1u64
+        events_on_chain += b.num_events
+        let db_opt: Option<StoredBlockRow> = match by_num.get_view(b.block_number) {
+            .Some(db_v) => .Some(db_v.to_owned()),
+            .None => .None,
+        }
+        match db_opt {
+            .None => {
+                missing += 1u64
+                missing_events += b.num_events
+                if findings_preview.len() < GAP_FINDINGS_PREVIEW_LIMIT {
+                    findings_preview.push("block ${b.block_number}: missing (expected ${b.num_events} events)")
+                }
+            }
+            .Some(db) => {
+                let _ = by_num.remove(b.block_number)
+                if db.block_hash != b.block_hash {
+                    hash_mismatch += 1u64
+                    if findings_preview.len() < GAP_FINDINGS_PREVIEW_LIMIT {
+                        findings_preview.push("block ${b.block_number}: hash_mismatch")
+                    }
+                } else if db.num_events != b.num_events {
+                    count_mismatch += 1u64
+                    if findings_preview.len() < GAP_FINDINGS_PREVIEW_LIMIT {
+                        findings_preview.push("block ${b.block_number}: count_mismatch chain=${b.num_events} stored=${db.num_events}")
+                    }
+                }
+            }
+        }
+    }
+    if findings_preview.len() < GAP_FINDINGS_PREVIEW_LIMIT && !by_num.is_empty() {
+        for i in 0u64..stored_blocks.len() {
+            let bn = stored_blocks[i].block_number
+            if by_num.contains(bn) {
+                findings_preview.push("block ${bn}: extra_stored_row")
+                if findings_preview.len() >= GAP_FINDINGS_PREVIEW_LIMIT {
+                    break
+                }
+            }
+        }
+    }
+    GapSummary {
+        chain_id: chain_id.clone(),
+        from_block,
+        to_block,
+        blocks_on_chain,
+        events_on_chain,
+        rows: stored_blocks.len(),
+        missing,
+        hash_mismatch,
+        count_mismatch,
+        extra: by_num.len(),
+        missing_events,
+        findings_preview: move findings_preview,
+    }
+}
+
+pub fn read_stored_blocks_read_only(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    lo: i64,
+    hi: i64,
+) -> Vec<StoredBlockRow> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    pkg_types.pg_begin_read_only(mut conn, 15u64)?
+    let sql = "SELECT block_number, block_hash, num_events FROM blocks WHERE chain_id = $1 AND block_number BETWEEN $2 AND $3"
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(lo),
+        pkg_types.param_i64(hi),
+    ]
+    let res = try { conn.query(sql, params, 0u64, .None)? } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail pkg_types.IndexerError.Db("read blocks failed: ${e}")
+        }
+    }
+    pkg_types.pg_rollback_quiet(mut conn)
+    let out: Vec<StoredBlockRow> = Vec.with_capacity(res.rows.len())
+    for i in 0u64..res.rows.len() {
+        let row = res.rows[i]
+        out.push(StoredBlockRow {
+            block_number: pkg_types.cell_req_i64(row, 0u64, "block_number")?,
+            block_hash: pkg_types.cell_req_u256(row, 1u64, "block_hash")?,
+            num_events: pkg_types.cell_req_i32(row, 2u64, "num_events")?.to_u64(),
+        })
+    }
+    out
+}
+
+pub fn audit_chain_gaps_from_blocks(
+    mut conn: pg.Conn,
+    label: str,
+    chain_id: i64,
+    from_block: i64,
+    to_block: i64,
+    chain_blocks: [AuditBlockDigest],
+) -> GapResult needs { std.sys.Net, std.sys.Poll } {
+    let stored_res: Result<Vec<StoredBlockRow>, pkg_types.IndexerError> = try {
+        Result.Ok(read_stored_blocks_read_only(mut conn, chain_id, from_block, to_block)?)
+    } catch { e => Result.Err(e) }
+    match stored_res {
+        .Err(e) => GapResult { network: label.clone(), outcome: .CheckFailed, summary: .None, error: .Some("${e}") },
+        .Ok(stored) => {
+            let summary = compare_stored_and_chain_blocks("${chain_id}", from_block, to_block, chain_blocks, stored)
+            let outcome: GapOutcome = if summary.missing + summary.hash_mismatch > 0u64 { .Gap } else { .Ok }
+            GapResult { network: label.clone(), outcome, summary: .Some(summary), error: .None }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monitor runner (`scripts/productionMonitor.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct MonitorConfig {
+    pub pg_connection_string: str
+    pub report_url: str
+    pub report_token: str
+    pub head_config: HeadLagConfig
+    pub gap_chains: Vec<GapChain>
+    pub gap_window_seconds: i64
+    pub gap_retry_seconds: i64
+    pub head_interval_ms: i64
+    pub gap_interval_ms: i64
+}
+
+pub fn load_monitor_config(env: pkg_types.EnvMap) -> MonitorConfig fails { pkg_types.IndexerError } {
+    let .Some(pg_conn) = env.get_non_empty("MONITOR_PG_CONNECTION_STRING") else {
+        fail pkg_types.IndexerError.Config("MONITOR_PG_CONNECTION_STRING is required")
+    }
+    let .Some(report_url) = env.get_non_empty("MONITOR_REPORT_URL") else {
+        fail pkg_types.IndexerError.Config("MONITOR_REPORT_URL is required")
+    }
+    let .Some(report_token) = env.get_non_empty("MONITOR_REPORT_TOKEN") else {
+        fail pkg_types.IndexerError.Config("MONITOR_REPORT_TOKEN is required")
+    }
+    let .Some(hl_raw) = env.get_non_empty("HEAD_LAG_CHAINS") else {
+        fail pkg_types.IndexerError.Config("HEAD_LAG_CHAINS is required")
+    }
+    let .Some(gm_raw) = env.get_non_empty("GAP_MONITOR_CHAINS") else {
+        fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS is required")
+    }
+    let chains = parse_head_lag_chains(hl_raw)?
+    let default_threshold = pkg_types.env_positive_i64(env, "HEAD_LAG_THRESHOLD_SECONDS", 300i64)?
+    let sustain_checks = pkg_types.env_positive_i64(env, "HEAD_LAG_SUSTAIN_CHECKS", 2i64)?
+    let gap_chains = parse_gap_chains(gm_raw)?
+    let gap_window_seconds = pkg_types.env_positive_i64(env, "GAP_MONITOR_WINDOW_SECONDS", 10_800i64)?
+    let gap_retry_seconds = pkg_types.env_positive_i64(env, "GAP_MONITOR_RETRY_SECONDS", 30i64)?
+    let head_interval_ms = pkg_types.env_positive_i64(env, "HEAD_LAG_INTERVAL_SECONDS", 60i64)? * 1_000i64
+    let gap_interval_ms = pkg_types.env_positive_i64(env, "GAP_MONITOR_INTERVAL_MINUTES", 30i64)? * 60_000i64
+    MonitorConfig {
+        pg_connection_string: pg_conn,
+        report_url,
+        report_token,
+        head_config: HeadLagConfig {
+            chains: move chains,
+            default_threshold_seconds: default_threshold,
+            sustain_checks,
+            realert_ms: CATALOG_REFRESH_DISABLED_MS,
+        },
+        gap_chains: move gap_chains,
+        gap_window_seconds,
+        gap_retry_seconds,
+        head_interval_ms,
+        gap_interval_ms,
+    }
+}
+
+/// Executes one head-lag check, updates `state`, and posts the verdict to `MONITOR_REPORT_URL`.
+pub fn run_head_lag_check_once(
+    cfg: MonitorConfig,
+    env: pkg_types.EnvMap,
+    mut state: HeadLagState,
+    redactors: [RedactPair],
+) -> HeadLagReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let rows_res: Result<Vec<CursorRow>, pkg_types.IndexerError> = try {
+        Result.Ok(read_cursors_read_only(cfg.pg_connection_string, env)?)
+    } catch { e => Result.Err(e) }
+    let now_ms = now_epoch_ms()
+    let report = match rows_res {
+        .Ok(rows) => {
+            let (results, findings, next_state) = evaluate_head_lag(rows, cfg.head_config, state, now_ms)
+            for i in 0u64..findings.len() {
+                let msg = redact_gap_text(describe_head_lag_finding(findings[i]), redactors)
+                std.sys.Stdio.eprintln("[indexer-monitor] ${msg}")
+            }
+            state = mark_head_lag_alerted(next_state, findings, now_ms)
+            build_head_lag_report(results, cfg.head_config.sustain_checks)
+        }
+        .Err(e) => {
+            let red = elide(redact_gap_text("${e}", redactors), 500u64)
+            std.sys.Stdio.eprintln("head-lag read_failed: ${red}")
+            let (findings, next_state) = evaluate_head_lag_failure(red, cfg.head_config, state, now_ms)
+            for i in 0u64..findings.len() {
+                let msg = redact_gap_text(describe_head_lag_finding(findings[i]), redactors)
+                std.sys.Stdio.eprintln("[indexer-monitor] ${msg}")
+            }
+            state = mark_head_lag_alerted(next_state, findings, now_ms)
+            HeadLagReport.ReadFailed
+        }
+    }
+    let json = encode_head_lag_report_json(report)
+    let _ = post_monitor_report(cfg.report_url, cfg.report_token, json, "head-lag")
+    report
+}
+
+/// Deterministic single-shot monitor pass (head-lag check).
+pub fn run_monitor_once(
+    env: pkg_types.EnvMap,
+) -> HeadLagReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let cfg = load_monitor_config(env)?
+    let rpc_urls: Vec<str> = []
+    for i in 0u64..cfg.gap_chains.len() { rpc_urls.push(cfg.gap_chains[i].rpc_url.clone()) }
+    let redactors = create_gap_redactor_pairs(rpc_urls, .Some(cfg.pg_connection_string.clone()))
+    let st = HeadLagState.empty()
+    run_head_lag_check_once(cfg, env, mut st, redactors)
+}
+
+/// Long-lived monitor daemon sleeping via `cancel.wait_timeout` between intervals.
+pub fn run_monitor_daemon(
+    env: pkg_types.EnvMap,
+    cancel: std.tasks.CancelToken,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let cfg = load_monitor_config(env)?
+    let rpc_urls: Vec<str> = []
+    for i in 0u64..cfg.gap_chains.len() { rpc_urls.push(cfg.gap_chains[i].rpc_url.clone()) }
+    let redactors = create_gap_redactor_pairs(rpc_urls, .Some(cfg.pg_connection_string.clone()))
+    let state = HeadLagState.empty()
+    while true {
+        let started = now_epoch_ms()
+        let _rep = run_head_lag_check_once(cfg, env, mut state, redactors)
+        let wait_ms = delay_until_next(started, now_epoch_ms(), cfg.head_interval_ms)
+        if wait_cancel_or_ms(cancel, wait_ms) { break }
+    }
+}

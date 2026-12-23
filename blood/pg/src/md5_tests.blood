@@ -1,0 +1,26 @@
+namespace pg
+
+priv fn md5_hex_str(data: [u8]) -> str {
+    let sum = md5_digest(data)
+    let hex: str = ""
+    std.enc.push_hex(mut hex, sum, 16u64)
+    hex
+}
+
+test "rfc 1321 md5 test vectors and multi-block boundaries" {
+    assert md5_hex_str("") == "d41d8cd98f00b204e9800998ecf8427e"
+    assert md5_hex_str("a") == "0cc175b9c0f1b6a831c399e269772661"
+    assert md5_hex_str("abc") == "900150983cd24fb0d6963f7d28e17f72"
+    assert md5_hex_str("message digest") == "f96b697d7cb7938d525a2f31aaf161d0"
+    assert md5_hex_str("abcdefghijklmnopqrstuvwxyz") == "c3fcd3d76192e4007dfb496cca67e13b"
+    // 55 bytes (exact 1-block padding boundary) and 56 bytes (spills into 2 padding blocks)
+    assert md5_hex_str("1234567890123456789012345678901234567890123456789012345") == "c9ccf168914a1bcfc3229f1948e67da0"
+    assert md5_hex_str("12345678901234567890123456789012345678901234567890123456") == "49f193adce178490e34d1b3a4ec0064c"
+    assert md5_hex_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") == "d174ab98d277d9f5a5611c2c9f419d9f"
+    assert md5_hex_str("12345678901234567890123456789012345678901234567890123456789012345678901234567890") == "57edf4a22be3c955ac49da2e2107b67a"
+}
+
+test "postgresql AuthenticationMD5Password wire format matches tokio-postgres" {
+    assert pg_md5_password("postgres", "password", [1u8, 2u8, 3u8, 4u8]) == "md598511ceaec347a656f032c7f2a16ef17"
+    assert pg_md5_password("md5_user", "secret", [0xf2u8, 0x13u8, 0xa0u8, 0x8bu8]) == "md5089a24eaf6502ec95a5d52ebf9694834"
+}

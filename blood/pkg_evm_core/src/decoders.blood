@@ -1,0 +1,796 @@
+/// Packed & strict standard ABI decoders for Ekubo EVM indexer events and pool keys.
+/// 1:1 parity with `poolKey.ts`, `swapEvent.ts`, `oracleEvent.ts`, `twammEvent.ts`,
+/// `protocolFees.ts`, `positionsProtocolFeeConfig.ts`, and viem's `decodeEventLog(..., strict: true)`.
+namespace pkg_evm_core
+
+pub const EVM_POOL_FEE_DENOMINATOR: uint.U256 = uint.U256.from_limbs([0u64, 1u64, 0u64, 0u64])
+
+pub const MAX_UINT32_U256: uint.U256 = uint.U256.from_limbs([0xffffffffu64, 0u64, 0u64, 0u64])
+pub const MAX_UINT56_U256: uint.U256 = uint.U256.from_limbs([0x00ffffffffffffffu64, 0u64, 0u64, 0u64])
+pub const MAX_UINT64_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0u64, 0u64, 0u64])
+pub const MAX_UINT96_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0xffffffffu64, 0u64, 0u64])
+pub const MAX_UINT112_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0xffffffffffffu64, 0u64, 0u64])
+pub const MAX_UINT128_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0xffffffffffffffffu64, 0u64, 0u64])
+pub const MAX_UINT160_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffu64, 0u64])
+
+pub const SQRT_RATIO_BIT_MASK: uint.U256 = uint.U256.from_limbs([0u64, 0xc0000000u64, 0u64, 0u64])
+pub const SQRT_RATIO_NOT_BIT_MASK: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0x3fffffffu64, 0u64, 0u64])
+
+pub const SWAP_EVENT_DATA_LEN: u64 = 116u64
+pub const ORACLE_EVENT_DATA_LEN: u64 = 52u64
+pub const TWAMM_VIRTUAL_ORDERS_MAX_LEN: u64 = 60u64
+
+@derive(Copy, Eq, Show)
+pub struct OracleDecoded {
+    pub token: abi.Address20
+    pub timestamp: uint.U256
+    pub seconds_per_liquidity_cumulative: uint.U256
+    pub tick_cumulative: abi.I256
+}
+
+@derive(Copy, Eq, Show)
+pub struct TwammVirtualOrdersDecoded {
+    pub pool_id: uint.U256
+    pub sale_rate_token0: uint.U256
+    pub sale_rate_token1: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolKeyConfigV2 {
+    pub fee: u64
+    pub tick_spacing: u32
+    pub extension: abi.Address20
+}
+
+@derive(Copy, Eq, Show)
+pub enum V3PoolKeyConfig {
+    Concentrated {
+        fee: u64
+        tick_spacing: u32
+        extension: abi.Address20
+    }
+    Stableswap {
+        fee: u64
+        center_tick: i32
+        amplification_factor: u8
+        extension: abi.Address20
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionIdDecoded {
+    pub salt: uint.U256
+    pub lower: i32
+    pub upper: i32
+}
+
+@derive(Copy, Eq, Show)
+pub struct StakeIdDecoded {
+    pub salt: uint.U256
+    pub end_time: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct OrderConfigDecoded {
+    pub is_token1: bool
+    pub salt: u64
+    pub fee: u64
+    pub start_time: u64
+    pub end_time: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionsContractProtocolFeeConfig {
+    pub address: abi.Address20
+    pub swap_protocol_fee: uint.U256
+    pub withdrawal_protocol_fee_divisor: uint.U256
+}
+
+// ---------------------------------------------------------------------------
+// Byte/Hex conversion helpers
+// ---------------------------------------------------------------------------
+
+pub fn u256_from_be_slice_right(data: [u8]) -> uint.U256 fails { pkg_types.IndexerError } {
+    if data.len() > 32u64 {
+        fail pkg_types.IndexerError.Decode("byte slice exceeds 32 bytes: got ${data.len()}")
+    }
+    let be: [u8; 32] = [0u8; 32]
+    let offset: u64 = 32u64 - data.len()
+    for i in 0u64..data.len() {
+        be[offset + i] = data[i]
+    }
+    uint.U256.from_be_bytes(be)
+}
+
+pub fn u256_from_be_slice_window(data: [u8], start: u64, len: u64) -> uint.U256 fails { pkg_types.IndexerError } {
+    if len > 32u64 {
+        fail pkg_types.IndexerError.Decode("window length exceeds 32 bytes: ${len}")
+    }
+    if start + len > data.len() {
+        fail pkg_types.IndexerError.Decode("slice out of bounds: start=${start} len=${len} total=${data.len()}")
+    }
+    let be: [u8; 32] = [0u8; 32]
+    let dst_off: u64 = 32u64 - len
+    for i in 0u64..len {
+        be[dst_off + i] = data[start + i]
+    }
+    uint.U256.from_be_bytes(be)
+}
+
+pub fn address_from_be_window(data: [u8], start: u64) -> abi.Address20 fails { pkg_types.IndexerError } {
+    if start + 20u64 > data.len() {
+        fail pkg_types.IndexerError.Decode("address slice out of bounds: start=${start} total=${data.len()}")
+    }
+    let arr: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        arr[i] = data[start + i]
+    }
+    abi.Address20 { bytes: arr }
+}
+
+pub fn read_word_32(data: [u8], offset: u64) -> [u8; 32] fails { pkg_types.IndexerError } {
+    if offset + 32u64 > data.len() {
+        fail pkg_types.IndexerError.Decode("ABI word out of bounds at offset ${offset}, data length ${data.len()}")
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = data[offset + i]
+    }
+    out
+}
+
+pub fn u256_from_word(word: [u8; 32]) -> uint.U256 {
+    uint.U256.from_be_bytes(word)
+}
+
+pub fn u256_to_word(v: uint.U256) -> [u8; 32] {
+    v.to_be_bytes()
+}
+
+pub fn address_to_u256(addr: abi.Address20) -> uint.U256 {
+    addr.to_u256()
+}
+
+pub fn parse_fixed_32_hex(s: str) -> [u8; 32] fails { pkg_types.IndexerError } {
+    if s.len() != 66u64 || s.byte(0u64) != '0' || (s.byte(1u64) != 'x' && s.byte(1u64) != 'X') {
+        fail pkg_types.IndexerError.Decode("Expected 32-byte hex string (66 chars), got len ${s.len()}")
+    }
+    let bs = try { abi.decode_hex_bytes(s)? } catch {
+        _e => fail pkg_types.IndexerError.Decode("Invalid hex in 32-byte value: ${s}"),
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = bs[i]
+    }
+    out
+}
+
+pub fn parse_u256_from_hex_strict(s: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    if s.len() < 3u64 || s.byte(0u64) != '0' || (s.byte(1u64) != 'x' && s.byte(1u64) != 'X') {
+        fail pkg_types.IndexerError.Decode("Expected 0x-prefixed hex value, got: ${s}")
+    }
+    if s.len() > 66u64 {
+        fail pkg_types.IndexerError.Decode("Hex value exceeds 32 bytes: ${s}")
+    }
+    try { uint.U256.parse_hex(s)? } catch {
+        _e => fail pkg_types.IndexerError.Decode("Invalid hex value: ${s}"),
+    }
+}
+
+pub fn parse_address_20_hex(s: str) -> abi.Address20 fails { pkg_types.IndexerError } {
+    if s.len() != 42u64 || s.byte(0u64) != '0' || (s.byte(1u64) != 'x' && s.byte(1u64) != 'X') {
+        fail pkg_types.IndexerError.Decode("Expected 20-byte hex address, got: ${s}")
+    }
+    let bs = try { abi.decode_hex_bytes(s)? } catch {
+        _e => fail pkg_types.IndexerError.Decode("Invalid hex address: ${s}"),
+    }
+    let arr: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        arr[i] = bs[i]
+    }
+    abi.Address20 { bytes: arr }
+}
+
+pub fn parse_rpc_i64_hex(s: str) -> i64 fails { pkg_types.IndexerError } {
+    let u = parse_u256_from_hex_strict(s)?
+    if u.limbs[1u64] != 0u64 || u.limbs[2u64] != 0u64 || u.limbs[3u64] != 0u64 || u.limbs[0u64] > 0x7fffffffffffffffu64 {
+        fail pkg_types.IndexerError.Decode("Hex integer out of i64 range: ${s}")
+    }
+    u.limbs[0u64].to_i64()
+}
+
+pub fn format_rpc_block_hex(block_number: i64) -> str fails { pkg_types.IndexerError } {
+    if block_number < 0i64 {
+        fail pkg_types.IndexerError.Validation("Block number must be non-negative, got ${block_number}")
+    }
+    abi.format_hex_u64(block_number.to_u64())
+}
+
+pub fn canonical_block_hash_hex(s: str) -> (str, uint.U256) fails { pkg_types.IndexerError } {
+    let w = parse_fixed_32_hex(s)?
+    let hash_hex = abi.format_fixed_hex_32(w)
+    let hash = uint.U256.from_be_bytes(w)
+    (hash_hex, hash)
+}
+
+// ---------------------------------------------------------------------------
+// Packed event decoders (swapEvent.ts, oracleEvent.ts, twammEvent.ts)
+// ---------------------------------------------------------------------------
+
+/// Exact parity with `swapEvent.ts::floatSqrtRatioToFixed`.
+pub fn float_sqrt_ratio_to_fixed(sqrt_ratio_float: uint.U256) -> uint.U256 {
+    let mantissa = sqrt_ratio_float.bit_and(SQRT_RATIO_NOT_BIT_MASK)
+    let exp_bits = sqrt_ratio_float.bit_and(SQRT_RATIO_BIT_MASK).shr(89u64)
+    let shift: u64 = 2u64 + exp_bits.limbs[0u64]
+    mantissa.shl(shift)
+}
+
+/// Exact parity with `swapEvent.ts::parseSwapEvent` (V2 packed 116-byte Core swap event).
+pub fn parse_swap_event_v2(data: [u8]) -> pkg_types.SwapEventInsert fails { pkg_types.IndexerError } {
+    if data.len() != SWAP_EVENT_DATA_LEN {
+        fail pkg_types.IndexerError.Decode(
+            "Unexpected V2 swap event length: expected ${SWAP_EVENT_DATA_LEN} bytes, received ${data.len()}"
+        )
+    }
+    let locker = address_to_u256(address_from_be_window(data, 0u64)?)
+    let pool_id = u256_from_be_slice_window(data, 20u64, 32u64)?
+    let delta0_raw = u256_from_be_slice_window(data, 52u64, 16u64)?
+    let delta1_raw = u256_from_be_slice_window(data, 68u64, 16u64)?
+    let liquidity_after = u256_from_be_slice_window(data, 84u64, 16u64)?
+    let sqrt_ratio_compact = u256_from_be_slice_window(data, 100u64, 12u64)?
+    let tick_raw = u256_from_be_slice_window(data, 112u64, 4u64)?
+
+    let delta0 = abi.to_signed_i256(delta0_raw, 128u32)
+    let delta1 = abi.to_signed_i256(delta1_raw, 128u32)
+    let sqrt_ratio_after = float_sqrt_ratio_to_fixed(sqrt_ratio_compact)
+    let tick_after = abi.to_signed_i64(tick_raw.limbs[0u64], 32u32).to_i32()
+
+    pkg_types.SwapEventInsert {
+        locker,
+        pool_id,
+        delta0,
+        delta1,
+        sqrt_ratio_after,
+        tick_after,
+        liquidity_after,
+    }
+}
+
+/// Exact parity with `swapEvent.ts::parseSwapEventV3` (V3 packed 116-byte Core swap event).
+pub fn parse_swap_event_v3(data: [u8]) -> pkg_types.SwapEventInsert fails { pkg_types.IndexerError } {
+    if data.len() != SWAP_EVENT_DATA_LEN {
+        fail pkg_types.IndexerError.Decode(
+            "Unexpected swap event length: expected ${SWAP_EVENT_DATA_LEN} bytes, received ${data.len()}"
+        )
+    }
+    let locker = address_to_u256(address_from_be_window(data, 0u64)?)
+    let pool_id = u256_from_be_slice_window(data, 20u64, 32u64)?
+    let balance_update = u256_from_be_slice_window(data, 52u64, 32u64)?
+    let state_after = u256_from_be_slice_window(data, 84u64, 32u64)?
+
+    let delta1_raw = balance_update.bit_and(MAX_UINT128_U256)
+    let delta0_raw = balance_update.shr(128u64)
+    let delta0 = abi.to_signed_i256(delta0_raw, 128u32)
+    let delta1 = abi.to_signed_i256(delta1_raw, 128u32)
+
+    let liquidity_after = state_after.bit_and(MAX_UINT128_U256)
+    let tick_raw = state_after.shr(128u64).bit_and(MAX_UINT32_U256)
+    let tick_after = abi.to_signed_i64(tick_raw.limbs[0u64], 32u32).to_i32()
+    let sqrt_ratio_compact = state_after.shr(160u64)
+    let sqrt_ratio_after = float_sqrt_ratio_to_fixed(sqrt_ratio_compact)
+
+    pkg_types.SwapEventInsert {
+        locker,
+        pool_id,
+        delta0,
+        delta1,
+        sqrt_ratio_after,
+        tick_after,
+        liquidity_after,
+    }
+}
+
+/// Exact parity with `oracleEvent.ts::parseOracleEvent` (packed 52-byte snapshot).
+pub fn parse_oracle_event(data: [u8]) -> OracleDecoded fails { pkg_types.IndexerError } {
+    if data.len() != ORACLE_EVENT_DATA_LEN {
+        fail pkg_types.IndexerError.Decode(
+            "Unexpected oracle event length: expected ${ORACLE_EVENT_DATA_LEN} bytes, received ${data.len()}"
+        )
+    }
+    let token = address_from_be_window(data, 0u64)?
+    let snapshot = u256_from_be_slice_window(data, 20u64, 32u64)?
+
+    let timestamp = snapshot.bit_and(MAX_UINT32_U256)
+    let seconds_per_liquidity_cumulative = snapshot.shr(32u64).bit_and(MAX_UINT160_U256)
+    let tick_cum_raw = snapshot.shr(192u64)
+    let tick_cumulative = abi.to_signed_i256(tick_cum_raw, 64u32)
+
+    OracleDecoded {
+        token,
+        timestamp,
+        seconds_per_liquidity_cumulative,
+        tick_cumulative,
+    }
+}
+
+/// Exact parity with `twammEvent.ts::parseTwammVirtualOrdersExecuted`.
+/// Packed as `[poolId: 32B][saleRateToken0: 14B (112b)][saleRateToken1: 14B (112b)]` (60 bytes).
+pub fn parse_twamm_virtual_orders_executed(data: [u8]) -> TwammVirtualOrdersDecoded fails { pkg_types.IndexerError } {
+    if data.len() > TWAMM_VIRTUAL_ORDERS_MAX_LEN {
+        fail pkg_types.IndexerError.Decode(
+            "Unexpected TWAMM virtual orders event length: max ${TWAMM_VIRTUAL_ORDERS_MAX_LEN} bytes, received ${data.len()}"
+        )
+    }
+    let padded: [u8; 60] = [0u8; 60]
+    let offset: u64 = TWAMM_VIRTUAL_ORDERS_MAX_LEN - data.len()
+    for i in 0u64..data.len() {
+        padded[offset + i] = data[i]
+    }
+    let pool_id = u256_from_be_slice_window(padded, 0u64, 32u64)?
+    let sale_rate_token0 = u256_from_be_slice_window(padded, 32u64, 14u64)?
+    let sale_rate_token1 = u256_from_be_slice_window(padded, 46u64, 14u64)?
+    TwammVirtualOrdersDecoded {
+        pool_id,
+        sale_rate_token0,
+        sale_rate_token1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pool key, balance update, position id, stake id, order config (poolKey.ts)
+// ---------------------------------------------------------------------------
+
+/// Exact parity with `poolKey.ts::parsePoolKeyConfig` (V2 pool config word).
+pub fn parse_pool_key_config_v2(config_word: [u8; 32]) -> PoolKeyConfigV2 {
+    let ext_bytes: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        ext_bytes[i] = config_word[i]
+    }
+    let fee: u64 = 0u64
+    for i in 0u64..8u64 {
+        fee = (fee << 8u64) | config_word[20u64 + i].to_u64()
+    }
+    let tick_spacing: u32 = (config_word[28u64].to_u32() << 24u32)
+        | (config_word[29u64].to_u32() << 16u32)
+        | (config_word[30u64].to_u32() << 8u32)
+        | config_word[31u64].to_u32()
+    PoolKeyConfigV2 {
+        fee,
+        tick_spacing,
+        extension: abi.Address20 { bytes: ext_bytes },
+    }
+}
+
+/// Exact parity with `logProcessorsV2.ts::normalizeV2PoolKey`.
+pub fn normalize_v2_pool_key(
+    token0: abi.Address20,
+    token1: abi.Address20,
+    fee: u64,
+    tick_spacing: u32,
+    extension: abi.Address20,
+    pool_config: uint.U256,
+) -> pkg_types.PoolKeyInsert {
+    let is_legacy_stableswap = tick_spacing == 0u32
+    if is_legacy_stableswap {
+        pkg_types.PoolKeyInsert {
+            token0: address_to_u256(token0),
+            token1: address_to_u256(token1),
+            fee: uint.U256.from_u64(fee),
+            tick_spacing: .None,
+            extension: address_to_u256(extension),
+            pool_config: .Some(pool_config),
+            pool_config_type: .Stableswap,
+            stableswap_center_tick: .Some(0i32),
+            stableswap_amplification: .Some(0i16),
+        }
+    } else {
+        pkg_types.PoolKeyInsert {
+            token0: address_to_u256(token0),
+            token1: address_to_u256(token1),
+            fee: uint.U256.from_u64(fee),
+            tick_spacing: .Some(tick_spacing.to_i32()),
+            extension: address_to_u256(extension),
+            pool_config: .Some(pool_config),
+            pool_config_type: .Concentrated,
+            stableswap_center_tick: .None,
+            stableswap_amplification: .None,
+        }
+    }
+}
+
+/// Exact parity with `poolKey.ts::parseV2PoolKeyConfig` (used by V3 Core!).
+pub fn parse_v3_pool_key_config(config_word: [u8; 32]) -> V3PoolKeyConfig {
+    let ext_bytes: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        ext_bytes[i] = config_word[i]
+    }
+    let extension = abi.Address20 { bytes: ext_bytes }
+    let fee: u64 = 0u64
+    for i in 0u64..8u64 {
+        fee = (fee << 8u64) | config_word[20u64 + i].to_u64()
+    }
+    let type_config: u32 = (config_word[28u64].to_u32() << 24u32)
+        | (config_word[29u64].to_u32() << 16u32)
+        | (config_word[30u64].to_u32() << 8u32)
+        | config_word[31u64].to_u32()
+    if (type_config & 0x80000000u32) != 0u32 {
+        .Concentrated {
+            fee,
+            tick_spacing: type_config & 0x7fffffffu32,
+            extension,
+        }
+    } else {
+        let amplification_factor: u8 = ((type_config >> 24u32) & 0x7fu32).to_u8()
+        let raw_center: i32 = (type_config & 0xffffffu32).to_i32()
+        let center_tick_24: i32 = if (raw_center & 0x800000i32) != 0i32 {
+            raw_center - 0x1000000i32
+        } else {
+            raw_center
+        }
+        .Stableswap {
+            fee,
+            center_tick: center_tick_24 * 16i32,
+            amplification_factor,
+            extension,
+        }
+    }
+}
+
+/// Exact parity with `poolKey.ts::parsePoolBalanceUpdate`.
+pub fn parse_pool_balance_update(word: [u8; 32]) -> (abi.I256, abi.I256) {
+    let update = uint.U256.from_be_bytes(word)
+    let delta1_raw = update.bit_and(MAX_UINT128_U256)
+    let delta0_raw = update.shr(128u64)
+    (abi.to_signed_i256(delta0_raw, 128u32), abi.to_signed_i256(delta1_raw, 128u32))
+}
+
+/// Exact parity with `poolKey.ts::parsePositionId`.
+pub fn parse_position_id(word: [u8; 32]) -> PositionIdDecoded {
+    let pos_id = uint.U256.from_be_bytes(word)
+    let upper_raw = pos_id.bit_and(MAX_UINT32_U256).limbs[0u64]
+    let lower_raw = pos_id.shr(32u64).bit_and(MAX_UINT32_U256).limbs[0u64]
+    let salt = pos_id.shr(64u64)
+    PositionIdDecoded {
+        salt,
+        lower: abi.to_signed_i64(lower_raw, 32u32).to_i32(),
+        upper: abi.to_signed_i64(upper_raw, 32u32).to_i32(),
+    }
+}
+
+/// Exact parity with `poolKey.ts::parseStakeId`.
+pub fn parse_stake_id(word: [u8; 32]) -> StakeIdDecoded {
+    let stake_id = uint.U256.from_be_bytes(word)
+    let end_time = stake_id.bit_and(MAX_UINT64_U256).limbs[0u64]
+    let salt = stake_id.shr(64u64)
+    StakeIdDecoded { salt, end_time }
+}
+
+/// Exact parity with `poolKey.ts::parseOrderConfig`.
+pub fn parse_order_config(word: [u8; 32]) -> OrderConfigDecoded {
+    let cfg = uint.U256.from_be_bytes(word)
+    let end_time = cfg.bit_and(MAX_UINT64_U256).limbs[0u64]
+    let start_time = cfg.shr(64u64).bit_and(MAX_UINT64_U256).limbs[0u64]
+    let salt = cfg.shr(128u64).bit_and(MAX_UINT56_U256).limbs[0u64]
+    let is_token1 = !cfg.shr(184u64).bit_and(uint.U256.from_u64(0xffu64)).is_zero()
+    let fee = cfg.shr(192u64).bit_and(MAX_UINT64_U256).limbs[0u64]
+    OrderConfigDecoded {
+        is_token1,
+        salt,
+        fee,
+        start_time,
+        end_time,
+    }
+}
+
+/// Exact parity with `poolKey.ts::toPoolConfigV2`.
+pub fn to_pool_config_v2(fee: u64, tick_spacing: u32, extension: abi.Address20) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..20u64 {
+        out[i] = extension.bytes[i]
+    }
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        out[20u64 + i] = ((fee >> shift) & 0xffu64).to_u8()
+    }
+    out[28u64] = ((tick_spacing >> 24u32) & 0xffu32).to_u8()
+    out[29u64] = ((tick_spacing >> 16u32) & 0xffu32).to_u8()
+    out[30u64] = ((tick_spacing >> 8u32) & 0xffu32).to_u8()
+    out[31u64] = (tick_spacing & 0xffu32).to_u8()
+    out
+}
+
+/// Exact parity with `poolKey.ts::toPoolId`: `keccak256(abi.encode(token0, token1, config))`.
+pub fn to_pool_id(token0: abi.Address20, token1: abi.Address20, config: [u8; 32]) -> uint.U256 {
+    let buf: [u8; 96] = [0u8; 96]
+    for i in 0u64..20u64 {
+        buf[12u64 + i] = token0.bytes[i]
+        buf[44u64 + i] = token1.bytes[i]
+    }
+    for i in 0u64..32u64 {
+        buf[64u64 + i] = config[i]
+    }
+    uint.U256.from_be_bytes(std.crypto.keccak256(buf))
+}
+
+// ---------------------------------------------------------------------------
+// Protocol fees & Positions fee config (protocolFees.ts, positionsProtocolFeeConfig.ts)
+// ---------------------------------------------------------------------------
+
+/// Exact parity with `protocolFees.ts::computeFee`, using 512-bit intermediate math so
+/// `amount * fee + fee_denominator - 1` can NEVER overflow `U256`.
+pub fn compute_fee(
+    amount: uint.U256,
+    fee: uint.U256,
+    fee_denominator: uint.U256,
+) -> uint.U256 fails { pkg_types.IndexerError } {
+    if fee.ge(fee_denominator) {
+        fail pkg_types.IndexerError.Validation("fee == feeDenominator")
+    }
+    if fee_denominator.is_zero() {
+        fail pkg_types.IndexerError.Validation("feeDenominator must be non-zero")
+    }
+    let prod = uint.U256.mul_wide(amount, fee)
+    let denom_512 = uint.U512.from_u256(fee_denominator)
+    let num = prod.wrapping_add(denom_512).wrapping_sub(uint.U512.ONE)
+    let (q, _r) = try { uint.U512.div_rem(num, denom_512)? } catch {
+        _e => fail pkg_types.IndexerError.Validation("division by zero in compute_fee"),
+    }
+    try { q.to_u256_checked()? } catch {
+        std.Overflow { .. } => fail pkg_types.IndexerError.Validation("compute_fee quotient overflows U256"),
+    }
+}
+
+pub fn compute_fee_default(amount: uint.U256, fee: uint.U256) -> uint.U256 fails { pkg_types.IndexerError } {
+    compute_fee(amount, fee, EVM_POOL_FEE_DENOMINATOR)?
+}
+
+/// Exact parity with `protocolFees.ts::calculateWithdrawalProtocolFeeDelta`.
+pub fn calculate_withdrawal_protocol_fee_delta(
+    amount: abi.I256,
+    pool_swap_fee: uint.U256,
+    withdrawal_protocol_fee: uint.U256,
+    fee_denominator: uint.U256,
+) -> uint.U256 fails { pkg_types.IndexerError } {
+    if amount.is_negative() {
+        fail pkg_types.IndexerError.Validation("Amount should not be negative")
+    }
+    if pool_swap_fee.is_zero() || withdrawal_protocol_fee.is_zero() {
+        return uint.U256.ZERO
+    }
+    let (effective_fee, _rem) = try { uint.U256.div_rem(pool_swap_fee, withdrawal_protocol_fee)? } catch {
+        _e => fail pkg_types.IndexerError.Validation("division by zero in calculate_withdrawal_protocol_fee_delta"),
+    }
+    compute_fee(amount.raw, effective_fee, fee_denominator)?
+}
+
+/// Exact parity with `positionsProtocolFeeConfig.ts::parsePositionsProtocolFeeConfigs`.
+pub fn parse_positions_protocol_fee_configs(
+    raw_opt: Option<str>,
+) -> Option<Vec<PositionsContractProtocolFeeConfig>> fails { pkg_types.IndexerError } {
+    let .Some(raw) = raw_opt else { return .None }
+    if raw.is_empty() {
+        return .None
+    }
+    let parts = raw.split(",")
+    let out: Vec<PositionsContractProtocolFeeConfig> = []
+    for i in 0u64..parts.len() {
+        let entry = pkg_types.trim_ws(parts[i])
+        if entry.is_empty() {
+            continue
+        }
+        let cols = entry.split(":")
+        let addr_raw = if cols.len() > 0u64 { pkg_types.trim_ws(cols[0u64]) } else { "" }
+        if addr_raw.is_empty() {
+            fail pkg_types.IndexerError.Config(
+                "Invalid positions protocol fee config entry \"${entry}\". Expected \"address:swapProtocolFee[:withdrawalProtocolFeeDivisor]\"."
+            )
+        }
+        let .Some(u_addr) = pkg_types.parse_hex_u256_strict(addr_raw) else {
+            fail pkg_types.IndexerError.Config(
+                "Invalid positions contract address \"${addr_raw}\" in protocol fee config \"${entry}\"."
+            )
+        }
+        let address = try { abi.Address20.from_u256(u_addr)? } catch {
+            std.Overflow { .. } => fail pkg_types.IndexerError.Config(
+                "Invalid positions contract address \"${addr_raw}\" in protocol fee config \"${entry}\"."
+            ),
+        }
+        let swap_protocol_fee = if cols.len() > 1u64 {
+            let fee_raw = pkg_types.trim_ws(cols[1u64])
+            if fee_raw.is_empty() {
+                uint.U256.ZERO
+            } else {
+                if fee_raw.byte(0u64) == '-' {
+                    fail pkg_types.IndexerError.Config(
+                        "Swap protocol fee must be between 0 and 18446744073709551615 (inclusive). Entry: \"${entry}\"."
+                    )
+                }
+                let f = try { uint.U256.parse(fee_raw)? } catch {
+                    _e => fail pkg_types.IndexerError.Config(
+                        "Invalid swap protocol fee in entry \"${entry}\"."
+                    ),
+                }
+                if f.ge(EVM_POOL_FEE_DENOMINATOR) {
+                    fail pkg_types.IndexerError.Config(
+                        "Swap protocol fee must be between 0 and 18446744073709551615 (inclusive). Entry: \"${entry}\"."
+                    )
+                }
+                f
+            }
+        } else {
+            uint.U256.ZERO
+        }
+        let withdrawal_protocol_fee_divisor = if cols.len() > 2u64 {
+            let div_raw = pkg_types.trim_ws(cols[2u64])
+            if div_raw.is_empty() {
+                uint.U256.ZERO
+            } else {
+                if div_raw.byte(0u64) == '-' {
+                    fail pkg_types.IndexerError.Config(
+                        "Withdrawal protocol fee divisor must be >= 0. Entry: \"${entry}\"."
+                    )
+                }
+                try { uint.U256.parse(div_raw)? } catch {
+                    _e => fail pkg_types.IndexerError.Config(
+                        "Invalid withdrawal protocol fee divisor in entry \"${entry}\"."
+                    ),
+                }
+            }
+        } else {
+            uint.U256.ZERO
+        }
+        out.push(PositionsContractProtocolFeeConfig {
+            address,
+            swap_protocol_fee,
+            withdrawal_protocol_fee_divisor,
+        })
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(move out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict 32-byte word EVM ABI log decoding (viem `decodeEventLog(..., strict: true)`)
+// ---------------------------------------------------------------------------
+
+pub fn require_topics_len(topics: [uint.U256], expected: u64, label: str) fails { pkg_types.IndexerError } {
+    if topics.len() != expected {
+        fail pkg_types.IndexerError.Decode("${label}: expected ${expected} topics, got ${topics.len()}")
+    }
+}
+
+pub fn require_data_len(data: [u8], expected: u64, label: str) fails { pkg_types.IndexerError } {
+    if data.len() != expected {
+        fail pkg_types.IndexerError.Decode("${label}: expected ${expected} data bytes, got ${data.len()}")
+    }
+}
+
+pub fn decode_abi_address(word: [u8; 32], label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
+    for i in 0u64..12u64 {
+        if word[i] != 0u8 {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical ABI address padding")
+        }
+    }
+    let arr: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        arr[i] = word[12u64 + i]
+    }
+    abi.Address20 { bytes: arr }
+}
+
+pub fn decode_abi_address_u256(word: [u8; 32], label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    decode_abi_address(word, label)?.to_u256()
+}
+
+pub fn topic_to_address(topic: uint.U256, label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
+    decode_abi_address(topic.to_be_bytes(), label)?
+}
+
+pub fn topic_to_address_u256(topic: uint.U256, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    decode_abi_address_u256(topic.to_be_bytes(), label)?
+}
+
+pub fn decode_abi_u256(word: [u8; 32]) -> uint.U256 {
+    uint.U256.from_be_bytes(word)
+}
+
+pub fn decode_abi_i256(word: [u8; 32]) -> abi.I256 {
+    abi.I256.from_twos(uint.U256.from_be_bytes(word))
+}
+
+/// Checks canonical two's-complement sign extension in the upper bytes of a 32-byte word.
+priv fn check_signed_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
+    let pad_bytes = 32u64 - byte_width
+    let sign_byte = word[pad_bytes]
+    let expected_pad: u8 = if (sign_byte & 0x80u8) != 0u8 { 0xffu8 } else { 0u8 }
+    for i in 0u64..pad_bytes {
+        if word[i] != expected_pad {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical signed ABI word")
+        }
+    }
+}
+
+priv fn check_unsigned_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
+    let pad_bytes = 32u64 - byte_width
+    for i in 0u64..pad_bytes {
+        if word[i] != 0u8 {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical unsigned ABI word")
+        }
+    }
+}
+
+pub fn decode_abi_i128(word: [u8; 32], label: str) -> abi.I256 fails { pkg_types.IndexerError } {
+    check_signed_word_canonical(word, 16u64, label)?
+    abi.I256.from_twos(uint.U256.from_be_bytes(word))
+}
+
+pub fn decode_abi_i112(word: [u8; 32], label: str) -> abi.I256 fails { pkg_types.IndexerError } {
+    check_signed_word_canonical(word, 14u64, label)?
+    abi.I256.from_twos(uint.U256.from_be_bytes(word))
+}
+
+pub fn decode_abi_i32(word: [u8; 32], label: str) -> i32 fails { pkg_types.IndexerError } {
+    check_signed_word_canonical(word, 4u64, label)?
+    let raw: u64 = (word[28u64].to_u64() << 24u64)
+        | (word[29u64].to_u64() << 16u64)
+        | (word[30u64].to_u64() << 8u64)
+        | word[31u64].to_u64()
+    abi.to_signed_i64(raw, 32u32).to_i32()
+}
+
+pub fn decode_abi_u160(word: [u8; 32], label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    check_unsigned_word_canonical(word, 20u64, label)?
+    uint.U256.from_be_bytes(word)
+}
+
+pub fn decode_abi_u128(word: [u8; 32], label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    check_unsigned_word_canonical(word, 16u64, label)?
+    uint.U256.from_be_bytes(word)
+}
+
+pub fn decode_abi_u112(word: [u8; 32], label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    check_unsigned_word_canonical(word, 14u64, label)?
+    uint.U256.from_be_bytes(word)
+}
+
+pub fn decode_abi_u96(word: [u8; 32], label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    check_unsigned_word_canonical(word, 12u64, label)?
+    uint.U256.from_be_bytes(word)
+}
+
+pub fn decode_abi_u64(word: [u8; 32], label: str) -> u64 fails { pkg_types.IndexerError } {
+    check_unsigned_word_canonical(word, 8u64, label)?
+    let out: u64 = 0u64
+    for i in 24u64..32u64 {
+        out = (out << 8u64) | word[i].to_u64()
+    }
+    out
+}
+
+pub fn decode_abi_u32(word: [u8; 32], label: str) -> u32 fails { pkg_types.IndexerError } {
+    check_unsigned_word_canonical(word, 4u64, label)?
+    (word[28u64].to_u32() << 24u32)
+        | (word[29u64].to_u32() << 16u32)
+        | (word[30u64].to_u32() << 8u32)
+        | word[31u64].to_u32()
+}
+
+pub fn decode_abi_u8(word: [u8; 32], label: str) -> u8 fails { pkg_types.IndexerError } {
+    check_unsigned_word_canonical(word, 1u64, label)?
+    word[31u64]
+}
+
+pub fn decode_abi_bool(word: [u8; 32], label: str) -> bool fails { pkg_types.IndexerError } {
+    check_unsigned_word_canonical(word, 1u64, label)?
+    let b = word[31u64]
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail pkg_types.IndexerError.Decode("${label}: non-canonical ABI bool ${b}")
+    }
+}

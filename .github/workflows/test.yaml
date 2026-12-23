@@ -11,6 +11,38 @@ permissions:
   contents: read
 
 jobs:
+  blood:
+    name: Blood typecheck, tests, and PostgreSQL 18 differential parity
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.19"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun ci
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          curl -fsSL "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Blood typecheck, unit tests, and release binary build
+        working-directory: blood
+        run: |
+          blood pkg fetch
+          blood check --all-errors
+          blood test --release --all-reaching
+          mkdir -p bin
+          blood build --release ekubo_indexer.main -o bin/ekubo-indexer
+      - name: Verify 16-network event filter parity (Bun TS vs Blood)
+        run: bun parity-harness/verifyFilterCompleteness.ts ./blood/bin/ekubo-indexer
+      - name: Verify PostgreSQL 18 differential & cutover parity (Scenarios A–G)
+        run: bun parity-harness/run.ts --blood-bin "$PWD/blood/bin/ekubo-indexer"
+      - name: Verify live mainnet replay parity (Ethereum, Arbitrum, Starknet)
+        run: bun parity-harness/verifyLiveChainParity.ts --blood-bin "$PWD/blood/bin/ekubo-indexer" --bench-runs 1
+
   checks:
     name: Format, lint and types
     runs-on: ubuntu-latest

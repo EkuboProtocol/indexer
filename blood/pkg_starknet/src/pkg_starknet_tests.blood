@@ -1,0 +1,1146 @@
+/// Comprehensive unit & fixture tests for `pkg_starknet`.
+/// Ports vectors from `src/starknet/parse.test.ts`, `core.test.ts`, `eventProcessors.test.ts`,
+/// `eventStream.test.ts`, and `tests/fixtures/launchy/{mainnet,other-markets}.json`.
+namespace pkg_starknet
+
+priv fn u(hex_s: str) -> uint.U256 {
+    uint.U256.parse_hex(hex_s) ?? uint.U256.ZERO
+}
+
+priv fn u_vec(hex_items: [str]) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = Vec.with_capacity(hex_items.len())
+    for i in 0u64..hex_items.len() {
+        out.push(u(hex_items[i]))
+    }
+    out
+}
+
+priv fn test_processor_config() -> StarknetEventProcessorConfig {
+    StarknetEventProcessorConfig {
+        core_address: u("0x100"),
+        positions_address: u("0x200"),
+        nft_address: u("0x1"),
+        token_registry_address: u("0x2"),
+        token_registry_v2_address: u("0x3"),
+        token_registry_v3_address: u("0x4"),
+        twamm_address: u("0x5"),
+        staker_address: u("0x6"),
+        governor_address: u("0x7"),
+        oracle_address: u("0x8"),
+        limit_orders_address: u("0x9"),
+        spline_liquidity_provider_address: u("0xa"),
+    }
+}
+
+priv fn test_event_key(event_index: i32, tx_index: i32) -> pkg_types.EventKey {
+    pkg_types.EventKey {
+        block_number: 123i64,
+        transaction_index: tx_index,
+        event_index,
+        emitter: u("0x100"),
+        transaction_hash: u("0xabc"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// parse.test.ts & core.test.ts
+// ---------------------------------------------------------------------------
+
+test "parsePoolKey from offset zero and nonzero" {
+    let d1 = u_vec(["0x5", "0x4", "0x3", "0x2", "0x1", "0x0"])
+    let (pk1, n1) = parse_pool_key(d1, 0u64)?
+    assert(n1 == 5u64)
+    assert(pk1.token0 == u("0x5"))
+    assert(pk1.token1 == u("0x4"))
+    assert(pk1.fee == u("0x3"))
+    assert(pk1.tick_spacing == u("0x2"))
+    assert(pk1.extension == u("0x1"))
+
+    let d2 = u_vec(["0x5", "0x4", "0x3", "0x2", "0x1", "0x2", "0x3", "0x4"])
+    let (pk2, n2) = parse_pool_key(d2, 3u64)?
+    assert(n2 == 8u64)
+    assert(pk2.token0 == u("0x2"))
+    assert(pk2.token1 == u("0x1"))
+    assert(pk2.fee == u("0x2"))
+    assert(pk2.tick_spacing == u("0x3"))
+    assert(pk2.extension == u("0x4"))
+}
+
+test "parseSavedBalanceEvent decodes key and amount" {
+    let d = u_vec(["0x123", "0x456", "0x789", "0xabc"])
+    let (ev, nxt) = parse_saved_balance_event(d, 0u64)?
+    assert(nxt == 4u64)
+    assert(ev.key.owner == u("0x123"))
+    assert(ev.key.token == u("0x456"))
+    assert(ev.key.salt == u("0x789"))
+    assert(ev.amount == u("0xabc"))
+}
+
+test "parseUint8Array matches parse.test.ts vectors" {
+    let (b1, n1) = parse_uint8_array(u_vec(["0x68656c6c6f20776f726c64"]), 0u64)?
+    assert(n1 == 1u64)
+    assert(std.text.from_utf8(b1)? == "hello world")
+
+    let (b2, n2) = parse_uint8_array(u_vec(["0x0"]), 0u64)?
+    assert(n2 == 1u64)
+    assert(b2.is_empty())
+
+    let (b3, n3) = parse_uint8_array(u_vec(["0x0", "0x68656c6c6f20776f726c64"]), 1u64)?
+    assert(n3 == 2u64)
+    assert(std.text.from_utf8(b3)? == "hello world")
+}
+
+test "parseByteArray matches parse.test.ts multiline markdown vector" {
+    let (s1, n1) = parse_byte_array(u_vec(["0x0", "0x68656c6c6f", "0x5"]), 0u64)?
+    assert(n1 == 3u64)
+    assert(s1 == "hello")
+
+    let (s2, n2) = parse_byte_array(u_vec(["0x7b", "0x0", "0x68656c6c6f", "0x5"]), 1u64)?
+    assert(n2 == 4u64)
+    assert(s2 == "hello")
+
+    let (s3, n3) = parse_byte_array(u_vec([
+        "0x1",
+        "0x4c6f6e6720737472696e672c206d6f7265207468616e203331206368617261",
+        "0x63746572732e",
+        "0x6",
+    ]), 0u64)?
+    assert(n3 == 4u64)
+    assert(s3 == "Long string, more than 31 characters.")
+
+    let (s4, n4) = parse_byte_array(u_vec([
+        "0x25a6c62b25db639c2a0fb26678f1ac2870e5fe8b22d3bd3eec09691d6755d8f",
+        "0x2",
+        "0x2320746573742070726f706f73616c206465736372697074696f6e0a0a6865",
+        "0x6c6c6f20776f726c640a0a6060600a636f64650a6060600a0a232320746573",
+        "0x740a0a6e6f74207265616c6c79",
+        "0x0d",
+    ]), 1u64)?
+    assert(n4 == 6u64)
+    assert(s4 == "# test proposal description\n\nhello world\n\n```\ncode\n```\n\n## test\n\nnot really")
+}
+
+test "parseI129 and parseU256 handle signs and full width" {
+    let (p, n1) = parse_i129(u_vec(["0x2a", "0x0"]), 0u64)?
+    assert(n1 == 2u64)
+    assert(p.to_dec_str() == "42")
+
+    let (neg, n2) = parse_i129(u_vec(["0x2a", "0x1"]), 0u64)?
+    assert(n2 == 2u64)
+    assert(neg.to_dec_str() == "-42")
+
+    let (neg_zero, _) = parse_i129(u_vec(["0x0", "0x1"]), 0u64)?
+    assert(neg_zero.is_zero())
+
+    let (wide, n3) = parse_u256(u_vec(["0x7", "0x1"]), 0u64)?
+    assert(n3 == 2u64)
+    assert(wide == uint.U256.ONE.shl(128u64).wrapping_add(uint.U256.from_u64(7u64)))
+}
+
+test "parseBoolean rejects values other than 0 and 1" {
+    let (f, _) = parse_boolean(u_vec(["0x0"]), 0u64)?
+    assert(!f)
+    let (t, _) = parse_boolean(u_vec(["0x1"]), 0u64)?
+    assert(t)
+    let bad = try {
+        let _ = parse_boolean(u_vec(["0x2"]), 0u64)?
+        false
+    } catch {
+        pkg_types.IndexerError.Decode(_) => true,
+        _ => false,
+    }
+    assert(bad)
+}
+
+test "encodeCallPoints matches core.test.ts Launchy guard vector" {
+    let addr = "0x6d7662a861e570189e5d6967827c4c802842609996b7f2cdf236cb572c930a3"
+    let (ev, nxt) = parse_extension_call_points_set(
+        u_vec([addr.clone(), "0x1", "0x0", "0x0", "0x0", "0x1", "0x0", "0x0", "0x0"]),
+        0u64,
+    )?
+    assert(nxt == 9u64)
+    assert(ev.extension == u(addr))
+    assert(encode_call_points(ev.call_points) == 17i32)
+
+    let cp_before = ev.call_points
+    cp_before.before_swap = true
+    assert(encode_call_points(cp_before) == 81i32)
+
+    let cp_after = ev.call_points
+    cp_after.after_swap = true
+    assert(encode_call_points(cp_after) == 49i32)
+}
+
+test "computeKeyHash hashes 128-byte big-endian pool key with sha256" {
+    let pk = PoolKey {
+        token0: u("0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d"),
+        token1: u("0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3"),
+        fee: u("0x28f5c28f5c28f5c28f5c28f5c28f5c2"),
+        tick_spacing: u("0x4e20"),
+        extension: LAUNCHY_GUARD,
+    }
+    let h1 = compute_key_hash(pk)
+    assert(!h1.is_zero())
+    // Changing fee changes hash
+    let pk2 = pk
+    pk2.fee = pk.fee.wrapping_add(uint.U256.ONE)
+    assert(compute_key_hash(pk2) != h1)
+    // Exact check against Python hashlib.sha256 over 128B BE for simple key
+    let simple = PoolKey {
+        token0: u("0x5"),
+        token1: u("0x4"),
+        fee: u("0x3"),
+        tick_spacing: u("0x2"),
+        extension: u("0x1"),
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    buf[31u64] = 5u8
+    buf[63u64] = 4u8
+    buf[79u64] = 3u8
+    buf[95u64] = 2u8
+    buf[127u64] = 1u8
+    let expected = uint.U256.from_be_bytes(std.crypto.sha256(buf))
+    assert(compute_key_hash(simple) == expected)
+}
+
+// ---------------------------------------------------------------------------
+// eventProcessors.test.ts (all 29 processors + v5 SavedBalance withholding)
+// ---------------------------------------------------------------------------
+
+test "buildOrdinaryFilters returns all 29 filters in exact order" {
+    let filters = build_ordinary_filters(test_processor_config())
+    assert(filters.len() == 29u64)
+    for i in 0u64..29u64 {
+        assert(filters[i].id == (i.to_u32() + 1u32))
+    }
+    assert(filters[0u64].keys[0u64] == SEL_EXT_CALL_POINTS)
+    assert(filters[3u64].keys[0u64] == SEL_POSITION_FEES_COLLECTED)
+    assert(filters[8u64].keys[0u64] == SEL_SAVED_BALANCE)
+    assert(filters[12u64].keys[0u64] == SEL_TOKEN_REGISTRATION)
+    assert(filters[25u64].keys[0u64] == SEL_ORACLE_SNAPSHOT)
+    assert(filters[28u64].keys[0u64] == SEL_SPLINE_LIQUIDITY_UPDATED)
+}
+
+test "v5 positions protocol fees correlates SavedBalance in same transaction" {
+    let cfg = test_processor_config()
+    let state = StarknetEventProcessorState.new(cfg)
+    let collected_data = u_vec([
+        // pool_key
+        "0x300", "0x400", "0x1", "0x2", "0x3",
+        // position_key: salt, owner, lower (-100), upper (100)
+        "0x63", "0x200", "0x64", "0x1", "0x64", "0x0",
+        // delta: (-50, -75)
+        "0x32", "0x1", "0x4b", "0x1",
+    ])
+    let ops1 = process_starknet_event(mut state, test_event_key(10i32, 2i32), 4u32, collected_data)?
+    assert(ops1.len() == 1u64)
+    match ops1[0u64] {
+        .PositionFeesCollected { data, .. } => {
+            assert(data.amount0.to_dec_str() == "50")
+            assert(data.amount1.to_dec_str() == "75")
+        }
+        _ => assert(false),
+    }
+
+    let saved0 = u_vec(["0x200", "0x300", "0x50524f544f434f4c5f46454553", "0xb"])
+    let ops2 = process_starknet_event(mut state, test_event_key(11i32, 2i32), 9u32, saved0)?
+    assert(ops2.len() == 1u64)
+    match ops2[0u64] {
+        .PositionFeesWithheld { data, key } => {
+            assert(key.event_index == 11i32)
+            assert(data.amount0.to_dec_str() == "11")
+            assert(data.amount1.to_dec_str() == "0")
+        }
+        _ => assert(false),
+    }
+
+    let saved1 = u_vec(["0x200", "0x400", "0x50524f544f434f4c5f46454553", "0x11"])
+    let ops3 = process_starknet_event(mut state, test_event_key(12i32, 2i32), 9u32, saved1)?
+    assert(ops3.len() == 1u64)
+    match ops3[0u64] {
+        .PositionFeesWithheld { data, key } => {
+            assert(key.event_index == 12i32)
+            assert(data.amount0.to_dec_str() == "0")
+            assert(data.amount1.to_dec_str() == "17")
+        }
+        _ => assert(false),
+    }
+
+    // Different transaction_index is ignored
+    let ops_other_tx = process_starknet_event(mut state, test_event_key(21i32, 3i32), 9u32, saved0)?
+    assert(ops_other_tx.is_empty())
+
+    // Different salt is ignored
+    let wrong_salt = u_vec(["0x200", "0x300", "0x1", "0xb"])
+    let ops_wrong_salt = process_starknet_event(mut state, test_event_key(13i32, 2i32), 9u32, wrong_salt)?
+    assert(ops_wrong_salt.is_empty())
+}
+
+test "ordinary processors cover PoolInitialized, TokenRegistryV3, TWAMM, Governor, LimitOrders, Spline" {
+    let state = StarknetEventProcessorState.new(test_processor_config())
+
+    // PoolInitialized (filter 6)
+    let pi = u_vec(["0x1", "0x2", "0x3", "0x4", "0x5", "0xa", "0x1", "0x7", "0x1"])
+    let pi_ops = process_starknet_event(mut state, test_event_key(0i32, 0i32), 6u32, pi)?
+    assert(pi_ops.len() == 1u64)
+    match pi_ops[0u64] {
+        .PoolInitialized { data, .. } => {
+            assert(data.tick == -10i32)
+            assert(data.fee_denominator == STARKNET_FEE_DENOMINATOR)
+        }
+        _ => assert(false),
+    }
+
+    // TokenRegistryV3 (filter 13)
+    let tr3 = u_vec(["0x999", "0x0", "0x456b75626f", "0x5", "0x0", "0x454b42", "0x3", "0x12", "0x1000"])
+    let tr3_ops = process_starknet_event(mut state, test_event_key(1i32, 0i32), 13u32, tr3)?
+    assert(tr3_ops.len() == 1u64)
+    match tr3_ops[0u64] {
+        .TokenRegistrationV3 { data, .. } => {
+            assert(data.name == "Ekubo")
+            assert(data.symbol == "EKB")
+            assert(data.decimals == 18i32)
+        }
+        _ => assert(false),
+    }
+
+    // TWAMM OrderUpdated (filter 14): sell_token > buy_token => is_selling_token1 = true
+    let tw = u_vec(["0x11", "0x22", "0x200", "0x100", "0x3", "0x64", "0xc8", "0x5", "0x0"])
+    let tw_ops = process_starknet_event(mut state, test_event_key(2i32, 0i32), 14u32, tw)?
+    assert(tw_ops.len() == 1u64)
+    match tw_ops[0u64] {
+        .TwammOrderUpdated { data, .. } => {
+            assert(data.is_selling_token1)
+            assert(data.order_key.start_time_sec == 100u64)
+            assert(data.order_key.end_time_sec == 200u64)
+        }
+        _ => assert(false),
+    }
+
+    // GovernorProposed backwards-compatible without config_version (filter 19)
+    let gp = u_vec(["0x1", "0x2", "0x0"])
+    let gp_ops = process_starknet_event(mut state, test_event_key(3i32, 0i32), 19u32, gp)?
+    assert(gp_ops.len() == 1u64)
+    match gp_ops[0u64] {
+        .GovernorProposed { data, .. } => {
+            assert(data.config_version is .None)
+        }
+        _ => assert(false),
+    }
+
+    // GovernorCreationThresholdBreached (filter 21) emits GovernorCanceled
+    let gb = u_vec(["0x77", "0x1234"])
+    let gb_ops = process_starknet_event(mut state, test_event_key(4i32, 0i32), 21u32, gb)?
+    assert(gb_ops.len() == 1u64)
+    match gb_ops[0u64] {
+        .GovernorCanceled { data, .. } => {
+            assert(data.proposal_id == u("0x77"))
+        }
+        _ => assert(false),
+    }
+
+    // Spline LiquidityUpdated with liquidity_factor == 0 emits nothing (filter 29)
+    let sp0 = u_vec([
+        "0x1", "0x2", "0x3", "0x4", "0x5",
+        "0x99",
+        "0x0", "0x0",
+        "0x1", "0x0",
+        "0x0", "0x0", "0x0", "0x0",
+        "0x0", "0x0",
+    ])
+    let sp0_ops = process_starknet_event(mut state, test_event_key(5i32, 0i32), 29u32, sp0)?
+    assert(sp0_ops.is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// eventStream.test.ts (filters, v0.10 floor, canonical hashes, RPC envelope, stubbed RPC)
+// ---------------------------------------------------------------------------
+
+priv fn test_block_num() -> i64 { 14_555_766i64 }
+priv fn test_block_hash() -> str { "0xe2e6b27298293e43981bc78a466ed6c4435cda64fceb1b849a151581e942a7" }
+priv fn test_core_filter() -> StarknetStreamFilter {
+    StarknetStreamFilter.with_address_and_key(
+        1u32,
+        u("0x00000005dd3d2f4429af886cd1a3b08289dbcea99a294197e9eb43b0e0325b4b"),
+        SEL_SWAPPED,
+    )
+}
+
+priv fn emitted_sample(bn: Option<i64>, bh: Option<str>, tx_idx: Option<i64>, ev_idx: Option<i64>) -> EmittedEvent {
+    EmittedEvent {
+        from_address: LAUNCHY_CORE,
+        keys: [SEL_SWAPPED],
+        data: [uint.U256.ONE],
+        block_hash: bh.clone(),
+        block_number: bn,
+        transaction_hash: u("0x14e1987a79e7343af32021e4644ffe7e6229a6c3a852761344a9fb331750544"),
+        transaction_index: tx_idx,
+        event_index: ev_idx,
+    }
+}
+
+test "eventMatchesFilter and selectorPrefilter behave identically to TS" {
+    let cf = test_core_filter()
+    assert(event_matches_filter(LAUNCHY_CORE, [SEL_SWAPPED], cf))
+    assert(event_matches_filter(LAUNCHY_CORE, [SEL_SWAPPED, u("0x9")], cf))
+    assert(!event_matches_filter(u("0x1234"), [SEL_SWAPPED], cf))
+    assert(!event_matches_filter(LAUNCHY_CORE, [], cf))
+
+    let deduped = selector_prefilter([
+        cf.clone(),
+        StarknetStreamFilter.with_address_and_key(2u32, u("0x1234"), SEL_SWAPPED),
+    ])
+    match deduped {
+        .Some(sels) => assert(sels.len() == 1u64),
+        .None => assert(false),
+    }
+
+    let disabled = selector_prefilter([
+        cf,
+        StarknetStreamFilter { id: 2u32, from_block: .None, from_address: .Some(LAUNCHY_CORE), keys: [] },
+    ])
+    assert(disabled is .None)
+}
+
+test "groupEventsByBlock enforces v0.10 floor, canonicalizes hashes, and sorts" {
+    let cf = test_core_filter()
+
+    // Missing transaction_index MUST fail closed with v0.10 message
+    let missing_tx = try {
+        let _ = group_events_by_block(
+            [emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .None, .Some(3i64))],
+            [cf.clone()],
+        )?
+        false
+    } catch {
+        pkg_types.IndexerError.Rpc(msg) => msg.contains("v0.10"),
+        _ => false,
+    }
+    assert(missing_tx)
+
+    // Missing event_index MUST fail closed with v0.10 message
+    let missing_ev = try {
+        let _ = group_events_by_block(
+            [emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .None)],
+            [cf.clone()],
+        )?
+        false
+    } catch {
+        pkg_types.IndexerError.Rpc(msg) => msg.contains("v0.10"),
+        _ => false,
+    }
+    assert(missing_ev)
+
+    // Out-of-bounds event_index (65536) refused with compute_event_id message
+    let bad_idx = try {
+        let _ = group_events_by_block(
+            [emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(65_536i64))],
+            [cf.clone()],
+        )?
+        false
+    } catch {
+        pkg_types.IndexerError.Validation(msg) => msg.contains("compute_event_id"),
+        _ => false,
+    }
+    assert(bad_idx)
+
+    // Pre-confirmed event without block_hash/block_number skipped
+    let preconf = group_events_by_block(
+        [emitted_sample(.None, .None, .Some(0i64), .Some(0i64))],
+        [cf.clone()],
+    )?
+    assert(preconf.is_empty())
+
+    // Duplicate positions rejected
+    let dup = try {
+        let _ = group_events_by_block(
+            [
+                emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64)),
+                emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64)),
+            ],
+            [cf.clone()],
+        )?
+        false
+    } catch {
+        pkg_types.IndexerError.Rpc(msg) => msg.contains("Duplicate"),
+        _ => false,
+    }
+    assert(dup)
+
+    // Mixed block hashes rejected
+    let mixed = try {
+        let _ = group_events_by_block(
+            [
+                emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64)),
+                emitted_sample(.Some(test_block_num()), .Some("0x123"), .Some(0i64), .Some(19i64)),
+            ],
+            [cf.clone()],
+        )?
+        false
+    } catch {
+        pkg_types.IndexerError.Rpc(msg) => msg.contains("Mixed block hashes"),
+        _ => false,
+    }
+    assert(mixed)
+
+    // Sorts blocks ascending and events ascending by (tx_index, ev_index), canonicalizes hash to 66 chars
+    let blocks = group_events_by_block(
+        [
+            emitted_sample(.Some(test_block_num() + 1i64), .Some(test_block_hash()), .Some(0i64), .Some(0i64)),
+            emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(1i64), .Some(0i64)),
+            emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(19i64)),
+            emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64)),
+        ],
+        [cf.clone()],
+    )?
+    assert(blocks.len() == 2u64)
+    assert(blocks[0u64].header.number == test_block_num())
+    assert(blocks[0u64].header.hash_hex.len() == 66u64)
+    assert(blocks[0u64].header.hash_hex == "0x00e2e6b27298293e43981bc78a466ed6c4435cda64fceb1b849a151581e942a7")
+    assert(blocks[0u64].logs.len() == 3u64)
+    assert(blocks[0u64].logs[0u64].transaction_index == 0i32 && blocks[0u64].logs[0u64].event_index == 3i32)
+    assert(blocks[0u64].logs[1u64].transaction_index == 0i32 && blocks[0u64].logs[1u64].event_index == 19i32)
+    assert(blocks[0u64].logs[2u64].transaction_index == 1i32 && blocks[0u64].logs[2u64].event_index == 0i32)
+
+    // from_block filter boundary check
+    let extra = StarknetStreamFilter {
+        id: 2u32,
+        from_block: .Some(test_block_num() + 1i64),
+        from_address: .Some(u("0x1234")),
+        keys: [SEL_SWAPPED],
+    }
+    let extra_ev_before = EmittedEvent {
+        from_address: u("0x1234"),
+        keys: [SEL_SWAPPED],
+        data: [],
+        block_hash: .Some(test_block_hash()),
+        block_number: .Some(test_block_num()),
+        transaction_hash: u("0x1"),
+        transaction_index: .Some(0i64),
+        event_index: .Some(0i64),
+    }
+    let extra_ev_after = EmittedEvent {
+        from_address: u("0x1234"),
+        keys: [SEL_SWAPPED],
+        data: [],
+        block_hash: .Some(test_block_hash()),
+        block_number: .Some(test_block_num() + 1i64),
+        transaction_hash: u("0x2"),
+        transaction_index: .Some(0i64),
+        event_index: .Some(0i64),
+    }
+    let fb_blocks = group_events_by_block([extra_ev_before, extra_ev_after], [cf, extra])?
+    assert(fb_blocks.len() == 1u64)
+    assert(fb_blocks[0u64].header.number == test_block_num() + 1i64)
+    assert(fb_blocks[0u64].logs[0u64].filter_ids.len() == 1u64)
+    assert(fb_blocks[0u64].logs[0u64].filter_ids[0u64] == 2u32)
+}
+
+test "parseRpcEnvelope validates strict JSON-RPC 2.0 contract" {
+    match parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x534e5f4d41494e\"}")? {
+        .Ok(raw) => assert(raw == "\"0x534e5f4d41494e\""),
+        .Err(_) => assert(false),
+    }
+    match parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":24,\"message\":\"Block not found\"}}")? {
+        .Err(re) => {
+            assert(re.code == 24i64)
+            assert(re.message == "Block not found")
+        }
+        .Ok(_) => assert(false),
+    }
+    let bad_id = try {
+        let _ = parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":1}")?
+        false
+    } catch {
+        pkg_types.IndexerError.Rpc(_) => true,
+        _ => false,
+    }
+    assert(bad_id)
+
+    let both = try {
+        let _ = parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{\"code\":1,\"message\":\"x\"}}")?
+        false
+    } catch {
+        pkg_types.IndexerError.Rpc(_) => true,
+        _ => false,
+    }
+    assert(both)
+}
+
+test "StarknetRpc and StarknetAdapter over stubbed HTTP client" {
+    let stub_cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        let rpc = StarknetRpc.with_options("https://rpc.example/v0_10", 2u64, 0u64, 5_000u64)
+        let adapter = StarknetAdapter.new(rpc, [test_core_filter()], 1000u64, 5u64)?
+
+        // 1. chain_id verification
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x534e5f4d41494e\"}")
+        assert(rpc.chain_id()? == LAUNCHY_CHAIN)
+        rpc.verify_chain_id(LAUNCHY_CHAIN)?
+
+        // 2. fetch_head parses l2_gas_price.price_in_fri & canonicalizes hash
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"block_hash\":\"0xe2e6b27298293e43981bc78a466ed6c4435cda64fceb1b849a151581e942a7\",\"block_number\":14555766,\"timestamp\":1788870514,\"l2_gas_price\":{\"price_in_fri\":\"0x6b33dd7f1\"}}}")
+        let head = adapter.fetch_head()?
+        match head {
+            .Some(h) => {
+                assert(h.number == 14_555_766i64)
+                assert(h.hash_hex.len() == 66u64)
+                assert(h.timestamp_ms == 1_788_870_514_000i64)
+                assert(h.base_fee_per_gas == .Some(uint.U256.from_u64(28_776_978_417u64)))
+            }
+            .None => assert(false),
+        }
+
+        // 3. BLOCK_NOT_FOUND (code 24) on fetch_block returns None
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":24,\"message\":\"Block not found\"}}")
+        assert(adapter.fetch_block(14_555_766i64)? is .None)
+
+        // 4. code 24 on read_range with end_hash returns StaleSnapshot; without end_hash returns Rpc
+        let stale = try {
+            let _ = adapter.read_range(10i64, 20i64, .Some(test_block_hash()))?
+            false
+        } catch {
+            pkg_types.IndexerError.StaleSnapshot(_) => true,
+            _ => false,
+        }
+        assert(stale)
+        let hard_err = try {
+            let _ = adapter.read_range(10i64, 20i64, .None)?
+            false
+        } catch {
+            pkg_types.IndexerError.Rpc(m) => m.contains("code 24"),
+            _ => false,
+        }
+        assert(hard_err)
+
+        // 5. Non-retryable RPC error (-32602) stops after 1 attempt
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+        let non_retry = try {
+            let _ = rpc.chain_id()?
+            false
+        } catch {
+            pkg_types.IndexerError.Rpc(m) => m.contains("Invalid params"),
+            _ => false,
+        }
+        assert(non_retry)
+        assert(http.ClientStubCtrl.request_count() == 1u64)
+
+        // 6. Retryable HTTP 503 retries up to retries + 1 (3 attempts with retries=2)
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v0_10", 503u16, "{}")
+        let exhausted = try {
+            let _ = rpc.chain_id()?
+            false
+        } catch {
+            pkg_types.IndexerError.Rpc(m) => m.contains("after 3 attempts"),
+            _ => false,
+        }
+        assert(exhausted)
+        assert(http.ClientStubCtrl.request_count() == 3u64)
+
+        // 7. Repeated continuation token refused
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"continuation_token\":\"forever\"}}")
+        let rep_tok = try {
+            let _ = adapter.read_range(1i64, 10i64, .None)?
+            false
+        } catch {
+            pkg_types.IndexerError.Rpc(m) => m.contains("invalid or repeated continuation token"),
+            _ => false,
+        }
+        assert(rep_tok)
+
+        // 8. Null continuation token terminates cleanly
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"continuation_token\":null}}")
+        let empty = adapter.read_range(1i64, 10i64, .None)?
+        assert(empty.is_empty())
+
+        // 9. complete_fresh rejects changed block hash with StaleSnapshot
+        let blocks = group_events_by_block(
+            [emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64))],
+            [test_core_filter()],
+        )?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"block_hash\":\"0xdead\",\"block_number\":14555766,\"timestamp\":1788870514}}")
+        let changed = try {
+            adapter.complete_fresh(mut blocks, pkg_types.ChainHead {
+                number: test_block_num(),
+                hash_hex: canonical_felt(u(test_block_hash())),
+                hash: u(test_block_hash()),
+                timestamp_ms: 0i64,
+                base_fee_per_gas: .None,
+            })?
+            false
+        } catch {
+            pkg_types.IndexerError.StaleSnapshot(m) => m.contains("changed hash"),
+            _ => false,
+        }
+        assert(changed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Launchy selectors, filters, and real mainnet fixture tests
+// ---------------------------------------------------------------------------
+
+test "snKeccak Launchy selectors match deployed Starknet mainnet hashes" {
+    let sels = launchy_selectors()
+    assert(sels.created == u("0x1be539d3a1327d450ab9b7a754f7708ea94f67182f2506217cafff2d694f8e1"))
+    assert(sels.launched == u("0x257c7875ae0eb2f487e258997d033dde6441d55296281bc727bc1e64b833cfd"))
+    assert(sels.claim == u("0x26864ebb7c1096146c7a751f7ce6ca1078d2fc0925e64574ce02409544475f6"))
+    assert(sels.payout == u("0x227f8a5379e464fcbbb48c6ba9a0fe4860e169115ab4fc97ba05f2106315f1d"))
+    assert(sels.pool_initialized == SEL_POOL_INITIALIZED)
+    assert(sels.position_updated == SEL_POSITION_UPDATED)
+
+    let filters = launchy_filters(30u32)
+    assert(filters.len() == 37u64)
+    assert(filters[0u64].id == 30u32)
+    assert(filters[0u64].from_address is .None)
+    assert(filters[0u64].keys[0u64] == sels.payout)
+
+    let active_none = active_launchy_filters(30u32, false, .None)
+    assert(active_none.is_empty())
+    let active_bound = active_launchy_filters(30u32, false, .Some(1000i64))
+    assert(active_bound.len() == 37u64)
+    assert(active_bound[0u64].from_block == .Some(1001i64))
+}
+
+test "Launchy mainnet block 19173103, claim 19173914, and other-markets 19188831 decode identically" {
+    let sels = launchy_selectors()
+    let tx_hash_1 = u("0x4bb92bbe884fe1284f7137491eefa6685bc01da6584ca73a0eb753a406072bc")
+
+    let created_ev = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_FACTORY,
+        keys: [sels.created],
+        data: u_vec([
+            "0x20bb338c8bd058538d4cdaed0a21eae609c221998020ff96d5ff1cb4960100c",
+            "0x74657374",
+            "0x747374",
+            "0x33b2e3c9fd0803ce8000000",
+            "0x0",
+            "0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3",
+        ]),
+        transaction_hash: tx_hash_1,
+        transaction_index: 0i32,
+        event_index: 4i32,
+        filter_ids: [],
+    }
+    let init_ev = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_CORE,
+        keys: [SEL_POOL_INITIALIZED],
+        data: u_vec([
+            "0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d",
+            "0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3",
+            "0x28f5c28f5c28f5c28f5c28f5c28f5c2",
+            "0x4e20",
+            "0x3963838671c146c90df69e2c98ecb6c54ea6ec9c8610ebf4709c6809706ee0d",
+            "0x8e3640",
+            "0x0",
+            "0xa2c6265529255c58649c64db6c4e4056",
+            "0x69",
+        ]),
+        transaction_hash: tx_hash_1,
+        transaction_index: 0i32,
+        event_index: 11i32,
+        filter_ids: [],
+    }
+    let pos_ev = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_CORE,
+        keys: [SEL_POSITION_UPDATED],
+        data: u_vec([
+            "0x2e0af29598b407c8716b17f6d2795eca1b471413fa03fb145a5e33722184067",
+            "0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d",
+            "0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3",
+            "0x28f5c28f5c28f5c28f5c28f5c28f5c2",
+            "0x4e20",
+            "0x3963838671c146c90df69e2c98ecb6c54ea6ec9c8610ebf4709c6809706ee0d",
+            "0x22f8f2",
+            "0x5497460",
+            "0x1",
+            "0x8e3640",
+            "0x0",
+            "0x7d49b269a251b0e984af1",
+            "0x0",
+            "0x0",
+            "0x0",
+            "0x33b2e3c9fd0803ce7ffffcd",
+            "0x0",
+        ]),
+        transaction_hash: tx_hash_1,
+        transaction_index: 0i32,
+        event_index: 14i32,
+        filter_ids: [],
+    }
+    let launched_ev = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_FACTORY,
+        keys: [sels.launched],
+        data: u_vec([
+            "0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3",
+            "0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d",
+            "0x0",
+            "0x0",
+            "0x33b2e3c9fd0803ce8000000",
+            "0x0",
+            "0x384",
+            "0x0",
+            "0x28f5c28f5c28f5c28f5c28f5c28f5c2",
+            "0x4e20",
+            "0x8e3640",
+            "0x1",
+            "0x5497460",
+            "0x5dd3d2f4429af886cd1a3b08289dbcea99a294197e9eb43b0e0325b4b",
+            "0x22f8f2",
+        ]),
+        transaction_hash: tx_hash_1,
+        transaction_index: 0i32,
+        event_index: 18i32,
+        filter_ids: [],
+    }
+
+    // With Core evidence -> route_model = 1, init_index = 11, deposit_index = 14
+    let rec_opt = decode_launchy_factory(launched_ev.clone(), [init_ev, pos_ev])?
+    match rec_opt {
+        .Some(rec) => {
+            assert(rec.kind == "launched")
+            assert(launchy_field_get(rec, "route_model") == .Some("1"))
+            assert(launchy_field_get(rec, "init_index") == .Some("11"))
+            assert(launchy_field_get(rec, "deposit_index") == .Some("14"))
+            assert(launchy_field_get(rec, "position") == .Some("2291954"))
+        }
+        .None => assert(false),
+    }
+
+    // Without Core evidence -> still emits launched with route_model = 0
+    let fallback_opt = decode_launchy_factory(launched_ev, [])?
+    match fallback_opt {
+        .Some(rec) => assert(launchy_field_get(rec, "route_model") == .Some("0")),
+        .None => assert(false),
+    }
+
+    // Full-width u256 in created.initial_supply
+    let fake_created = created_ev.clone()
+    let _ = try std.Vec.replace(mut fake_created.data, 4u64, uint.U256.ONE)
+    match decode_launchy_factory(fake_created, [])? {
+        .Some(rec) => {
+            let expected = u("0x33b2e3c9fd0803ce8000000").wrapping_add(uint.U256.ONE.shl(128u64))
+            assert(launchy_field_get(rec, "initial_supply") == .Some(std.text.show(expected)))
+        }
+        .None => assert(false),
+    }
+
+    // Unknown factory returns None
+    let unknown_ev = created_ev.clone()
+    unknown_ev.address = uint.U256.ONE
+    assert(decode_launchy_factory(unknown_ev, [])? is .None)
+
+    // Claim 19173914 (rewardAbi = true -> includes holder_quote_funded)
+    let claim_ev = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_FACTORY,
+        keys: [sels.claim],
+        data: u_vec([
+            "0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3",
+            "0x20bb338c8bd058538d4cdaed0a21eae609c221998020ff96d5ff1cb4960100c",
+            "0x4bf61829119f64bbcf26107b1143c37c76aa94b8f1dc21eb9fce07aebefe3ee",
+            "0x4718f5a0fc34cc1af16a1cdee98ffb20c31f5cd61d6ab07201858f4287c938d",
+            "0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3",
+            "0x19a5a7ec23eff922",
+            "0xf3b7662351c34dbd78",
+            "0x99e1ef88d79fd6c",
+            "0x5b64c64d3ea93d270d",
+            "0x642864e5e75d8f9",
+        ]),
+        transaction_hash: u("0x75d07befe417536e2149c85219c032e44dd56e3d20a4a30c889f2bb3fb1ed55"),
+        transaction_index: 1i32,
+        event_index: 6i32,
+        filter_ids: [],
+    }
+    match decode_launchy_factory(claim_ev.clone(), [])? {
+        .Some(rec) => {
+            assert(launchy_field_get(rec, "holder_quote_funded") == .Some(std.text.show(u("0x642864e5e75d8f9"))))
+        }
+        .None => assert(false),
+    }
+
+    // Legacy claim (9 data felts) works on deployment 2, rejected on rewardAbi factory
+    let legacy_data: Vec<uint.U256> = []
+    for i in 0u64..9u64 { legacy_data.push(claim_ev.data[i]) }
+    let legacy_claim = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_DEP2_ADDR,
+        keys: [sels.claim],
+        data: legacy_data.clone(),
+        transaction_hash: claim_ev.transaction_hash,
+        transaction_index: 1i32,
+        event_index: 6i32,
+        filter_ids: [],
+    }
+    match decode_launchy_factory(legacy_claim, [])? {
+        .Some(rec) => assert(launchy_field_get(rec, "holder_quote_funded") is .None),
+        .None => assert(false),
+    }
+    let bad_claim = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_FACTORY,
+        keys: [sels.claim],
+        data: legacy_data,
+        transaction_hash: claim_ev.transaction_hash,
+        transaction_index: 1i32,
+        event_index: 6i32,
+        filter_ids: [],
+    }
+    let bad_layout = try {
+        let _ = decode_launchy_factory(bad_claim, [])?
+        false
+    } catch {
+        pkg_types.IndexerError.Decode(m) => m.contains("Unexpected Launchy claim"),
+        _ => false,
+    }
+    assert(bad_layout)
+
+    // Payout 19173914 and full-width u256
+    let payout_ev = pkg_types.StreamStarknetEvent {
+        address: u("0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3"),
+        keys: [sels.payout, u("0x20bb338c8bd058538d4cdaed0a21eae609c221998020ff96d5ff1cb4960100c")],
+        data: u_vec(["0x1", "0x1"]),
+        transaction_hash: claim_ev.transaction_hash,
+        transaction_index: 1i32,
+        event_index: 8i32,
+        filter_ids: [],
+    }
+    let p_rec = decode_launchy_payout(payout_ev)?
+    let p_expected = uint.U256.ONE.shl(128u64).wrapping_add(uint.U256.ONE)
+    assert(launchy_field_get(p_rec, "amount") == .Some(std.text.show(p_expected)))
+
+    // other-markets 19188831 (token_is_token1 = false)
+    let o_init = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_CORE,
+        keys: [SEL_POOL_INITIALIZED],
+        data: u_vec([
+            "0x3584576728f66054cd6a436f27cd6265f472ae70eed95274d77f5ccdfa60fea",
+            "0x787150e306e6eae6e3f79dea881770e8bbff2c1b8eb490f969669ee945b3135",
+            "0x28f5c28f5c28f5c28f5c28f5c28f5c2",
+            "0x4e20",
+            "0x3963838671c146c90df69e2c98ecb6c54ea6ec9c8610ebf4709c6809706ee0d",
+            "0x2bd9960",
+            "0x1",
+            "0x71f74103994e6913bc318ebc",
+            "0x0",
+        ]),
+        transaction_hash: u("0x3bc3123e1cf124ded2fefca64457b891a7c28953fc2ab00bf6cf7beff500089"),
+        transaction_index: 1i32,
+        event_index: 11i32,
+        filter_ids: [],
+    }
+    let o_pos = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_CORE,
+        keys: [SEL_POSITION_UPDATED],
+        data: u_vec([
+            "0x2e0af29598b407c8716b17f6d2795eca1b471413fa03fb145a5e33722184067",
+            "0x3584576728f66054cd6a436f27cd6265f472ae70eed95274d77f5ccdfa60fea",
+            "0x787150e306e6eae6e3f79dea881770e8bbff2c1b8eb490f969669ee945b3135",
+            "0x28f5c28f5c28f5c28f5c28f5c28f5c2",
+            "0x4e20",
+            "0x3963838671c146c90df69e2c98ecb6c54ea6ec9c8610ebf4709c6809706ee0d",
+            "0x22f92d",
+            "0x2bd9960",
+            "0x1",
+            "0x5497460",
+            "0x0",
+            "0x1703e547167860e",
+            "0x0",
+            "0x33b2e3c9fd0803c4d3f5b30",
+            "0x0",
+            "0x0",
+            "0x0",
+        ]),
+        transaction_hash: u("0x3bc3123e1cf124ded2fefca64457b891a7c28953fc2ab00bf6cf7beff500089"),
+        transaction_index: 1i32,
+        event_index: 14i32,
+        filter_ids: [],
+    }
+    let o_launched = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_FACTORY,
+        keys: [sels.launched],
+        data: u_vec([
+            "0x3584576728f66054cd6a436f27cd6265f472ae70eed95274d77f5ccdfa60fea",
+            "0x787150e306e6eae6e3f79dea881770e8bbff2c1b8eb490f969669ee945b3135",
+            "0x0",
+            "0x0",
+            "0x33b2e3c9fd0803ce8000000",
+            "0x0",
+            "0x384",
+            "0x0",
+            "0x28f5c28f5c28f5c28f5c28f5c28f5c2",
+            "0x4e20",
+            "0x2bd9960",
+            "0x1",
+            "0x5497460",
+            "0x5dd3d2f4429af886cd1a3b08289dbcea99a294197e9eb43b0e0325b4b",
+            "0x22f92d",
+        ]),
+        transaction_hash: u("0x3bc3123e1cf124ded2fefca64457b891a7c28953fc2ab00bf6cf7beff500089"),
+        transaction_index: 1i32,
+        event_index: 18i32,
+        filter_ids: [],
+    }
+    match decode_launchy_factory(o_launched, [o_init, o_pos])? {
+        .Some(rec) => {
+            assert(launchy_field_get(rec, "route_model") == .Some("1"))
+            assert(launchy_field_get(rec, "position") == .Some("2292013"))
+        }
+        .None => assert(false),
+    }
+}
+
+test "Launchy startup plan checksum and boundary validation" {
+    let payload = "{\"version\":1,\"chain\":\"23448594291968334\",\"start\":{\"number\":15224896},\"fork\":\"0\",\"stagedThrough\":15224896,\"cutoff\":{\"number\":15224897,\"hash\":\"0x66\",\"time\":1796756615}}"
+    let digest = std.crypto.sha256(payload)
+    let sha_hex: str = ""
+    std.enc.push_hex(mut sha_hex, digest, 32u64)
+
+    let meta = verify_launchy_startup_plan_bytes(payload, sha_hex)?
+    assert(meta.version == 1i64)
+    assert(meta.staged_through == LAUNCHY_START)
+    assert(meta.cutoff.number == 15_224_897i64)
+
+    let bad_sha = try {
+        let _ = verify_launchy_startup_plan_bytes(payload, "0000")?
+        false
+    } catch {
+        pkg_types.IndexerError.Validation(m) => m.contains("checksum mismatch"),
+        _ => false,
+    }
+    assert(bad_sha)
+}
+
+test "decode_launchy_block_with_maps emits HolderRewardPaid for token created earlier in same block" {
+    let sels = launchy_selectors()
+    let tok_addr = u("0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3")
+    let tx0 = u("0x4bb92bbe884fe1284f7137491eefa6685bc01da6584ca73a0eb753a406072bc")
+    let tx1 = u("0x75d07befe417536e2149c85219c032e44dd56e3d20a4a30c889f2bb3fb1ed55")
+
+    let created_ev = pkg_types.StreamStarknetEvent {
+        address: LAUNCHY_FACTORY,
+        keys: [sels.created],
+        data: u_vec([
+            "0x20bb338c8bd058538d4cdaed0a21eae609c221998020ff96d5ff1cb4960100c",
+            "0x74657374",
+            "0x747374",
+            "0x33b2e3c9fd0803ce8000000",
+            "0x0",
+            "0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3",
+        ]),
+        transaction_hash: tx0,
+        transaction_index: 0i32,
+        event_index: 4i32,
+        filter_ids: [31u32],
+    }
+    let payout_ev = pkg_types.StreamStarknetEvent {
+        address: tok_addr,
+        keys: [sels.payout, u("0x20bb338c8bd058538d4cdaed0a21eae609c221998020ff96d5ff1cb4960100c")],
+        data: u_vec(["0x64", "0x0"]),
+        transaction_hash: tx1,
+        transaction_index: 1i32,
+        event_index: 8i32,
+        filter_ids: [30u32],
+    }
+    let classes = Map.new<str, uint.U256>()
+    classes.insert(canonical_felt(LAUNCHY_FACTORY), LAUNCHY_FACTORY_CLASS)
+    classes.insert(canonical_felt(tok_addr), LAUNCHY_TOKEN_CLASS)
+    // Empty `reward_factories` simulates DB before block commit: payout must discover same-block creation!
+    let empty_factories = Map.new<str, uint.U256>()
+    let blk = pkg_types.StreamStarknetBlock {
+        header: pkg_types.ChainHead {
+            number: 19_173_103i64,
+            hash_hex: test_block_hash(),
+            hash: u(test_block_hash()),
+            timestamp_ms: 1_790_000_000_000i64,
+            base_fee_per_gas: .None,
+        },
+        logs: [created_ev, payout_ev],
+    }
+    let ops = decode_launchy_block_with_maps(blk, 19_173_103i64, classes, empty_factories)?
+    assert(ops.len() == 2u64)
+}
+
+test "process_block_events resets PendingPositionFeesCollected across tx and block boundaries" {
+    let cfg = StarknetEventProcessorConfig {
+        core_address: LAUNCHY_CORE,
+        positions_address: LAUNCHY_POSITIONS,
+        nft_address: u("0x11"),
+        token_registry_address: u("0x12"),
+        token_registry_v2_address: u("0x13"),
+        token_registry_v3_address: u("0x14"),
+        twamm_address: u("0x15"),
+        staker_address: u("0x16"),
+        governor_address: u("0x17"),
+        oracle_address: u("0x18"),
+        limit_orders_address: u("0x19"),
+        spline_liquidity_provider_address: u("0x1a"),
+    }
+    let state = StarknetEventProcessorState.new(cfg)
+
+    // Block 100 ends with PositionFeesCollected (filter 4) at tx_index = 0
+    let pfc_data = u_vec([
+        "0x100", "0x200", "0x3e8", "0x3c", "0x0",
+        "0x2e0af29598b407c8716b17f6d2795eca1b471413fa03fb145a5e33722184067",
+        "0x77",
+        "0x3c", "0x0", "0x78", "0x0",
+        "0x50", "0x0", "0x60", "0x0",
+    ])
+    let blk1 = pkg_types.StreamStarknetBlock {
+        header: pkg_types.ChainHead {
+            number: 100i64,
+            hash_hex: test_block_hash(),
+            hash: u(test_block_hash()),
+            timestamp_ms: 1_000_000i64,
+            base_fee_per_gas: .None,
+        },
+        logs: [pkg_types.StreamStarknetEvent {
+            address: LAUNCHY_CORE,
+            keys: [SEL_POSITION_FEES_COLLECTED],
+            data: pfc_data,
+            transaction_hash: u("0xaaa"),
+            transaction_index: 0i32,
+            event_index: 0i32,
+            filter_ids: [4u32],
+        }],
+    }
+    let (ops1, _) = process_block_events(mut state, blk1)?
+    assert(ops1.len() == 1u64)
+    assert(state.pending_position_fees_collected is .None)
+
+    // Replacement block 100 (after reorg) has ONLY SavedBalance (filter 9) at same tx_index = 0:
+    // must NOT emit a bogus PositionFeesWithheld from the orphaned block!
+    let sb_data = u_vec([
+        "0x2e0af29598b407c8716b17f6d2795eca1b471413fa03fb145a5e33722184067",
+        "0x100",
+        "0x947c5d22026f73e9e4a1f62a5fb1d34be6ffdcbe6a2fd5b27cfdf8a14fbb00",
+        "0x5",
+    ])
+    let blk1_reorg = pkg_types.StreamStarknetBlock {
+        header: pkg_types.ChainHead {
+            number: 100i64,
+            hash_hex: test_block_hash(),
+            hash: u(test_block_hash()),
+            timestamp_ms: 1_000_000i64,
+            base_fee_per_gas: .None,
+        },
+        logs: [pkg_types.StreamStarknetEvent {
+            address: LAUNCHY_CORE,
+            keys: [SEL_SAVED_BALANCE],
+            data: sb_data,
+            transaction_hash: u("0xbbb"),
+            transaction_index: 0i32,
+            event_index: 0i32,
+            filter_ids: [9u32],
+        }],
+    }
+    let (ops2, _) = process_block_events(mut state, blk1_reorg)?
+    assert(ops2.is_empty())
+}

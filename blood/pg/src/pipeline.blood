@@ -1,0 +1,525 @@
+/// Extended-protocol pipelining: batches multiple `Parse`/`Bind`/`Describe`/`Execute` operations
+/// behind a single `Sync` (`'S'`) and interleaved flush, with PostgreSQL pipeline error recovery
+/// and statement-cache coherence.
+namespace pg
+
+priv struct PipelineOp {
+    priv sql: str,
+    priv params: Vec<Param>,
+    priv stmt_id: u64,
+    priv prepare: PrepareMode,
+    priv want_rows: bool,
+}
+
+/// Linear batch of extended-protocol operations executed in one network round-trip.
+/// Consume via `Conn.run_pipeline` or drop via `Pipeline.discard`.
+pub linear struct Pipeline {
+    priv ops: Vec<PipelineOp>,
+}
+
+/// Per-operation outcome returned by `Conn.run_pipeline` in submission order.
+@derive(Eq, Show)
+pub enum PipelineResult {
+    Exec { rows_affected: i64 },
+    Query(QueryResult),
+    Error(ServerError),
+    Aborted,
+}
+
+/// Creates an empty `Pipeline`.
+pub fn Pipeline.new() -> Pipeline { Pipeline { ops: [] } }
+
+/// Number of queued operations in `p`.
+pub fn Pipeline.len(p: Pipeline) -> u64 { p.ops.len() }
+
+/// True when `p` contains no queued operations.
+pub fn Pipeline.is_empty(p: Pipeline) -> bool { p.ops.len() == 0u64 }
+
+/// Appends an unnamed statement execution (`stmt_id = 0`, `PrepareMode.None`).
+pub fn Pipeline.add_exec(mut p: Pipeline, sql: str, move params: Vec<Param>) {
+    p.ops.push(PipelineOp { sql: sql.clone(), params, stmt_id: 0u64, prepare: .None, want_rows: false })
+}
+
+/// Appends an unnamed query (`stmt_id = 0`, `PrepareMode.None`).
+pub fn Pipeline.add_query(mut p: Pipeline, sql: str, move params: Vec<Param>) {
+    p.ops.push(PipelineOp { sql: sql.clone(), params, stmt_id: 0u64, prepare: .None, want_rows: true })
+}
+
+/// Appends a statement execution participating in `Conn`'s prepared-statement cache.
+pub fn Pipeline.add_exec_stmt(mut p: Pipeline, sql: str, move params: Vec<Param>, stmt_id: u64, prepare: PrepareMode) {
+    p.ops.push(PipelineOp { sql: sql.clone(), params, stmt_id, prepare, want_rows: false })
+}
+
+/// Appends a query participating in `Conn`'s prepared-statement cache.
+pub fn Pipeline.add_query_stmt(mut p: Pipeline, sql: str, move params: Vec<Param>, stmt_id: u64, prepare: PrepareMode) {
+    p.ops.push(PipelineOp { sql: sql.clone(), params, stmt_id, prepare, want_rows: true })
+}
+
+priv fn pipeline_into_ops(move p: Pipeline) -> Vec<PipelineOp> {
+    let Pipeline { ops } = move p
+    ops
+}
+
+/// Discards an unexecuted `Pipeline` without touching any connection.
+pub fn Pipeline.discard(move p: Pipeline) {
+    let _ = pipeline_into_ops(move p)
+}
+
+priv struct BatchNewStmt {
+    priv stmt_id: u64,
+    priv origin_op: u64,
+    priv name: str,
+    priv sql: str,
+    priv param_oids: Vec<u32>,
+}
+
+priv struct PlannedOp {
+    priv param_oids: Vec<u32>,
+    priv is_hit: bool,
+    priv is_batch_hit: bool,
+    priv origin_op: u64,
+    priv pending_insert: bool,
+    priv send_parse: bool,
+    priv send_describe: bool,
+    priv stmt_name: str,
+    priv fields: Vec<FieldDesc>,
+    priv evict_key: Option<u64>,
+    priv evict_name: str,
+}
+
+priv fn contains_u64(xs: [u64], target: u64) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+/// Advances `cursor` monotonically from oldest to newest (`c.lru_head` -> `NO_LRU`), returning the
+/// first cached key not in the append-only evicted/pinned sets. Callers add the returned key to
+/// `evicted`, so a single cursor makes all evictions across a pipeline `O(c.cache.len())` total.
+priv fn find_lru_excluding(
+    c: Conn,
+    mut cursor: u32,
+    use_map: bool,
+    excluded_evicted: [u64],
+    excluded_pinned: [u64],
+    evicted_set: std.Map<u64, bool>,
+    pinned_set: std.Map<u64, bool>,
+) -> Option<u64> {
+    while cursor != NO_LRU {
+        let node: CacheLruNode = c.lru_nodes[cursor.to_u64()]
+        cursor = node.next
+        let k: u64 = node.key
+        let skip: bool = if use_map {
+            evicted_set.contains(k) || pinned_set.contains(k)
+        } else {
+            contains_u64(excluded_evicted, k) || contains_u64(excluded_pinned, k)
+        }
+        if !skip { return .Some(k) }
+    }
+    .None
+}
+
+priv fn lookup_batch_new(batch_new: [BatchNewStmt], stmt_id: u64) -> Option<u64> {
+    for i in 0u64..batch_new.len() {
+        if batch_new[i].stmt_id == stmt_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Drains remaining pipeline messages until `ReadyForQuery`, preserving `first_err` on EOF/I/O
+/// or unexpected protocol messages (so a `FATAL` followed by EOF surfaces `Error.Server`).
+priv fn drain_pipeline_to_ready(
+    mut c: Conn,
+    move first_err: Option<ServerError>,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let saved: Option<ServerError> = move first_err
+    while true {
+        let msg: BackendMsg = read_non_async_preserving_err(mut c, mut saved)?
+        match move msg {
+            .ErrorResponse(_) => (),
+            .ReadyForQuery { status } => {
+                conn_set_tx_status(mut c, status)
+                return
+            }
+            _ => {
+                conn_mark_closed(mut c)
+                let out: Option<ServerError> = std.mem.replace<Option<ServerError>>(mut saved, .None)
+                if out is .Some(srv) {
+                    fail Error.Server(move srv)
+                }
+                fail Error.Protocol("unexpected backend message draining aborted pipeline")
+            }
+        }
+    }
+}
+
+priv fn plan_pipeline_ops(c: Conn, ops: [PipelineOp]) -> (Vec<PlannedOp>, u64) {
+    let plans: Vec<PlannedOp> = Vec.with_capacity<PlannedOp>(ops.len())
+    let local_seq: u64 = c.next_stmt_seq
+    let use_map: bool = ops.len() > 8u64
+    let batch_new: Vec<BatchNewStmt> = []
+    let batch_new_idx: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let evicted_keys: Vec<u64> = []
+    let evicted_set: std.Map<u64, bool> = std.Map.new<u64, bool>()
+    let pinned_keys: Vec<u64> = []
+    let pinned_set: std.Map<u64, bool> = std.Map.new<u64, bool>()
+    let virtual_len: u64 = c.cache.len()
+    let lru_cursor: u32 = c.lru_head
+
+    for i in 0u64..ops.len() {
+        let op: PipelineOp = ops[i]
+        let param_oids: Vec<u32> = collect_param_oids(op.params.view_of())
+        let can_cache: bool = cache_can_use(c, op.stmt_id, op.prepare)
+        let is_hit: bool = false
+        let is_batch_hit: bool = false
+        let origin_op: u64 = 0u64
+        let pending_insert: bool = false
+        let send_parse: bool = true
+        let send_describe: bool = op.want_rows
+        let stmt_name: str = ""
+        let fields: Vec<FieldDesc> = []
+        let evict_key: Option<u64> = .None
+        let evict_name: str = ""
+
+        if can_cache {
+            let bn_hit: Option<u64> = if use_map { batch_new_idx.get_cloned(op.stmt_id) } else { lookup_batch_new(batch_new.view_of(), op.stmt_id) }
+            if bn_hit is .Some(bidx) {
+                let b: BatchNewStmt = batch_new[bidx]
+                if b.sql == op.sql && oids_equal(b.param_oids.view_of(), param_oids.view_of()) {
+                    is_batch_hit = true
+                    origin_op = b.origin_op
+                    stmt_name = b.name.clone()
+                    send_parse = false
+                    send_describe = op.want_rows
+                }
+                // Collision against an earlier batch-new statement executes unnamed.
+            } else {
+                let is_miss: bool = if use_map { evicted_set.contains(op.stmt_id) } else { contains_u64(evicted_keys.view_of(), op.stmt_id) }
+                if !is_miss {
+                    match lookup_cached(c, op.stmt_id, op.sql, param_oids.view_of(), op.want_rows) {
+                        .Hit { name, has_fields, fields: cached_fields } => {
+                            is_hit = true
+                            stmt_name = move name
+                            send_parse = false
+                            if use_map {
+                                let _ = pinned_set.insert(op.stmt_id, true)
+                            } else if !contains_u64(pinned_keys.view_of(), op.stmt_id) {
+                                pinned_keys.push(op.stmt_id)
+                            }
+                            if op.want_rows && has_fields {
+                                send_describe = false
+                                fields = move cached_fields
+                            } else {
+                                send_describe = op.want_rows
+                            }
+                        }
+                        .Collision => (),
+                        .Miss => { is_miss = true }
+                    }
+                }
+                if is_miss {
+                    let have_slot: bool = virtual_len < c.max_cached_stmts
+                    if !have_slot {
+                        if find_lru_excluding(c, mut lru_cursor, use_map, evicted_keys.view_of(), pinned_keys.view_of(), evicted_set, pinned_set) is .Some(ek) {
+                            evict_key = .Some(ek)
+                            if use_map { let _ = evicted_set.insert(ek, true) } else { evicted_keys.push(ek) }
+                            if c.cache.get_view(ek) is .Some(ev) {
+                                evict_name = ev.name.clone()
+                            }
+                            have_slot = true
+                        }
+                    } else {
+                        virtual_len += 1u64
+                    }
+                    if have_slot {
+                        local_seq += 1u64
+                        stmt_name = "s${local_seq}"
+                        pending_insert = true
+                        if use_map && batch_new_idx.get_cloned(op.stmt_id) is .None { let _ = batch_new_idx.insert(op.stmt_id, batch_new.len()) }
+                        batch_new.push(BatchNewStmt {
+                            stmt_id: op.stmt_id,
+                            origin_op: i,
+                            name: stmt_name.clone(),
+                            sql: op.sql.clone(),
+                            param_oids: param_oids.clone(),
+                        })
+                    }
+                }
+            }
+        }
+        plans.push(PlannedOp {
+            param_oids,
+            is_hit,
+            is_batch_hit,
+            origin_op,
+            pending_insert,
+            send_parse,
+            send_describe,
+            stmt_name,
+            fields,
+            evict_key,
+            evict_name,
+        })
+    }
+    (plans, local_seq)
+}
+
+priv fn hit_is_live(plan: PlannedOp, op_parsed_gen: [Option<u64>], clear_gen: u64) -> bool {
+    if plan.is_hit {
+        return clear_gen == 0u64
+    }
+    if plan.is_batch_hit {
+        return match op_parsed_gen[plan.origin_op] {
+            .Some(g) => g == clear_gen,
+            .None => false,
+        }
+    }
+    false
+}
+
+priv fn apply_op_cache_success(
+    mut c: Conn,
+    op: PipelineOp,
+    plan: PlannedOp,
+    parse_ok: bool,
+    parsed_gen: u64,
+    saw_desc: bool,
+    fields: [FieldDesc],
+    clear_gen: u64,
+    op_parsed_gen: [Option<u64>],
+) {
+    if plan.is_hit || plan.is_batch_hit {
+        if !hit_is_live(plan, op_parsed_gen, clear_gen) { return }
+        cache_apply_hit_success(mut c, op.stmt_id, plan.stmt_name, op.sql, plan.param_oids, saw_desc, fields)
+    } else if plan.pending_insert && parse_ok && parsed_gen == clear_gen {
+        cache_apply_miss(mut c, op.stmt_id, plan.stmt_name.clone(), op.sql, plan.param_oids.clone(), saw_desc, fields, .Ok)
+    }
+}
+
+priv fn apply_op_cache_error(
+    mut c: Conn,
+    op: PipelineOp,
+    plan: PlannedOp,
+    parse_ok: bool,
+    parsed_gen: u64,
+    code: str,
+    clear_gen: u64,
+    op_parsed_gen: [Option<u64>],
+) {
+    let invalidates: bool = sqlstate_invalidates(code)
+    if plan.is_hit || plan.is_batch_hit {
+        if !hit_is_live(plan, op_parsed_gen, clear_gen) { return }
+        cache_apply_hit_error(mut c, op.stmt_id, plan.stmt_name, invalidates)
+    } else if plan.pending_insert && parse_ok && parsed_gen == clear_gen {
+        cache_apply_miss(mut c, op.stmt_id, plan.stmt_name.clone(), op.sql, plan.param_oids.clone(), false, [], .Err { invalidates })
+    }
+}
+
+priv enum OpStepRead {
+    Ok(PipelineResult),
+    Failed(ServerError),
+}
+
+priv fn read_single_pipeline_op(
+    mut c: Conn,
+    op_idx: u64,
+    op: PipelineOp,
+    plan: PlannedOp,
+    mut clear_gen: u64,
+    mut op_parsed_gen: Vec<Option<u64>>,
+) -> OpStepRead needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if plan.evict_key is .Some(ek) {
+        match conn_read_non_async(mut c)? {
+            .CloseComplete => {
+                // Only remove the pre-pipeline evicted entry if no DISCARD/DEALLOCATE already
+                // cleared generation 0 (avoiding removing a newer post-clear entry with key `ek`).
+                if clear_gen == 0u64 {
+                    let _ = cache_remove_if_name(mut c, ek, plan.evict_name)
+                }
+            }
+            .ErrorResponse(srv) => return .Failed(move srv),
+            _ => fail conn_protocol_err(mut c, "expected CloseComplete in pipeline")
+        }
+    }
+    let parse_ok: bool = false
+    let parsed_gen: u64 = clear_gen
+    if plan.send_parse {
+        match conn_read_non_async(mut c)? {
+            .ParseComplete => {
+                parse_ok = true
+                parsed_gen = clear_gen
+                if plan.pending_insert {
+                    op_parsed_gen[op_idx] = .Some(parsed_gen)
+                }
+            }
+            .ErrorResponse(srv) => return .Failed(move srv),
+            _ => fail conn_protocol_err(mut c, "expected ParseComplete in pipeline")
+        }
+    }
+    match conn_read_non_async(mut c)? {
+        .BindComplete => (),
+        .ErrorResponse(srv) => {
+            apply_op_cache_error(mut c, op, plan, parse_ok, parsed_gen, srv.code, clear_gen, op_parsed_gen.view_of())
+            return .Failed(move srv)
+        }
+        _ => fail conn_protocol_err(mut c, "expected BindComplete in pipeline")
+    }
+    let fields: Vec<FieldDesc> = clone_fields(plan.fields.view_of())
+    let saw_desc: bool = false
+    if plan.send_describe {
+        match conn_read_non_async(mut c)? {
+            .RowDescription { fields: desc } => {
+                fields = move desc
+                saw_desc = true
+            }
+            .NoData => {
+                fields = []
+                saw_desc = true
+            }
+            .ErrorResponse(srv) => {
+                apply_op_cache_error(mut c, op, plan, parse_ok, parsed_gen, srv.code, clear_gen, op_parsed_gen.view_of())
+                return .Failed(move srv)
+            }
+            _ => fail conn_protocol_err(mut c, "expected RowDescription or NoData in pipeline")
+        }
+    }
+    let rows: Vec<Vec<Option<Vec<u8>>>> = []
+    let command_tag: str = ""
+    let rows_affected: i64 = 0i64
+    while true {
+        match conn_read_non_async(mut c)? {
+            .DataRow { values } => {
+                if op.want_rows {
+                    rows.push(move values)
+                }
+            }
+            .CommandComplete { tag } => {
+                if cache_on_command_complete(mut c, tag, plan.pending_insert, parse_ok, plan.stmt_name) {
+                    clear_gen += 1u64
+                    if plan.pending_insert {
+                        op_parsed_gen[op_idx] = .None
+                    }
+                }
+                rows_affected = parse_command_tag_rows(tag)
+                command_tag = move tag
+                break
+            }
+            .EmptyQueryResponse => {
+                rows_affected = 0i64
+                command_tag = ""
+                break
+            }
+            .ErrorResponse(srv) => {
+                apply_op_cache_error(mut c, op, plan, parse_ok, parsed_gen, srv.code, clear_gen, op_parsed_gen.view_of())
+                return .Failed(move srv)
+            }
+            _ => fail conn_protocol_err(mut c, "unexpected backend message during pipeline Execute")
+        }
+    }
+    apply_op_cache_success(mut c, op, plan, parse_ok, parsed_gen, saw_desc, fields.view_of(), clear_gen, op_parsed_gen.view_of())
+    if op.want_rows {
+        .Ok(.Query(QueryResult { fields, rows, rows_affected, command_tag }))
+    } else {
+        .Ok(.Exec { rows_affected })
+    }
+}
+
+/// Executes all operations in `p` in a single batch terminated by one `Sync` (`'S'`), interleaving
+/// non-blocking reads into `rx` (bounded by `Config.max_pipeline_rx_bytes`) while writing to avoid
+/// send/receive buffer deadlocks on large batches.
+///
+/// Drains any pending deferred `Close` frames first (unless currently in a failed transaction).
+/// If an operation fails with `ErrorResponse` and the server returns `ReadyForQuery`, that slot
+/// receives `PipelineResult.Error(srv)` and every subsequent slot receives `PipelineResult.Aborted`.
+/// A `FATAL` followed by EOF (during pending closes, an op, or `Sync`) or a deferred `ErrorResponse`
+/// at `Sync` fails `run_pipeline` with `Error.Server(srv)`.
+pub fn Conn.run_pipeline(mut c: Conn, move p: Pipeline) -> Vec<PipelineResult> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let ops: Vec<PipelineOp> = pipeline_into_ops(move p)
+    if c.is_closed() { fail .Closed }
+    let n_ops: u64 = ops.len()
+    if n_ops == 0u64 { return [] }
+
+    let (plans, local_seq): (Vec<PlannedOp>, u64) = plan_pipeline_ops(c, ops.view_of())
+    let n_pending: u64 = cache_pending_flush_count(c)
+
+    c.tx.clear()
+    let enc_err: Option<Error> = try {
+        encode_pending_closes(mut c, n_pending)?
+        for i in 0u64..n_ops {
+            let op: PipelineOp = ops[i]
+            let plan: PlannedOp = plans[i]
+            encode_extended_op(
+                plan.evict_key is .Some(_),
+                plan.evict_name,
+                plan.send_parse,
+                plan.stmt_name,
+                op.sql,
+                plan.param_oids.view_of(),
+                op.params.view_of(),
+                plan.send_describe,
+                mut c.tx,
+            )?
+        }
+        encode_sync(mut c.tx)
+        .None
+    } catch { err => .Some(err) }
+    if enc_err is .Some(err) {
+        c.tx.clear()
+        fail err
+    }
+
+    c.next_stmt_seq = local_seq
+    conn_flush_pipelined(mut c)?
+    let sent_pending: Vec<str> = take_pending_closes(mut c, n_pending)
+
+    for i in 0u64..n_pending {
+        match conn_read_non_async(mut c)? {
+            .CloseComplete => (),
+            .ErrorResponse(srv) => {
+                restore_pending_closes(mut c, sent_pending.view_of(), i)
+                drain_pipeline_to_ready(mut c, .Some(srv.clone()))?
+                fail Error.Server(move srv)
+            }
+            _ => fail conn_protocol_err(mut c, "expected CloseComplete for pending close in pipeline")
+        }
+    }
+
+    let op_parsed_gen: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(n_ops)
+    for _i in 0u64..n_ops {
+        op_parsed_gen.push(.None)
+    }
+    let results: Vec<PipelineResult> = Vec.with_capacity<PipelineResult>(n_ops)
+    let clear_gen: u64 = 0u64
+    let aborted: bool = false
+    let aborted_err: Option<ServerError> = .None
+    for i in 0u64..n_ops {
+        if aborted {
+            results.push(.Aborted)
+            continue
+        }
+        match read_single_pipeline_op(mut c, i, ops[i], plans[i], mut clear_gen, mut op_parsed_gen)? {
+            .Ok(res) => results.push(move res),
+            .Failed(srv) => {
+                aborted_err = .Some(srv.clone())
+                results.push(.Error(move srv))
+                aborted = true
+            }
+        }
+    }
+    if aborted {
+        drain_pipeline_to_ready(mut c, move aborted_err)?
+    } else {
+        match conn_read_non_async(mut c)? {
+            .ReadyForQuery { status } => conn_set_tx_status(mut c, status),
+            .ErrorResponse(srv) => {
+                drain_pipeline_to_ready(mut c, .Some(srv.clone()))?
+                fail Error.Server(move srv)
+            }
+            _ => fail conn_protocol_err(mut c, "expected ReadyForQuery at end of pipeline")
+        }
+    }
+    results
+}

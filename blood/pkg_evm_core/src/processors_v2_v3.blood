@@ -1,0 +1,1317 @@
+/// V2 and V3 Core/Standard EVM log processors, canonical Solidity event topic0 constants,
+/// filter registration preserving exact `logProcessorsV2.ts` / `logProcessorsV3.ts` order,
+/// and `DaoOp` emission.
+namespace pkg_evm_core
+
+// Canonical Solidity event signature strings (verified in unit tests against `std.crypto.keccak256`).
+pub const SIG_POOL_INITIALIZED: str = "PoolInitialized(bytes32,(address,address,bytes32),int32,uint96)"
+pub const SIG_V2_POSITION_UPDATED: str = "PositionUpdated(address,bytes32,(bytes32,(int32,int32),int128),int128,int128)"
+pub const SIG_V2_POSITION_FEES_COLLECTED: str = "PositionFeesCollected(bytes32,(bytes32,address,(int32,int32)),uint128,uint128)"
+pub const SIG_PROTOCOL_FEES_WITHDRAWN: str = "ProtocolFeesWithdrawn(address,address,uint256)"
+pub const SIG_FEES_ACCUMULATED: str = "FeesAccumulated(bytes32,uint128,uint128)"
+pub const SIG_EXTENSION_REGISTERED: str = "ExtensionRegistered(address)"
+pub const SIG_ERC721_TRANSFER: str = "Transfer(address,address,uint256)"
+pub const SIG_V2_ORDER_UPDATED: str = "OrderUpdated(address,bytes32,(address,address,uint64,uint256,uint256),int112)"
+pub const SIG_V2_ORDER_PROCEEDS_WITHDRAWN: str = "OrderProceedsWithdrawn(address,bytes32,(address,address,uint64,uint256,uint256),uint128)"
+pub const SIG_INCENTIVES_FUNDED: str = "Funded((address,address,bytes32),uint128)"
+pub const SIG_INCENTIVES_REFUNDED: str = "Refunded((address,address,bytes32),uint128)"
+pub const SIG_TOKEN_WRAPPER_DEPLOYED: str = "TokenWrapperDeployed(address,uint256,address)"
+pub const SIG_V3_POSITION_UPDATED: str = "PositionUpdated(address,bytes32,bytes32,int128,bytes32,bytes32)"
+pub const SIG_V3_POSITION_FEES_COLLECTED: str = "PositionFeesCollected(address,bytes32,bytes32,uint128,uint128)"
+pub const SIG_POOL_BOOSTED: str = "PoolBoosted(bytes32,uint64,uint64,uint112,uint112)"
+pub const SIG_AUCTION_COMPLETED: str = "AuctionCompleted(uint256,(address,address,bytes32),uint128,uint128)"
+pub const SIG_AUCTION_FUNDS_ADDED: str = "AuctionFundsAdded(uint256,(address,address,bytes32),uint112)"
+pub const SIG_BOOST_STARTED: str = "BoostStarted((address,address,bytes32),uint112,uint64)"
+pub const SIG_CREATOR_PROCEEDS_COLLECTED: str = "CreatorProceedsCollected(uint256,(address,address,bytes32),address,uint128)"
+pub const SIG_V3_ORDER_UPDATED: str = "OrderUpdated(address,bytes32,(address,address,bytes32),int112)"
+pub const SIG_V3_ORDER_PROCEEDS_WITHDRAWN: str = "OrderProceedsWithdrawn(address,bytes32,(address,address,bytes32),uint128)"
+pub const SIG_VE33_STAKE_CHANGED: str = "StakeChanged(address,bytes32,int256)"
+pub const SIG_VE33_VOTE_WEIGHT_APPLIED: str = "VoteWeightApplied(address,bytes32,bytes32,uint128,uint64,uint64)"
+pub const SIG_VE33_POOL_FEES_ACCOUNTED: str = "PoolFeesAccounted(bytes32,uint128,uint128)"
+pub const SIG_VE33_POOL_FEES_CLAIMED: str = "PoolFeesClaimed(bytes32,address,bytes32,uint128,uint128)"
+pub const SIG_VE33_EMISSIONS_SCHEDULED: str = "EmissionsScheduled(address,uint64,uint64,uint160,uint128)"
+pub const SIG_VE33_POOL_EMISSIONS_ACCRUED: str = "PoolEmissionsAccrued(bytes32,uint256)"
+pub const SIG_VE33_REWARDS_CLAIMED: str = "RewardsClaimed(bytes32,address,bytes32,uint256)"
+
+// Pre-computed keccak256 topic0 constants (verified by unit tests against `std.crypto.keccak256`).
+pub fn topic0_of(sig: str) -> uint.U256 {
+    uint.U256.from_be_bytes(std.crypto.keccak256(sig))
+}
+
+pub const TOPIC_POOL_INITIALIZED_HEX: str = "0x5e4688b340694b7c7fd30047fd082117dc46e32acfbf81a44bb1fac0ae65154d"
+pub const TOPIC_V2_POSITION_UPDATED_HEX: str = "0xa2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c"
+pub const TOPIC_V2_POSITION_FEES_COLLECTED_HEX: str = "0xbb3992d83c721f12a8f32242e0d21c3613949c6a69d2a35deecdf6943a61c8b2"
+pub const TOPIC_PROTOCOL_FEES_WITHDRAWN_HEX: str = "0x8fc241308ffc17817e6a8c6a52a8f7cd4931dfca0c539fd35a630311c7e4c57b"
+pub const TOPIC_FEES_ACCUMULATED_HEX: str = "0xf7e050d866774820d81a86ca676f3afe7bc72603ee893f82e99c08fbde39af6c"
+pub const TOPIC_EXTENSION_REGISTERED_HEX: str = "0xec1256266e470abb868620c851f6bde2a3ff602549dcad318ab9ccfcb2977f14"
+pub const TOPIC_ERC721_TRANSFER_HEX: str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+pub const TOPIC_V2_ORDER_UPDATED_HEX: str = "0x7c8a7287149dd38ccf269c60c4074a91adb99a9df90bff524e1f75d3e99e1b0b"
+pub const TOPIC_V2_ORDER_PROCEEDS_WITHDRAWN_HEX: str = "0x7fce005f86d524b780c41f8bf45b002bef31a9d576e64498b27aedef4ff7220a"
+pub const TOPIC_INCENTIVES_FUNDED_HEX: str = "0x15cbc3785d6c225df42bdfaec854f81d0afcccdcefaeabef19179ed59d52f3d5"
+pub const TOPIC_INCENTIVES_REFUNDED_HEX: str = "0xd6206cb67c5fd50198d5d210338167aed7b5ec0c9ada8ca37adb3f74ea03395d"
+pub const TOPIC_TOKEN_WRAPPER_DEPLOYED_HEX: str = "0xd156160e7e47c8bdc4102917387c735d32cac065a445a0389a8952835f77478c"
+pub const TOPIC_V3_POSITION_UPDATED_HEX: str = "0x704b3ab4a76158ad4d66625a2a43be81edbffd24630e8fde5174e97035370a07"
+pub const TOPIC_V3_POSITION_FEES_COLLECTED_HEX: str = "0xd76ec32fbc3f07c70828b4f94343ee73279d0e8d4d2f28b018a4e67f37497753"
+pub const TOPIC_POOL_BOOSTED_HEX: str = "0x2e7673084df1be3c83415d000644819451eb77966bda2a98c67d31dee56ebe66"
+pub const TOPIC_AUCTION_COMPLETED_HEX: str = "0x2d50ec660e39ff48690ec5ef501c1df8110c6d30b38adfec2995a319358a130d"
+pub const TOPIC_AUCTION_FUNDS_ADDED_HEX: str = "0x5e903e9ddb719f1714bc8780c5156eec7492104d2dde2aa280310d4f7e8d0ce8"
+pub const TOPIC_BOOST_STARTED_HEX: str = "0x9e7c14ac24847369f48b68eb1f9f041ebe1f648093f9392c8991f929025d211b"
+pub const TOPIC_CREATOR_PROCEEDS_COLLECTED_HEX: str = "0xb75a46bbbb7e0009c4fdbf46dda025b371c337f652d7d0df1c4e7ceb437c07a9"
+pub const TOPIC_V3_ORDER_UPDATED_HEX: str = "0x8c8c473f31171bbd0f7702c5c4b1f7167c5f452722221d077b38fcf066624083"
+pub const TOPIC_V3_ORDER_PROCEEDS_WITHDRAWN_HEX: str = "0x31d26f11bb53cdacb84bf1c4daef5696f62c14d2eb3e05ec5679d62b24097b8e"
+pub const TOPIC_VE33_STAKE_CHANGED_HEX: str = "0xe30a8323d4882743c752c0b61e6da19a7e15afea9f3c981a1a086db1a6bffe59"
+pub const TOPIC_VE33_VOTE_WEIGHT_APPLIED_HEX: str = "0xc4004428c51fff8ba2e6eecd21dc7d2cfe349f256f2d98acb137a72d55de6960"
+pub const TOPIC_VE33_POOL_FEES_ACCOUNTED_HEX: str = "0x23ae092c9dd23f53abf5116513af892e1836000eca8f93733c03bb182be9b4d2"
+pub const TOPIC_VE33_POOL_FEES_CLAIMED_HEX: str = "0x26650f1483531e928b75354f3e8f908cbcc0d84f1d6d11a1c608155a7ce996ec"
+pub const TOPIC_VE33_EMISSIONS_SCHEDULED_HEX: str = "0xaad4f405839f8758804fbbf8981d213da9cfe9d0e0e7cdaac48718f26977eea2"
+pub const TOPIC_VE33_POOL_EMISSIONS_ACCRUED_HEX: str = "0x1c496d1d044c3c56bc013ba0ca2ea50152732330b9529be0368bad6f1d1f22e1"
+pub const TOPIC_VE33_REWARDS_CLAIMED_HEX: str = "0x8d77ba9053ca52d3ea8052b0f50c82694f9a09f4fde822c5c262becb2885183b"
+
+// ---------------------------------------------------------------------------
+// Processor descriptor & concrete enum (no closures needed)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum EvmProcessorKind {
+    // V2
+    V2CoreSwap
+    V2CorePoolInitialized { mev_capture_address: abi.Address20 }
+    V2CorePositionUpdated
+    V2CorePositionFeesCollected
+    V2CoreProtocolFeesWithdrawn
+    V2CoreFeesAccumulated
+    V2CoreExtensionRegistered
+    Erc721Transfer
+    OracleSnapshot
+    TwammVirtualOrdersExecuted { core_address: abi.Address20 }
+    V2TwammOrderUpdated { core_address: abi.Address20 }
+    V2TwammOrderProceedsWithdrawn { core_address: abi.Address20 }
+    IncentivesFunded
+    IncentivesRefunded
+    TokenWrapperDeployed
+    // V3
+    V3CoreSwap
+    V3CorePoolInitialized {
+        mev_capture_address: abi.Address20
+        mev_capture_v21_address: Option<abi.Address20>
+        zero_seed_launch_addresses: Vec<abi.Address20>
+    }
+    V3CorePositionUpdated { positions_configs: Vec<PositionsContractProtocolFeeConfig> }
+    V3CorePositionFeesCollected { positions_configs: Vec<PositionsContractProtocolFeeConfig> }
+    V3BoostedFeesDonated { core_address: abi.Address20 }
+    V3BoostedFeesPoolBoosted { core_address: abi.Address20 }
+    V3AuctionCompleted
+    V3AuctionFundsAdded
+    V3AuctionBoostStarted
+    V3CreatorProceedsCollected
+    V3TwammOrderUpdated { core_address: abi.Address20 }
+    V3TwammOrderProceedsWithdrawn { core_address: abi.Address20 }
+    V3Ve33StakeChanged
+    V3Ve33VoteWeightApplied { core_address: abi.Address20 }
+    V3Ve33PoolFeesAccounted { core_address: abi.Address20 }
+    V3Ve33PoolFeesClaimed { core_address: abi.Address20 }
+    V3Ve33EmissionsScheduled
+    V3Ve33PoolEmissionsAccrued { core_address: abi.Address20 }
+    V3Ve33RewardsClaimed { core_address: abi.Address20 }
+    /// Hook slot for external V3 extensions (`zeroSeedLaunch`, `mevCaptureV21`, `limitOrders`).
+    ExternalSlot { tag: str }
+}
+
+@derive(Eq, Show)
+pub struct EvmProcessor {
+    pub address: abi.Address20
+    pub discovered_by: Option<pkg_types.DiscoveredAddressSource>
+    pub topics: Vec<Option<uint.U256>>
+    pub strict: bool
+    pub kind: EvmProcessorKind
+}
+
+priv fn clone_opt_u256_vec(xs: [Option<uint.U256>]) -> Vec<Option<uint.U256>> {
+    let out: Vec<Option<uint.U256>> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn clone_addr_vec(xs: [abi.Address20]) -> Vec<abi.Address20> {
+    let out: Vec<abi.Address20> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn clone_pos_cfg_vec(xs: [PositionsContractProtocolFeeConfig]) -> Vec<PositionsContractProtocolFeeConfig> {
+    let out: Vec<PositionsContractProtocolFeeConfig> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn make_topicless_proc(address: abi.Address20, move kind: EvmProcessorKind) -> EvmProcessor {
+    EvmProcessor {
+        address,
+        discovered_by: .None,
+        topics: [],
+        strict: true,
+        kind: move kind,
+    }
+}
+
+priv fn make_topic0_proc(address: abi.Address20, topic0: uint.U256, move kind: EvmProcessorKind) -> EvmProcessor {
+    let ts: Vec<Option<uint.U256>> = [.Some(topic0)]
+    EvmProcessor {
+        address,
+        discovered_by: .None,
+        topics: move ts,
+        strict: false,
+        kind: move kind,
+    }
+}
+
+/// Converts `processors` into `LogStreamFilter`s with `id = index + 1`.
+pub fn log_stream_filters(processors: [EvmProcessor]) -> Vec<LogStreamFilter> {
+    let out: Vec<LogStreamFilter> = Vec.with_capacity(processors.len())
+    for i in 0u64..processors.len() {
+        let p = processors[i]
+        out.push(LogStreamFilter {
+            id: (i + 1u64).to_u32(),
+            address: p.address,
+            topics: clone_opt_u256_vec(p.topics),
+            strict: p.strict,
+            discovered_by: p.discovered_by,
+        })
+    }
+    out
+}
+
+/// Helper: drops duplicate addresses keeping the first (`uniqueByAddress` in `logProcessorsV3.ts`).
+pub fn unique_addresses(items: [abi.Address20]) -> Vec<abi.Address20> {
+    let seen: Map<abi.Address20, bool> = Map.new<abi.Address20, bool>()
+    let out: Vec<abi.Address20> = []
+    for i in 0u64..items.len() {
+        let a = items[i]
+        if !seen.contains(a) {
+            seen.insert(a, true)
+            out.push(a)
+        }
+    }
+    out
+}
+
+pub fn unique_positions_configs(
+    items: [PositionsContractProtocolFeeConfig],
+) -> Vec<PositionsContractProtocolFeeConfig> {
+    let seen: Map<abi.Address20, bool> = Map.new<abi.Address20, bool>()
+    let out: Vec<PositionsContractProtocolFeeConfig> = []
+    for i in 0u64..items.len() {
+        let addr = items[i].address
+        if !seen.contains(addr) {
+            seen.insert(addr, true)
+            let chosen = items[i]
+            for j in (i + 1u64)..items.len() {
+                if items[j].address == addr {
+                    chosen = items[j]
+                }
+            }
+            out.push(chosen)
+        }
+    }
+    out
+}
+
+priv fn find_positions_config(
+    configs: [PositionsContractProtocolFeeConfig],
+    locker_u256: uint.U256,
+) -> Option<PositionsContractProtocolFeeConfig> {
+    for i in 0u64..configs.len() {
+        if configs[i].address.to_u256() == locker_u256 {
+            return .Some(configs[i])
+        }
+    }
+    .None
+}
+
+priv fn check_topic0(topics: [uint.U256], expected: uint.U256, label: str) fails { pkg_types.IndexerError } {
+    if topics.is_empty() {
+        fail pkg_types.IndexerError.Decode("Event matched ${label} filter with no topics")
+    }
+    if topics[0u64] != expected {
+        fail pkg_types.IndexerError.Decode("${label}: topic0 mismatch")
+    }
+}
+
+priv fn u256_to_u64_strict(v: uint.U256, label: str) -> u64 fails { pkg_types.IndexerError } {
+    if v.limbs[1u64] != 0u64 || v.limbs[2u64] != 0u64 || v.limbs[3u64] != 0u64 {
+        fail pkg_types.IndexerError.Decode("${label}: value overflows u64")
+    }
+    v.limbs[0u64]
+}
+
+priv fn decode_erc721_transfer(
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+) -> pkg_types.DaoOp fails { pkg_types.IndexerError } {
+    check_topic0(log.topics, topic0_of(SIG_ERC721_TRANSFER), "Transfer")?
+    require_topics_len(log.topics, 4u64, "Transfer")?
+    require_data_len(log.data, 0u64, "Transfer")?
+    let from_addr = topic_to_address_u256(log.topics[1u64], "Transfer.from")?
+    let to_addr = topic_to_address_u256(log.topics[2u64], "Transfer.to")?
+    let id = log.topics[3u64]
+    pkg_types.DaoOp.NonfungibleTokenTransfer {
+        key,
+        data: pkg_types.NonfungibleTokenTransfer { id, from_addr, to_addr },
+    }
+}
+
+priv fn decode_stake_descriptor(word: [u8; 32]) -> pkg_types.StakeDescriptor {
+    let parsed = parse_stake_id(word)
+    pkg_types.StakeDescriptor {
+        id: uint.U256.from_be_bytes(word),
+        salt: parsed.salt,
+        end_time_sec: parsed.end_time,
+    }
+}
+
+priv fn decode_auction_key(data: [u8], base_offset: u64, label: str) -> pkg_types.AuctionKeyInsert fails { pkg_types.IndexerError } {
+    let token0 = decode_abi_address_u256(read_word_32(data, base_offset)?, "${label}.token0")?
+    let token1 = decode_abi_address_u256(read_word_32(data, base_offset + 32u64)?, "${label}.token1")?
+    let config = decode_abi_u256(read_word_32(data, base_offset + 64u64)?)
+    pkg_types.AuctionKeyInsert { token0, token1, config }
+}
+
+priv fn sort_token_pair(a: abi.Address20, b: abi.Address20) -> (abi.Address20, abi.Address20, bool) {
+    let a_u = a.to_u256()
+    let b_u = b.to_u256()
+    if a_u.lt(b_u) {
+        (a, b, false)
+    } else {
+        (b, a, a_u.gt(b_u))
+    }
+}
+
+/// Decodes and handles a matched EVM log, appending all `DaoOp`s in exact execution order to `ops`.
+pub fn decode_and_handle_into(
+    proc: EvmProcessor,
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+    mut ops: Vec<pkg_types.DaoOp>,
+) fails { pkg_types.IndexerError } {
+    match proc.kind {
+        .V2CoreSwap => {
+            let sw = parse_swap_event_v2(log.data)?
+            ops.push(pkg_types.DaoOp.Swapped { key, data: sw })
+        }
+        .V3CoreSwap => {
+            let sw = parse_swap_event_v3(log.data)?
+            ops.push(pkg_types.DaoOp.Swapped { key, data: sw })
+        }
+        .V2CorePoolInitialized { mev_capture_address } => {
+            check_topic0(log.topics, topic0_of(SIG_POOL_INITIALIZED), "V2.PoolInitialized")?
+            require_topics_len(log.topics, 1u64, "V2.PoolInitialized")?
+            require_data_len(log.data, 192u64, "V2.PoolInitialized")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let token0 = decode_abi_address(read_word_32(log.data, 32u64)?, "PoolInitialized.token0")?
+            let token1 = decode_abi_address(read_word_32(log.data, 64u64)?, "PoolInitialized.token1")?
+            let config_word = read_word_32(log.data, 96u64)?
+            let tick = decode_abi_i32(read_word_32(log.data, 128u64)?, "PoolInitialized.tick")?
+            let sqrt_ratio_compact = decode_abi_u96(read_word_32(log.data, 160u64)?, "PoolInitialized.sqrtRatio")?
+            let pk = parse_pool_key_config_v2(config_word)
+            let pool_key = normalize_v2_pool_key(
+                token0,
+                token1,
+                pk.fee,
+                pk.tick_spacing,
+                pk.extension,
+                uint.U256.from_be_bytes(config_word),
+            )
+            ops.push(pkg_types.DaoOp.PoolInitialized {
+                key,
+                data: pkg_types.PoolInitializedInsert {
+                    pool_id,
+                    pool_key,
+                    tick,
+                    sqrt_ratio: float_sqrt_ratio_to_fixed(sqrt_ratio_compact),
+                    fee_denominator: EVM_POOL_FEE_DENOMINATOR,
+                },
+            })
+            if pk.extension == mev_capture_address {
+                ops.push(pkg_types.DaoOp.MEVCapturePoolKey {
+                    core_address: key.emitter,
+                    pool_id,
+                })
+            }
+        }
+        .V3CorePoolInitialized { mev_capture_address, mev_capture_v21_address, zero_seed_launch_addresses } => {
+            check_topic0(log.topics, topic0_of(SIG_POOL_INITIALIZED), "V3.PoolInitialized")?
+            require_topics_len(log.topics, 1u64, "V3.PoolInitialized")?
+            require_data_len(log.data, 192u64, "V3.PoolInitialized")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let token0 = decode_abi_address(read_word_32(log.data, 32u64)?, "V3.PoolInitialized.token0")?
+            let token1 = decode_abi_address(read_word_32(log.data, 64u64)?, "V3.PoolInitialized.token1")?
+            let config_word = read_word_32(log.data, 96u64)?
+            let tick = decode_abi_i32(read_word_32(log.data, 128u64)?, "V3.PoolInitialized.tick")?
+            let sqrt_ratio_compact = decode_abi_u96(read_word_32(log.data, 160u64)?, "V3.PoolInitialized.sqrtRatio")?
+            let cfg_u256 = uint.U256.from_be_bytes(config_word)
+            let parsed_cfg = parse_v3_pool_key_config(config_word)
+            let ext_addr: abi.Address20 = abi.Address20.ZERO
+            let pool_key: pkg_types.PoolKeyInsert = match parsed_cfg {
+                .Concentrated { fee, tick_spacing, extension } => {
+                    ext_addr = extension
+                    pkg_types.PoolKeyInsert {
+                        token0: address_to_u256(token0),
+                        token1: address_to_u256(token1),
+                        fee: uint.U256.from_u64(fee),
+                        tick_spacing: .Some(tick_spacing.to_i32()),
+                        extension: address_to_u256(extension),
+                        pool_config: .Some(cfg_u256),
+                        pool_config_type: .Concentrated,
+                        stableswap_center_tick: .None,
+                        stableswap_amplification: .None,
+                    }
+                }
+                .Stableswap { fee, center_tick, amplification_factor, extension } => {
+                    ext_addr = extension
+                    pkg_types.PoolKeyInsert {
+                        token0: address_to_u256(token0),
+                        token1: address_to_u256(token1),
+                        fee: uint.U256.from_u64(fee),
+                        tick_spacing: .None,
+                        extension: address_to_u256(extension),
+                        pool_config: .Some(cfg_u256),
+                        pool_config_type: .Stableswap,
+                        stableswap_center_tick: .Some(center_tick),
+                        stableswap_amplification: .Some(amplification_factor.to_i16()),
+                    }
+                }
+            }
+            ops.push(pkg_types.DaoOp.PoolInitialized {
+                key,
+                data: pkg_types.PoolInitializedInsert {
+                    pool_id,
+                    pool_key,
+                    tick,
+                    sqrt_ratio: float_sqrt_ratio_to_fixed(sqrt_ratio_compact),
+                    fee_denominator: EVM_POOL_FEE_DENOMINATOR,
+                },
+            })
+            if ext_addr == mev_capture_address {
+                ops.push(pkg_types.DaoOp.MEVCapturePoolKey {
+                    core_address: key.emitter,
+                    pool_id,
+                })
+            } else {
+                for zi in 0u64..zero_seed_launch_addresses.len() {
+                    if zero_seed_launch_addresses[zi] == ext_addr {
+                        ops.push(pkg_types.DaoOp.ZeroSeedLaunchPoolKey {
+                            core_address: key.emitter,
+                            pool_id,
+                        })
+                        break
+                    }
+                }
+            }
+            if mev_capture_v21_address is .Some(v21) {
+                if ext_addr == v21 {
+                    ops.push(pkg_types.DaoOp.MEVCaptureV21Pool {
+                        key,
+                        extension: address_to_u256(v21),
+                        pool_id,
+                    })
+                }
+            }
+        }
+        .V2CorePositionUpdated => {
+            check_topic0(log.topics, topic0_of(SIG_V2_POSITION_UPDATED), "V2.PositionUpdated")?
+            require_topics_len(log.topics, 1u64, "V2.PositionUpdated")?
+            require_data_len(log.data, 256u64, "V2.PositionUpdated")?
+            let locker = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "V2.PositionUpdated.locker")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            let salt = decode_abi_u256(read_word_32(log.data, 64u64)?)
+            let lower = decode_abi_i32(read_word_32(log.data, 96u64)?, "V2.PositionUpdated.lower")?
+            let upper = decode_abi_i32(read_word_32(log.data, 128u64)?, "V2.PositionUpdated.upper")?
+            let liquidity_delta = decode_abi_i128(read_word_32(log.data, 160u64)?, "V2.PositionUpdated.liquidityDelta")?
+            let delta0 = decode_abi_i128(read_word_32(log.data, 192u64)?, "V2.PositionUpdated.delta0")?
+            let delta1 = decode_abi_i128(read_word_32(log.data, 224u64)?, "V2.PositionUpdated.delta1")?
+            ops.push(pkg_types.DaoOp.PositionUpdatedWithSyntheticProtocolFeesPaid {
+                key,
+                data: pkg_types.PositionUpdatedInsert {
+                    locker,
+                    pool_id,
+                    params: pkg_types.PositionUpdateParams {
+                        salt,
+                        bounds: pkg_types.BoundsDescriptor { lower, upper },
+                        liquidity_delta,
+                    },
+                    delta0,
+                    delta1,
+                },
+            })
+        }
+        .V3CorePositionUpdated { positions_configs } => {
+            check_topic0(log.topics, topic0_of(SIG_V3_POSITION_UPDATED), "V3.PositionUpdated")?
+            require_topics_len(log.topics, 1u64, "V3.PositionUpdated")?
+            require_data_len(log.data, 192u64, "V3.PositionUpdated")?
+            let locker = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "V3.PositionUpdated.locker")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            let pos_id_word = read_word_32(log.data, 64u64)?
+            let liquidity_delta = decode_abi_i128(read_word_32(log.data, 96u64)?, "V3.PositionUpdated.liquidityDelta")?
+            let balance_update_word = read_word_32(log.data, 128u64)?
+            let _state_after = read_word_32(log.data, 160u64)?
+            let params = parse_position_id(pos_id_word)
+            let (delta0, delta1) = parse_pool_balance_update(balance_update_word)
+            ops.push(pkg_types.DaoOp.PositionUpdated {
+                key,
+                data: pkg_types.PositionUpdatedInsert {
+                    locker,
+                    pool_id,
+                    params: pkg_types.PositionUpdateParams {
+                        salt: params.salt,
+                        bounds: pkg_types.BoundsDescriptor { lower: params.lower, upper: params.upper },
+                        liquidity_delta,
+                    },
+                    delta0,
+                    delta1,
+                },
+            })
+            if find_positions_config(positions_configs, locker) is .Some(pcfg) {
+                if !pcfg.withdrawal_protocol_fee_divisor.is_zero() && (delta0.is_negative() || delta1.is_negative()) {
+                    let amount0 = if delta0.is_negative() {
+                        abi.I256.from_twos(delta0.unsigned_abs())
+                    } else {
+                        abi.I256.ZERO
+                    }
+                    let amount1 = if delta1.is_negative() {
+                        abi.I256.from_twos(delta1.unsigned_abs())
+                    } else {
+                        abi.I256.ZERO
+                    }
+                    ops.push(pkg_types.DaoOp.PositionWithdrawalFeesWithheld {
+                        key,
+                        data: pkg_types.PositionWithdrawalFeesWithheldInsert {
+                            pool_id,
+                            locker,
+                            salt: params.salt,
+                            bounds: pkg_types.BoundsDescriptor { lower: params.lower, upper: params.upper },
+                            amount0,
+                            amount1,
+                            withdrawal_protocol_fee_divisor: pcfg.withdrawal_protocol_fee_divisor,
+                        },
+                    })
+                }
+            }
+        }
+        .V2CorePositionFeesCollected => {
+            check_topic0(log.topics, topic0_of(SIG_V2_POSITION_FEES_COLLECTED), "V2.PositionFeesCollected")?
+            require_topics_len(log.topics, 1u64, "V2.PositionFeesCollected")?
+            require_data_len(log.data, 224u64, "V2.PositionFeesCollected")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let salt = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            let owner = decode_abi_address_u256(read_word_32(log.data, 64u64)?, "V2.PositionFeesCollected.owner")?
+            let lower = decode_abi_i32(read_word_32(log.data, 96u64)?, "V2.PositionFeesCollected.lower")?
+            let upper = decode_abi_i32(read_word_32(log.data, 128u64)?, "V2.PositionFeesCollected.upper")?
+            let amount0 = abi.I256.from_twos(decode_abi_u128(read_word_32(log.data, 160u64)?, "V2.PositionFeesCollected.amount0")?)
+            let amount1 = abi.I256.from_twos(decode_abi_u128(read_word_32(log.data, 192u64)?, "V2.PositionFeesCollected.amount1")?)
+            ops.push(pkg_types.DaoOp.PositionFeesCollected {
+                key,
+                data: pkg_types.PositionFeesCollectedInsert {
+                    pool_id,
+                    position_key: pkg_types.PositionKeyDescriptor {
+                        owner,
+                        salt,
+                        bounds: pkg_types.BoundsDescriptor { lower, upper },
+                    },
+                    amount0,
+                    amount1,
+                },
+            })
+        }
+        .V3CorePositionFeesCollected { positions_configs } => {
+            check_topic0(log.topics, topic0_of(SIG_V3_POSITION_FEES_COLLECTED), "V3.PositionFeesCollected")?
+            require_topics_len(log.topics, 1u64, "V3.PositionFeesCollected")?
+            require_data_len(log.data, 160u64, "V3.PositionFeesCollected")?
+            let locker = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "V3.PositionFeesCollected.locker")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            let pos_id_word = read_word_32(log.data, 64u64)?
+            let amount0_u = decode_abi_u128(read_word_32(log.data, 96u64)?, "V3.PositionFeesCollected.amount0")?
+            let amount1_u = decode_abi_u128(read_word_32(log.data, 128u64)?, "V3.PositionFeesCollected.amount1")?
+            let params = parse_position_id(pos_id_word)
+            ops.push(pkg_types.DaoOp.PositionFeesCollected {
+                key,
+                data: pkg_types.PositionFeesCollectedInsert {
+                    pool_id,
+                    position_key: pkg_types.PositionKeyDescriptor {
+                        owner: locker,
+                        salt: params.salt,
+                        bounds: pkg_types.BoundsDescriptor { lower: params.lower, upper: params.upper },
+                    },
+                    amount0: abi.I256.from_twos(amount0_u),
+                    amount1: abi.I256.from_twos(amount1_u),
+                },
+            })
+            if find_positions_config(positions_configs, locker) is .Some(pcfg) {
+                if !pcfg.swap_protocol_fee.is_zero() {
+                    let fee0 = compute_fee_default(amount0_u, pcfg.swap_protocol_fee)?
+                    let fee1 = compute_fee_default(amount1_u, pcfg.swap_protocol_fee)?
+                    if !fee0.is_zero() || !fee1.is_zero() {
+                        ops.push(pkg_types.DaoOp.PositionFeesWithheld {
+                            key,
+                            data: pkg_types.PositionFeesWithheldInsert {
+                                pool_id,
+                                locker,
+                                salt: params.salt,
+                                bounds: pkg_types.BoundsDescriptor { lower: params.lower, upper: params.upper },
+                                amount0: abi.I256.from_twos(fee0),
+                                amount1: abi.I256.from_twos(fee1),
+                            },
+                        })
+                    }
+                }
+            }
+        }
+        .V2CoreProtocolFeesWithdrawn => {
+            check_topic0(log.topics, topic0_of(SIG_PROTOCOL_FEES_WITHDRAWN), "ProtocolFeesWithdrawn")?
+            require_topics_len(log.topics, 1u64, "ProtocolFeesWithdrawn")?
+            require_data_len(log.data, 96u64, "ProtocolFeesWithdrawn")?
+            let recipient = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "ProtocolFeesWithdrawn.recipient")?
+            let token = decode_abi_address_u256(read_word_32(log.data, 32u64)?, "ProtocolFeesWithdrawn.token")?
+            let amount = decode_abi_u256(read_word_32(log.data, 64u64)?)
+            ops.push(pkg_types.DaoOp.ProtocolFeesWithdrawn {
+                key,
+                data: pkg_types.ProtocolFeesWithdrawnInsert { recipient, token, amount },
+            })
+        }
+        .V2CoreFeesAccumulated => {
+            check_topic0(log.topics, topic0_of(SIG_FEES_ACCUMULATED), "FeesAccumulated")?
+            require_topics_len(log.topics, 1u64, "FeesAccumulated")?
+            require_data_len(log.data, 96u64, "FeesAccumulated")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let amount0 = decode_abi_u128(read_word_32(log.data, 32u64)?, "FeesAccumulated.amount0")?
+            let amount1 = decode_abi_u128(read_word_32(log.data, 64u64)?, "FeesAccumulated.amount1")?
+            ops.push(pkg_types.DaoOp.FeesAccumulated {
+                key,
+                data: pkg_types.FeesAccumulatedInsert { pool_id, amount0, amount1 },
+            })
+        }
+        .V2CoreExtensionRegistered => {
+            check_topic0(log.topics, topic0_of(SIG_EXTENSION_REGISTERED), "ExtensionRegistered")?
+            require_topics_len(log.topics, 1u64, "ExtensionRegistered")?
+            require_data_len(log.data, 32u64, "ExtensionRegistered")?
+            let extension = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "ExtensionRegistered.extension")?
+            ops.push(pkg_types.DaoOp.ExtensionRegistered {
+                key,
+                data: pkg_types.ExtensionRegisteredInsert { extension },
+            })
+        }
+        .Erc721Transfer => {
+            ops.push(decode_erc721_transfer(key, log)?)
+        }
+        .OracleSnapshot => {
+            let ev = parse_oracle_event(log.data)?
+            ops.push(pkg_types.DaoOp.OracleSnapshot {
+                key,
+                data: pkg_types.OracleSnapshotInsert {
+                    token0: uint.U256.ZERO,
+                    token1: address_to_u256(ev.token),
+                    timestamp: ev.timestamp,
+                    seconds_per_liquidity_cumulative: .Some(ev.seconds_per_liquidity_cumulative),
+                    tick_cumulative: ev.tick_cumulative,
+                },
+            })
+        }
+        .TwammVirtualOrdersExecuted { core_address } => {
+            let ev = parse_twamm_virtual_orders_executed(log.data)?
+            ops.push(pkg_types.DaoOp.TwammVirtualOrdersExecuted {
+                key,
+                data: pkg_types.TwammVirtualOrdersExecutedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id: ev.pool_id,
+                    sale_rate_token0: ev.sale_rate_token0,
+                    sale_rate_token1: ev.sale_rate_token1,
+                },
+            })
+        }
+        .V2TwammOrderUpdated { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_V2_ORDER_UPDATED), "V2.OrderUpdated")?
+            require_topics_len(log.topics, 1u64, "V2.OrderUpdated")?
+            require_data_len(log.data, 256u64, "V2.OrderUpdated")?
+            let owner = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "V2.OrderUpdated.owner")?
+            let salt = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            let sell_token = decode_abi_address(read_word_32(log.data, 64u64)?, "V2.OrderUpdated.sellToken")?
+            let buy_token = decode_abi_address(read_word_32(log.data, 96u64)?, "V2.OrderUpdated.buyToken")?
+            let fee = decode_abi_u64(read_word_32(log.data, 128u64)?, "V2.OrderUpdated.fee")?
+            let start_time = u256_to_u64_strict(decode_abi_u256(read_word_32(log.data, 160u64)?), "V2.OrderUpdated.startTime")?
+            let end_time = u256_to_u64_strict(decode_abi_u256(read_word_32(log.data, 192u64)?), "V2.OrderUpdated.endTime")?
+            let sale_rate_delta = decode_abi_i112(read_word_32(log.data, 224u64)?, "V2.OrderUpdated.saleRateDelta")?
+            let (token0, token1, is_selling_token1) = sort_token_pair(sell_token, buy_token)
+            let emitter_addr = abi.Address20.from_u256(key.emitter) ?? abi.Address20.ZERO
+            let pool_id = to_pool_id(token0, token1, to_pool_config_v2(fee, 0u32, emitter_addr))
+            ops.push(pkg_types.DaoOp.TwammOrderUpdated {
+                key,
+                data: pkg_types.TwammOrderUpdatedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    order_key: pkg_types.TwammOrderKeyInsert {
+                        sell_token: address_to_u256(sell_token),
+                        buy_token: address_to_u256(buy_token),
+                        fee: uint.U256.from_u64(fee),
+                        start_time_sec: start_time,
+                        end_time_sec: end_time,
+                    },
+                    sale_rate_delta,
+                    owner,
+                    salt,
+                    is_selling_token1,
+                },
+            })
+        }
+        .V2TwammOrderProceedsWithdrawn { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_V2_ORDER_PROCEEDS_WITHDRAWN), "V2.OrderProceedsWithdrawn")?
+            require_topics_len(log.topics, 1u64, "V2.OrderProceedsWithdrawn")?
+            require_data_len(log.data, 256u64, "V2.OrderProceedsWithdrawn")?
+            let owner = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "V2.OrderProceedsWithdrawn.owner")?
+            let salt = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            let sell_token = decode_abi_address(read_word_32(log.data, 64u64)?, "V2.OrderProceedsWithdrawn.sellToken")?
+            let buy_token = decode_abi_address(read_word_32(log.data, 96u64)?, "V2.OrderProceedsWithdrawn.buyToken")?
+            let fee = decode_abi_u64(read_word_32(log.data, 128u64)?, "V2.OrderProceedsWithdrawn.fee")?
+            let start_time = u256_to_u64_strict(decode_abi_u256(read_word_32(log.data, 160u64)?), "V2.OrderProceedsWithdrawn.startTime")?
+            let end_time = u256_to_u64_strict(decode_abi_u256(read_word_32(log.data, 192u64)?), "V2.OrderProceedsWithdrawn.endTime")?
+            let amount = decode_abi_u128(read_word_32(log.data, 224u64)?, "V2.OrderProceedsWithdrawn.amount")?
+            let (token0, token1, is_selling_token1) = sort_token_pair(sell_token, buy_token)
+            let emitter_addr = abi.Address20.from_u256(key.emitter) ?? abi.Address20.ZERO
+            let pool_id = to_pool_id(token0, token1, to_pool_config_v2(fee, 0u32, emitter_addr))
+            ops.push(pkg_types.DaoOp.TwammOrderProceedsWithdrawn {
+                key,
+                data: pkg_types.TwammOrderProceedsWithdrawnInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    order_key: pkg_types.TwammOrderKeyInsert {
+                        sell_token: address_to_u256(sell_token),
+                        buy_token: address_to_u256(buy_token),
+                        fee: uint.U256.from_u64(fee),
+                        start_time_sec: start_time,
+                        end_time_sec: end_time,
+                    },
+                    amount,
+                    owner,
+                    salt,
+                    is_selling_token1,
+                },
+            })
+        }
+        .V3TwammOrderUpdated { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_V3_ORDER_UPDATED), "V3.OrderUpdated")?
+            require_topics_len(log.topics, 1u64, "V3.OrderUpdated")?
+            require_data_len(log.data, 192u64, "V3.OrderUpdated")?
+            let owner = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "V3.OrderUpdated.owner")?
+            let salt = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            let token0 = decode_abi_address(read_word_32(log.data, 64u64)?, "V3.OrderUpdated.token0")?
+            let token1 = decode_abi_address(read_word_32(log.data, 96u64)?, "V3.OrderUpdated.token1")?
+            let order_cfg = parse_order_config(read_word_32(log.data, 128u64)?)
+            let sale_rate_delta = decode_abi_i112(read_word_32(log.data, 160u64)?, "V3.OrderUpdated.saleRateDelta")?
+            let (buy_token, sell_token) = if order_cfg.is_token1 { (token0, token1) } else { (token1, token0) }
+            let emitter_addr = abi.Address20.from_u256(key.emitter) ?? abi.Address20.ZERO
+            let pool_id = to_pool_id(token0, token1, to_pool_config_v2(order_cfg.fee, 0u32, emitter_addr))
+            ops.push(pkg_types.DaoOp.TwammOrderUpdated {
+                key,
+                data: pkg_types.TwammOrderUpdatedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    order_key: pkg_types.TwammOrderKeyInsert {
+                        sell_token: address_to_u256(sell_token),
+                        buy_token: address_to_u256(buy_token),
+                        fee: uint.U256.from_u64(order_cfg.fee),
+                        start_time_sec: order_cfg.start_time,
+                        end_time_sec: order_cfg.end_time,
+                    },
+                    sale_rate_delta,
+                    owner,
+                    salt,
+                    is_selling_token1: order_cfg.is_token1,
+                },
+            })
+        }
+        .V3TwammOrderProceedsWithdrawn { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_V3_ORDER_PROCEEDS_WITHDRAWN), "V3.OrderProceedsWithdrawn")?
+            require_topics_len(log.topics, 1u64, "V3.OrderProceedsWithdrawn")?
+            require_data_len(log.data, 192u64, "V3.OrderProceedsWithdrawn")?
+            let owner = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "V3.OrderProceedsWithdrawn.owner")?
+            let salt = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            let token0 = decode_abi_address(read_word_32(log.data, 64u64)?, "V3.OrderProceedsWithdrawn.token0")?
+            let token1 = decode_abi_address(read_word_32(log.data, 96u64)?, "V3.OrderProceedsWithdrawn.token1")?
+            let order_cfg = parse_order_config(read_word_32(log.data, 128u64)?)
+            let amount = decode_abi_u128(read_word_32(log.data, 160u64)?, "V3.OrderProceedsWithdrawn.amount")?
+            let (buy_token, sell_token) = if order_cfg.is_token1 { (token0, token1) } else { (token1, token0) }
+            let emitter_addr = abi.Address20.from_u256(key.emitter) ?? abi.Address20.ZERO
+            let pool_id = to_pool_id(token0, token1, to_pool_config_v2(order_cfg.fee, 0u32, emitter_addr))
+            ops.push(pkg_types.DaoOp.TwammOrderProceedsWithdrawn {
+                key,
+                data: pkg_types.TwammOrderProceedsWithdrawnInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    order_key: pkg_types.TwammOrderKeyInsert {
+                        sell_token: address_to_u256(sell_token),
+                        buy_token: address_to_u256(buy_token),
+                        fee: uint.U256.from_u64(order_cfg.fee),
+                        start_time_sec: order_cfg.start_time,
+                        end_time_sec: order_cfg.end_time,
+                    },
+                    amount,
+                    owner,
+                    salt,
+                    is_selling_token1: order_cfg.is_token1,
+                },
+            })
+        }
+        .IncentivesFunded => {
+            check_topic0(log.topics, topic0_of(SIG_INCENTIVES_FUNDED), "Incentives.Funded")?
+            require_topics_len(log.topics, 1u64, "Incentives.Funded")?
+            require_data_len(log.data, 128u64, "Incentives.Funded")?
+            let owner = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "Funded.owner")?
+            let token = decode_abi_address_u256(read_word_32(log.data, 32u64)?, "Funded.token")?
+            let root = decode_abi_u256(read_word_32(log.data, 64u64)?)
+            let amount_next = decode_abi_u128(read_word_32(log.data, 96u64)?, "Funded.amountNext")?
+            ops.push(pkg_types.DaoOp.IncentivesFunded {
+                key,
+                data: pkg_types.IncentivesFundedInsert {
+                    key: pkg_types.IncentivesKeyDescriptor { owner, token, root },
+                    amount_next,
+                },
+            })
+        }
+        .IncentivesRefunded => {
+            check_topic0(log.topics, topic0_of(SIG_INCENTIVES_REFUNDED), "Incentives.Refunded")?
+            require_topics_len(log.topics, 1u64, "Incentives.Refunded")?
+            require_data_len(log.data, 128u64, "Incentives.Refunded")?
+            let owner = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "Refunded.owner")?
+            let token = decode_abi_address_u256(read_word_32(log.data, 32u64)?, "Refunded.token")?
+            let root = decode_abi_u256(read_word_32(log.data, 64u64)?)
+            let refund_amount = decode_abi_u128(read_word_32(log.data, 96u64)?, "Refunded.refundAmount")?
+            ops.push(pkg_types.DaoOp.IncentivesRefunded {
+                key,
+                data: pkg_types.IncentivesRefundedInsert {
+                    key: pkg_types.IncentivesKeyDescriptor { owner, token, root },
+                    refund_amount,
+                },
+            })
+        }
+        .TokenWrapperDeployed => {
+            check_topic0(log.topics, topic0_of(SIG_TOKEN_WRAPPER_DEPLOYED), "TokenWrapperDeployed")?
+            require_topics_len(log.topics, 1u64, "TokenWrapperDeployed")?
+            require_data_len(log.data, 96u64, "TokenWrapperDeployed")?
+            let underlying_token = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "TokenWrapperDeployed.underlyingToken")?
+            let unlock_time = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            let token_wrapper = decode_abi_address_u256(read_word_32(log.data, 64u64)?, "TokenWrapperDeployed.tokenWrapper")?
+            ops.push(pkg_types.DaoOp.TokenWrapperDeployed {
+                key,
+                data: pkg_types.TokenWrapperDeployedInsert {
+                    token_wrapper,
+                    underlying_token,
+                    unlock_time,
+                },
+            })
+        }
+        .V3BoostedFeesDonated { core_address } => {
+            let ev = parse_twamm_virtual_orders_executed(log.data)?
+            ops.push(pkg_types.DaoOp.BoostedFeesDonated {
+                key,
+                data: pkg_types.BoostedFeesDonatedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id: ev.pool_id,
+                    donate_rate0: ev.sale_rate_token0,
+                    donate_rate1: ev.sale_rate_token1,
+                },
+            })
+        }
+        .V3BoostedFeesPoolBoosted { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_POOL_BOOSTED), "PoolBoosted")?
+            require_topics_len(log.topics, 1u64, "PoolBoosted")?
+            require_data_len(log.data, 160u64, "PoolBoosted")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let start_time_sec = decode_abi_u64(read_word_32(log.data, 32u64)?, "PoolBoosted.startTime")?
+            let end_time_sec = decode_abi_u64(read_word_32(log.data, 64u64)?, "PoolBoosted.endTime")?
+            let rate0 = decode_abi_u112(read_word_32(log.data, 96u64)?, "PoolBoosted.rate0")?
+            let rate1 = decode_abi_u112(read_word_32(log.data, 128u64)?, "PoolBoosted.rate1")?
+            ops.push(pkg_types.DaoOp.BoostedFeesPoolBoosted {
+                key,
+                data: pkg_types.BoostedFeesPoolBoostedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    start_time_sec,
+                    end_time_sec,
+                    rate0,
+                    rate1,
+                },
+            })
+        }
+        .V3AuctionCompleted => {
+            check_topic0(log.topics, topic0_of(SIG_AUCTION_COMPLETED), "AuctionCompleted")?
+            require_topics_len(log.topics, 1u64, "AuctionCompleted")?
+            require_data_len(log.data, 192u64, "AuctionCompleted")?
+            let token_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let auction_key = decode_auction_key(log.data, 32u64, "AuctionCompleted.auctionKey")?
+            let creator_amount = decode_abi_u128(read_word_32(log.data, 128u64)?, "AuctionCompleted.creatorAmount")?
+            let boost_amount = decode_abi_u128(read_word_32(log.data, 160u64)?, "AuctionCompleted.boostAmount")?
+            ops.push(pkg_types.DaoOp.AuctionCompleted {
+                key,
+                data: pkg_types.AuctionCompletedInsert {
+                    token_id,
+                    auction_key,
+                    creator_amount,
+                    boost_amount,
+                },
+            })
+        }
+        .V3AuctionFundsAdded => {
+            check_topic0(log.topics, topic0_of(SIG_AUCTION_FUNDS_ADDED), "AuctionFundsAdded")?
+            require_topics_len(log.topics, 1u64, "AuctionFundsAdded")?
+            require_data_len(log.data, 160u64, "AuctionFundsAdded")?
+            let token_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let auction_key = decode_auction_key(log.data, 32u64, "AuctionFundsAdded.auctionKey")?
+            let sale_rate = decode_abi_u112(read_word_32(log.data, 128u64)?, "AuctionFundsAdded.saleRate")?
+            ops.push(pkg_types.DaoOp.AuctionFundsAdded {
+                key,
+                data: pkg_types.AuctionFundsAddedInsert { token_id, auction_key, sale_rate },
+            })
+        }
+        .V3AuctionBoostStarted => {
+            check_topic0(log.topics, topic0_of(SIG_BOOST_STARTED), "BoostStarted")?
+            require_topics_len(log.topics, 1u64, "BoostStarted")?
+            require_data_len(log.data, 160u64, "BoostStarted")?
+            let auction_key = decode_auction_key(log.data, 0u64, "BoostStarted.auctionKey")?
+            let boost_rate = decode_abi_u112(read_word_32(log.data, 96u64)?, "BoostStarted.boostRate")?
+            let boost_end_time_sec = decode_abi_u64(read_word_32(log.data, 128u64)?, "BoostStarted.boostEndTime")?
+            ops.push(pkg_types.DaoOp.AuctionBoostStarted {
+                key,
+                data: pkg_types.AuctionBoostStartedInsert { auction_key, boost_rate, boost_end_time_sec },
+            })
+        }
+        .V3CreatorProceedsCollected => {
+            check_topic0(log.topics, topic0_of(SIG_CREATOR_PROCEEDS_COLLECTED), "CreatorProceedsCollected")?
+            require_topics_len(log.topics, 1u64, "CreatorProceedsCollected")?
+            require_data_len(log.data, 192u64, "CreatorProceedsCollected")?
+            let token_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let auction_key = decode_auction_key(log.data, 32u64, "CreatorProceedsCollected.auctionKey")?
+            let recipient = decode_abi_address_u256(read_word_32(log.data, 128u64)?, "CreatorProceedsCollected.recipient")?
+            let amount = decode_abi_u128(read_word_32(log.data, 160u64)?, "CreatorProceedsCollected.amount")?
+            ops.push(pkg_types.DaoOp.CreatorProceedsCollected {
+                key,
+                data: pkg_types.CreatorProceedsCollectedInsert { token_id, auction_key, recipient, amount },
+            })
+        }
+        .V3Ve33StakeChanged => {
+            check_topic0(log.topics, topic0_of(SIG_VE33_STAKE_CHANGED), "Ve33.StakeChanged")?
+            require_topics_len(log.topics, 1u64, "Ve33.StakeChanged")?
+            require_data_len(log.data, 96u64, "Ve33.StakeChanged")?
+            let owner = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "StakeChanged.owner")?
+            let stake = decode_stake_descriptor(read_word_32(log.data, 32u64)?)
+            let delta = decode_abi_i256(read_word_32(log.data, 64u64)?)
+            ops.push(pkg_types.DaoOp.Ve33StakeChanged {
+                key,
+                data: pkg_types.Ve33StakeChangedInsert { owner, stake, delta },
+            })
+        }
+        .V3Ve33VoteWeightApplied { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_VE33_VOTE_WEIGHT_APPLIED), "Ve33.VoteWeightApplied")?
+            require_topics_len(log.topics, 1u64, "Ve33.VoteWeightApplied")?
+            require_data_len(log.data, 192u64, "Ve33.VoteWeightApplied")?
+            let owner = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "VoteWeightApplied.owner")?
+            let stake = decode_stake_descriptor(read_word_32(log.data, 32u64)?)
+            let pool_id = decode_abi_u256(read_word_32(log.data, 64u64)?)
+            let weight = decode_abi_u128(read_word_32(log.data, 96u64)?, "VoteWeightApplied.weight")?
+            let voted_swap_fee = uint.U256.from_u64(decode_abi_u64(read_word_32(log.data, 128u64)?, "VoteWeightApplied.votedSwapFee")?)
+            let swap_fee = uint.U256.from_u64(decode_abi_u64(read_word_32(log.data, 160u64)?, "VoteWeightApplied.swapFee")?)
+            ops.push(pkg_types.DaoOp.Ve33VoteWeightApplied {
+                key,
+                data: pkg_types.Ve33VoteWeightAppliedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    owner,
+                    stake,
+                    weight,
+                    voted_swap_fee,
+                    swap_fee,
+                },
+            })
+        }
+        .V3Ve33PoolFeesAccounted { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_VE33_POOL_FEES_ACCOUNTED), "Ve33.PoolFeesAccounted")?
+            require_topics_len(log.topics, 1u64, "Ve33.PoolFeesAccounted")?
+            require_data_len(log.data, 96u64, "Ve33.PoolFeesAccounted")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let amount0 = decode_abi_u128(read_word_32(log.data, 32u64)?, "PoolFeesAccounted.amount0")?
+            let amount1 = decode_abi_u128(read_word_32(log.data, 64u64)?, "PoolFeesAccounted.amount1")?
+            ops.push(pkg_types.DaoOp.Ve33PoolFeesAccounted {
+                key,
+                data: pkg_types.Ve33PoolFeesAccountedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    amount0,
+                    amount1,
+                },
+            })
+        }
+        .V3Ve33PoolFeesClaimed { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_VE33_POOL_FEES_CLAIMED), "Ve33.PoolFeesClaimed")?
+            require_topics_len(log.topics, 1u64, "Ve33.PoolFeesClaimed")?
+            require_data_len(log.data, 160u64, "Ve33.PoolFeesClaimed")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let owner = decode_abi_address_u256(read_word_32(log.data, 32u64)?, "PoolFeesClaimed.owner")?
+            let stake = decode_stake_descriptor(read_word_32(log.data, 64u64)?)
+            let amount0 = decode_abi_u128(read_word_32(log.data, 96u64)?, "PoolFeesClaimed.amount0")?
+            let amount1 = decode_abi_u128(read_word_32(log.data, 128u64)?, "PoolFeesClaimed.amount1")?
+            ops.push(pkg_types.DaoOp.Ve33PoolFeesClaimed {
+                key,
+                data: pkg_types.Ve33PoolFeesClaimedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    owner,
+                    stake,
+                    amount0,
+                    amount1,
+                },
+            })
+        }
+        .V3Ve33EmissionsScheduled => {
+            check_topic0(log.topics, topic0_of(SIG_VE33_EMISSIONS_SCHEDULED), "Ve33.EmissionsScheduled")?
+            require_topics_len(log.topics, 1u64, "Ve33.EmissionsScheduled")?
+            require_data_len(log.data, 160u64, "Ve33.EmissionsScheduled")?
+            let funder = decode_abi_address_u256(read_word_32(log.data, 0u64)?, "EmissionsScheduled.funder")?
+            let start_time_sec = decode_abi_u64(read_word_32(log.data, 32u64)?, "EmissionsScheduled.startTime")?
+            let end_time_sec = decode_abi_u64(read_word_32(log.data, 64u64)?, "EmissionsScheduled.endTime")?
+            let reward_rate = decode_abi_u160(read_word_32(log.data, 96u64)?, "EmissionsScheduled.rewardRate")?
+            let amount = decode_abi_u128(read_word_32(log.data, 128u64)?, "EmissionsScheduled.amount")?
+            ops.push(pkg_types.DaoOp.Ve33EmissionsScheduled {
+                key,
+                data: pkg_types.Ve33EmissionsScheduledInsert {
+                    funder,
+                    start_time_sec,
+                    end_time_sec,
+                    reward_rate,
+                    amount,
+                },
+            })
+        }
+        .V3Ve33PoolEmissionsAccrued { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_VE33_POOL_EMISSIONS_ACCRUED), "Ve33.PoolEmissionsAccrued")?
+            require_topics_len(log.topics, 1u64, "Ve33.PoolEmissionsAccrued")?
+            require_data_len(log.data, 64u64, "Ve33.PoolEmissionsAccrued")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let amount = decode_abi_u256(read_word_32(log.data, 32u64)?)
+            ops.push(pkg_types.DaoOp.Ve33PoolEmissionsAccrued {
+                key,
+                data: pkg_types.Ve33PoolEmissionsAccruedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    amount,
+                },
+            })
+        }
+        .V3Ve33RewardsClaimed { core_address } => {
+            check_topic0(log.topics, topic0_of(SIG_VE33_REWARDS_CLAIMED), "Ve33.RewardsClaimed")?
+            require_topics_len(log.topics, 1u64, "Ve33.RewardsClaimed")?
+            require_data_len(log.data, 128u64, "Ve33.RewardsClaimed")?
+            let pool_id = decode_abi_u256(read_word_32(log.data, 0u64)?)
+            let owner = decode_abi_address_u256(read_word_32(log.data, 32u64)?, "RewardsClaimed.owner")?
+            let pos_id_word = read_word_32(log.data, 64u64)?
+            let position_id = uint.U256.from_be_bytes(pos_id_word)
+            let params = parse_position_id(pos_id_word)
+            let amount = decode_abi_u256(read_word_32(log.data, 96u64)?)
+            ops.push(pkg_types.DaoOp.Ve33RewardsClaimed {
+                key,
+                data: pkg_types.Ve33RewardsClaimedInsert {
+                    core_address: address_to_u256(core_address),
+                    pool_id,
+                    owner,
+                    position_id,
+                    salt: params.salt,
+                    bounds: pkg_types.BoundsDescriptor { lower: params.lower, upper: params.upper },
+                    amount,
+                },
+            })
+        }
+        .ExternalSlot { tag } => {
+            fail pkg_types.IndexerError.Config("ExternalSlot processor '${tag}' must be dispatched by extension worker")
+        }
+    }
+}
+
+/// Decodes and handles a matched EVM log, returning all `DaoOp`s in exact execution order.
+pub fn decode_and_handle(
+    proc: EvmProcessor,
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+) -> Vec<pkg_types.DaoOp> fails { pkg_types.IndexerError } {
+    let ops: Vec<pkg_types.DaoOp> = []
+    decode_and_handle_into(proc, key, log, mut ops)?
+    ops
+}
+
+// ---------------------------------------------------------------------------
+// V2 processor builder (`logProcessorsV2.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct LogProcessorConfigV2 {
+    pub mev_capture_address: abi.Address20
+    pub core_address: abi.Address20
+    pub positions_address: abi.Address20
+    pub oracle_address: abi.Address20
+    pub twamm_address: abi.Address20
+    pub orders_address: abi.Address20
+    pub incentives_address: abi.Address20
+    pub token_wrapper_factory_address: abi.Address20
+}
+
+pub fn create_log_processors_v2(cfg: LogProcessorConfigV2) -> Vec<EvmProcessor> {
+    let out: Vec<EvmProcessor> = []
+    // Core
+    out.push(make_topicless_proc(cfg.core_address, .V2CoreSwap))
+    out.push(make_topic0_proc(
+        cfg.core_address,
+        topic0_of(SIG_POOL_INITIALIZED),
+        .V2CorePoolInitialized { mev_capture_address: cfg.mev_capture_address },
+    ))
+    out.push(make_topic0_proc(cfg.core_address, topic0_of(SIG_V2_POSITION_UPDATED), .V2CorePositionUpdated))
+    out.push(make_topic0_proc(cfg.core_address, topic0_of(SIG_V2_POSITION_FEES_COLLECTED), .V2CorePositionFeesCollected))
+    out.push(make_topic0_proc(cfg.core_address, topic0_of(SIG_PROTOCOL_FEES_WITHDRAWN), .V2CoreProtocolFeesWithdrawn))
+    out.push(make_topic0_proc(cfg.core_address, topic0_of(SIG_FEES_ACCUMULATED), .V2CoreFeesAccumulated))
+    out.push(make_topic0_proc(cfg.core_address, topic0_of(SIG_EXTENSION_REGISTERED), .V2CoreExtensionRegistered))
+    // Positions
+    out.push(make_topic0_proc(cfg.positions_address, topic0_of(SIG_ERC721_TRANSFER), .Erc721Transfer))
+    // Oracle
+    out.push(make_topicless_proc(cfg.oracle_address, .OracleSnapshot))
+    // TWAMM
+    out.push(make_topicless_proc(cfg.twamm_address, .TwammVirtualOrdersExecuted { core_address: cfg.core_address }))
+    out.push(make_topic0_proc(cfg.twamm_address, topic0_of(SIG_V2_ORDER_UPDATED), .V2TwammOrderUpdated { core_address: cfg.core_address }))
+    out.push(make_topic0_proc(cfg.twamm_address, topic0_of(SIG_V2_ORDER_PROCEEDS_WITHDRAWN), .V2TwammOrderProceedsWithdrawn { core_address: cfg.core_address }))
+    // Orders
+    out.push(make_topic0_proc(cfg.orders_address, topic0_of(SIG_ERC721_TRANSFER), .Erc721Transfer))
+    // Incentives
+    out.push(make_topic0_proc(cfg.incentives_address, topic0_of(SIG_INCENTIVES_FUNDED), .IncentivesFunded))
+    out.push(make_topic0_proc(cfg.incentives_address, topic0_of(SIG_INCENTIVES_REFUNDED), .IncentivesRefunded))
+    // TokenWrapperFactory
+    out.push(make_topic0_proc(cfg.token_wrapper_factory_address, topic0_of(SIG_TOKEN_WRAPPER_DEPLOYED), .TokenWrapperDeployed))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// V3 processor builder (`logProcessorsV3.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct LogProcessorConfigV3 {
+    pub mev_capture_address: abi.Address20
+    pub mev_capture_v21_address: Option<abi.Address20>
+    pub boosted_fees_concentrated_address: abi.Address20
+    pub boosted_fees_stableswap_address: abi.Address20
+    pub core_address: abi.Address20
+    pub oracle_address: abi.Address20
+    pub twamm_addresses: Vec<abi.Address20>
+    pub orders_addresses: Vec<abi.Address20>
+    pub incentives_address: abi.Address20
+    pub token_wrapper_factory_address: abi.Address20
+    pub auctions_address: Option<abi.Address20>
+    pub ve33_address: Option<abi.Address20>
+    pub ve_token_address: Option<abi.Address20>
+    pub ve33_positions_address: Option<abi.Address20>
+    pub zero_seed_launch_addresses: Vec<abi.Address20>
+    pub positions_contracts: Vec<PositionsContractProtocolFeeConfig>
+    /// Extension hook slots appended in exact `logProcessorsV3.ts` order:
+    /// 1) `zeroSeedLaunch`, 2) `mevCaptureV21`, 3) `limitOrders`.
+    pub extra_zero_seed_launch_processors: Vec<EvmProcessor> = []
+    pub extra_mev_capture_v21_processors: Vec<EvmProcessor> = []
+    pub extra_limit_orders_processors: Vec<EvmProcessor> = []
+}
+
+priv fn push_boosted_fees_pair(
+    mut out: Vec<EvmProcessor>,
+    address: abi.Address20,
+    core_address: abi.Address20,
+) {
+    out.push(make_topicless_proc(address, .V3BoostedFeesDonated { core_address }))
+    out.push(make_topic0_proc(address, topic0_of(SIG_POOL_BOOSTED), .V3BoostedFeesPoolBoosted { core_address }))
+}
+
+priv fn clone_proc_kind(k: EvmProcessorKind) -> EvmProcessorKind {
+    match k {
+        .V2CoreSwap => .V2CoreSwap,
+        .V2CorePoolInitialized { mev_capture_address } => .V2CorePoolInitialized { mev_capture_address },
+        .V2CorePositionUpdated => .V2CorePositionUpdated,
+        .V2CorePositionFeesCollected => .V2CorePositionFeesCollected,
+        .V2CoreProtocolFeesWithdrawn => .V2CoreProtocolFeesWithdrawn,
+        .V2CoreFeesAccumulated => .V2CoreFeesAccumulated,
+        .V2CoreExtensionRegistered => .V2CoreExtensionRegistered,
+        .Erc721Transfer => .Erc721Transfer,
+        .OracleSnapshot => .OracleSnapshot,
+        .TwammVirtualOrdersExecuted { core_address } => .TwammVirtualOrdersExecuted { core_address },
+        .V2TwammOrderUpdated { core_address } => .V2TwammOrderUpdated { core_address },
+        .V2TwammOrderProceedsWithdrawn { core_address } => .V2TwammOrderProceedsWithdrawn { core_address },
+        .IncentivesFunded => .IncentivesFunded,
+        .IncentivesRefunded => .IncentivesRefunded,
+        .TokenWrapperDeployed => .TokenWrapperDeployed,
+        .V3CoreSwap => .V3CoreSwap,
+        .V3CorePoolInitialized { mev_capture_address, mev_capture_v21_address, zero_seed_launch_addresses } => {
+            .V3CorePoolInitialized {
+                mev_capture_address,
+                mev_capture_v21_address,
+                zero_seed_launch_addresses: clone_addr_vec(zero_seed_launch_addresses),
+            }
+        }
+        .V3CorePositionUpdated { positions_configs } => {
+            .V3CorePositionUpdated { positions_configs: clone_pos_cfg_vec(positions_configs) }
+        }
+        .V3CorePositionFeesCollected { positions_configs } => {
+            .V3CorePositionFeesCollected { positions_configs: clone_pos_cfg_vec(positions_configs) }
+        }
+        .V3BoostedFeesDonated { core_address } => .V3BoostedFeesDonated { core_address },
+        .V3BoostedFeesPoolBoosted { core_address } => .V3BoostedFeesPoolBoosted { core_address },
+        .V3AuctionCompleted => .V3AuctionCompleted,
+        .V3AuctionFundsAdded => .V3AuctionFundsAdded,
+        .V3AuctionBoostStarted => .V3AuctionBoostStarted,
+        .V3CreatorProceedsCollected => .V3CreatorProceedsCollected,
+        .V3TwammOrderUpdated { core_address } => .V3TwammOrderUpdated { core_address },
+        .V3TwammOrderProceedsWithdrawn { core_address } => .V3TwammOrderProceedsWithdrawn { core_address },
+        .V3Ve33StakeChanged => .V3Ve33StakeChanged,
+        .V3Ve33VoteWeightApplied { core_address } => .V3Ve33VoteWeightApplied { core_address },
+        .V3Ve33PoolFeesAccounted { core_address } => .V3Ve33PoolFeesAccounted { core_address },
+        .V3Ve33PoolFeesClaimed { core_address } => .V3Ve33PoolFeesClaimed { core_address },
+        .V3Ve33EmissionsScheduled => .V3Ve33EmissionsScheduled,
+        .V3Ve33PoolEmissionsAccrued { core_address } => .V3Ve33PoolEmissionsAccrued { core_address },
+        .V3Ve33RewardsClaimed { core_address } => .V3Ve33RewardsClaimed { core_address },
+        .ExternalSlot { tag } => .ExternalSlot { tag: tag.clone() },
+    }
+}
+
+priv fn push_cloned_procs(mut dst: Vec<EvmProcessor>, src: [EvmProcessor]) {
+    for i in 0u64..src.len() {
+        let p = src[i]
+        dst.push(EvmProcessor {
+            address: p.address,
+            discovered_by: p.discovered_by,
+            topics: clone_opt_u256_vec(p.topics),
+            strict: p.strict,
+            kind: clone_proc_kind(p.kind),
+        })
+    }
+}
+
+pub fn create_log_processors_v3(cfg: LogProcessorConfigV3) -> Vec<EvmProcessor> {
+    let out: Vec<EvmProcessor> = []
+    // Core
+    out.push(make_topicless_proc(cfg.core_address, .V3CoreSwap))
+    out.push(make_topic0_proc(
+        cfg.core_address,
+        topic0_of(SIG_POOL_INITIALIZED),
+        .V3CorePoolInitialized {
+            mev_capture_address: cfg.mev_capture_address,
+            mev_capture_v21_address: cfg.mev_capture_v21_address,
+            zero_seed_launch_addresses: clone_addr_vec(cfg.zero_seed_launch_addresses),
+        },
+    ))
+    out.push(make_topic0_proc(
+        cfg.core_address,
+        topic0_of(SIG_V3_POSITION_UPDATED),
+        .V3CorePositionUpdated { positions_configs: clone_pos_cfg_vec(cfg.positions_contracts) },
+    ))
+    out.push(make_topic0_proc(
+        cfg.core_address,
+        topic0_of(SIG_V3_POSITION_FEES_COLLECTED),
+        .V3CorePositionFeesCollected { positions_configs: clone_pos_cfg_vec(cfg.positions_contracts) },
+    ))
+    out.push(make_topic0_proc(cfg.core_address, topic0_of(SIG_FEES_ACCUMULATED), .V2CoreFeesAccumulated))
+    out.push(make_topic0_proc(cfg.core_address, topic0_of(SIG_EXTENSION_REGISTERED), .V2CoreExtensionRegistered))
+    // Oracle
+    out.push(make_topicless_proc(cfg.oracle_address, .OracleSnapshot))
+    // Incentives
+    out.push(make_topic0_proc(cfg.incentives_address, topic0_of(SIG_INCENTIVES_FUNDED), .IncentivesFunded))
+    out.push(make_topic0_proc(cfg.incentives_address, topic0_of(SIG_INCENTIVES_REFUNDED), .IncentivesRefunded))
+    // TokenWrapperFactory
+    out.push(make_topic0_proc(cfg.token_wrapper_factory_address, topic0_of(SIG_TOKEN_WRAPPER_DEPLOYED), .TokenWrapperDeployed))
+    // BoostedFeesConcentrated & BoostedFeesStableswap
+    push_boosted_fees_pair(mut out, cfg.boosted_fees_concentrated_address, cfg.core_address)
+    push_boosted_fees_pair(mut out, cfg.boosted_fees_stableswap_address, cfg.core_address)
+    // Auctions
+    if cfg.auctions_address is .Some(auctions_addr) {
+        out.push(make_topic0_proc(auctions_addr, topic0_of(SIG_ERC721_TRANSFER), .Erc721Transfer))
+        out.push(make_topic0_proc(auctions_addr, topic0_of(SIG_AUCTION_COMPLETED), .V3AuctionCompleted))
+        out.push(make_topic0_proc(auctions_addr, topic0_of(SIG_AUCTION_FUNDS_ADDED), .V3AuctionFundsAdded))
+        out.push(make_topic0_proc(auctions_addr, topic0_of(SIG_BOOST_STARTED), .V3AuctionBoostStarted))
+        out.push(make_topic0_proc(auctions_addr, topic0_of(SIG_CREATOR_PROCEEDS_COLLECTED), .V3CreatorProceedsCollected))
+    }
+    // Ve33
+    if cfg.ve33_address is .Some(ve33_addr) {
+        out.push(make_topic0_proc(ve33_addr, topic0_of(SIG_VE33_STAKE_CHANGED), .V3Ve33StakeChanged))
+        out.push(make_topic0_proc(ve33_addr, topic0_of(SIG_VE33_VOTE_WEIGHT_APPLIED), .V3Ve33VoteWeightApplied { core_address: cfg.core_address }))
+        out.push(make_topic0_proc(ve33_addr, topic0_of(SIG_VE33_POOL_FEES_ACCOUNTED), .V3Ve33PoolFeesAccounted { core_address: cfg.core_address }))
+        out.push(make_topic0_proc(ve33_addr, topic0_of(SIG_VE33_POOL_FEES_CLAIMED), .V3Ve33PoolFeesClaimed { core_address: cfg.core_address }))
+        out.push(make_topic0_proc(ve33_addr, topic0_of(SIG_VE33_EMISSIONS_SCHEDULED), .V3Ve33EmissionsScheduled))
+        out.push(make_topic0_proc(ve33_addr, topic0_of(SIG_VE33_POOL_EMISSIONS_ACCRUED), .V3Ve33PoolEmissionsAccrued { core_address: cfg.core_address }))
+        out.push(make_topic0_proc(ve33_addr, topic0_of(SIG_VE33_REWARDS_CLAIMED), .V3Ve33RewardsClaimed { core_address: cfg.core_address }))
+    }
+    // VeToken
+    if cfg.ve_token_address is .Some(ve_tok_addr) {
+        out.push(make_topic0_proc(ve_tok_addr, topic0_of(SIG_ERC721_TRANSFER), .Erc721Transfer))
+    }
+    // Ve33Positions
+    if cfg.ve33_positions_address is .Some(ve_pos_addr) {
+        out.push(make_topic0_proc(ve_pos_addr, topic0_of(SIG_ERC721_TRANSFER), .Erc721Transfer))
+    }
+    // TWAMM (deduped)
+    let twamm_unique = unique_addresses(cfg.twamm_addresses)
+    for i in 0u64..twamm_unique.len() {
+        let addr = twamm_unique[i]
+        out.push(make_topicless_proc(addr, .TwammVirtualOrdersExecuted { core_address: cfg.core_address }))
+        out.push(make_topic0_proc(addr, topic0_of(SIG_V3_ORDER_UPDATED), .V3TwammOrderUpdated { core_address: cfg.core_address }))
+        out.push(make_topic0_proc(addr, topic0_of(SIG_V3_ORDER_PROCEEDS_WITHDRAWN), .V3TwammOrderProceedsWithdrawn { core_address: cfg.core_address }))
+    }
+    // Orders (deduped)
+    let orders_unique = unique_addresses(cfg.orders_addresses)
+    for i in 0u64..orders_unique.len() {
+        out.push(make_topic0_proc(orders_unique[i], topic0_of(SIG_ERC721_TRANSFER), .Erc721Transfer))
+    }
+    // Positions (deduped, excluding `ve33_positions_address`)
+    let pos_unique = unique_positions_configs(cfg.positions_contracts)
+    for i in 0u64..pos_unique.len() {
+        let addr = pos_unique[i].address
+        if cfg.ve33_positions_address is .Some(ve_pos_addr) {
+            if addr == ve_pos_addr {
+                continue
+            }
+        }
+        out.push(make_topic0_proc(addr, topic0_of(SIG_ERC721_TRANSFER), .Erc721Transfer))
+    }
+    // Extension hooks in exact `logProcessorsV3.ts` order
+    push_cloned_procs(mut out, cfg.extra_zero_seed_launch_processors)
+    push_cloned_procs(mut out, cfg.extra_mev_capture_v21_processors)
+    push_cloned_procs(mut out, cfg.extra_limit_orders_processors)
+    out
+}
+
+/// Processes every log in `block` sequentially through its matched processors (1-indexed `filter_ids`).
+pub fn process_evm_block(
+    processors: [EvmProcessor],
+    block: pkg_types.StreamEvmBlock,
+) -> Vec<pkg_types.DaoOp> fails { pkg_types.IndexerError } {
+    let ops: Vec<pkg_types.DaoOp> = []
+    for li in 0u64..block.logs.len() {
+        let log = block.logs[li]
+        let key = pkg_types.EventKey {
+            block_number: block.header.number,
+            transaction_index: log.transaction_index,
+            event_index: log.log_index,
+            emitter: address_to_u256(log.address),
+            transaction_hash: log.transaction_hash,
+        }
+        for fi in 0u64..log.filter_ids.len() {
+            let fid = log.filter_ids[fi]
+            if fid == 0u32 || fid.to_u64() > processors.len() {
+                fail pkg_types.IndexerError.Validation("Invalid filter id ${fid}")
+            }
+            decode_and_handle_into(processors[fid.to_u64() - 1u64], key, log, mut ops)?
+        }
+    }
+    ops
+}

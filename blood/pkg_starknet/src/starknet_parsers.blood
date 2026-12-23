@@ -1,0 +1,1006 @@
+/// Starknet felt cursor parsers, Cairo ByteArray decoding, PoolKey SHA-256 hashing,
+/// `sn_keccak` selector hashing, and all Starknet Ekubo event structs.
+/// Mirrors `src/starknet/parse.ts`, `poolKeyHash.ts`, `core.ts`, `nft.ts`, `twamm.ts`,
+/// `staker.ts`, `governor.ts`, `tokenRegistry.ts`, `oracle.ts`, `limitOrders.ts`, and `spline.ts`.
+namespace pkg_starknet
+
+pub const SN_KECCAK_MASK: uint.U256 = uint.U256.from_limbs([
+    0xffffffffffffffffu64,
+    0xffffffffffffffffu64,
+    0xffffffffffffffffu64,
+    0x03ffffffffffffffu64,
+])
+
+pub const U128_MOD: uint.U256 = uint.U256.from_limbs([
+    0u64,
+    0u64,
+    1u64,
+    0u64,
+])
+
+pub const STARKNET_FEE_DENOMINATOR: uint.U256 = uint.U256.from_limbs([
+    0x0000000000000000u64,
+    0x0000000000000000u64,
+    0x0000000000000001u64,
+    0x0000000000000000u64,
+])
+
+pub const LIMIT_ORDER_TICK_SPACING: uint.U256 = uint.U256.from_u64(128u64)
+pub const MAX_TICK_SPACING: uint.U256 = uint.U256.from_u64(354_892u64)
+
+pub const PROTOCOL_FEES_SALT: uint.U256 = uint.U256.from_limbs([
+    0x434f4c5f46454553u64,
+    0x00000050524f544fu64,
+    0x0000000000000000u64,
+    0x0000000000000000u64,
+])
+
+/// Computes Starknet's `sn_keccak(name) = keccak256(utf8(name)) & ((1 << 250) - 1)`.
+pub fn sn_keccak(name: str) -> uint.U256 {
+    let bytes: [u8] = name
+    let digest: [u8; 32] = std.crypto.keccak256(bytes)
+    uint.U256.from_be_bytes(digest).bit_and(SN_KECCAK_MASK)
+}
+
+/// Fixed-width `0x` + 64 lowercase hex characters (`toHex(value, { size: 32 })`).
+pub fn canonical_felt(felt: uint.U256) -> str {
+    abi.format_fixed_hex_32(felt.to_be_bytes())
+}
+
+/// Parses a Starknet felt string (hex `0x...`/`0X...` or decimal) into `uint.U256`.
+pub fn parse_felt_str(raw: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    let t = pkg_types.trim_ws(raw)
+    if t.is_empty() {
+        fail pkg_types.IndexerError.Decode("Empty felt string")
+    }
+    try { uint.U256.parse(t)? } catch {
+        _e => fail pkg_types.IndexerError.Decode("Invalid felt value: ${t}"),
+    }
+}
+
+/// Canonicalizes a felt string to `0x` + 64 lowercase hex characters.
+pub fn canonical_felt_str(raw: str) -> str fails { pkg_types.IndexerError } {
+    canonical_felt(parse_felt_str(raw)?)
+}
+
+/// Compares two felt strings numerically.
+pub fn felt_str_equals(a: str, b: str) -> bool fails { pkg_types.IndexerError } {
+    parse_felt_str(a)? == parse_felt_str(b)?
+}
+
+/// Checked conversion of a signed `abi.I256` tick/bound to `i32`.
+pub fn i256_to_i32(v: abi.I256, label: str) -> i32 fails { pkg_types.IndexerError } {
+    let neg = v.is_negative()
+    let mag = v.unsigned_abs()
+    if mag.limbs[1u64] != 0u64 || mag.limbs[2u64] != 0u64 || mag.limbs[3u64] != 0u64 {
+        fail pkg_types.IndexerError.Decode("${label} out of i32 range: ${v.to_dec_str()}")
+    }
+    let m = mag.limbs[0u64]
+    if neg {
+        if m > 2_147_483_648u64 {
+            fail pkg_types.IndexerError.Decode("${label} underflows i32: ${v.to_dec_str()}")
+        }
+        if m == 2_147_483_648u64 {
+            return -2_147_483_648i32
+        }
+        -(m.to_i32())
+    } else {
+        if m > 2_147_483_647u64 {
+            fail pkg_types.IndexerError.Decode("${label} overflows i32: ${v.to_dec_str()}")
+        }
+        m.to_i32()
+    }
+}
+
+/// Checked conversion of `uint.U256` to `i32` (used for `tick_spacing` / `decimals`).
+pub fn u256_to_i32(v: uint.U256, label: str) -> i32 fails { pkg_types.IndexerError } {
+    if v.limbs[1u64] != 0u64 || v.limbs[2u64] != 0u64 || v.limbs[3u64] != 0u64 || v.limbs[0u64] > 2_147_483_647u64 {
+        fail pkg_types.IndexerError.Decode("${label} out of i32 range: ${std.text.show(v)}")
+    }
+    v.limbs[0u64].to_i32()
+}
+
+/// Checked conversion of `uint.U256` to `u64` (used for timestamps / `numElements`).
+pub fn u256_to_u64(v: uint.U256, label: str) -> u64 fails { pkg_types.IndexerError } {
+    if v.limbs[1u64] != 0u64 || v.limbs[2u64] != 0u64 || v.limbs[3u64] != 0u64 {
+        fail pkg_types.IndexerError.Decode("${label} out of u64 range: ${std.text.show(v)}")
+    }
+    v.limbs[0u64]
+}
+
+// ---------------------------------------------------------------------------
+// Primitive felt cursor parsers (`src/starknet/parse.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn need_felt(data: [uint.U256], idx: u64) -> uint.U256 fails { pkg_types.IndexerError } {
+    if idx >= data.len() {
+        fail pkg_types.IndexerError.Decode("Starknet event data truncated at offset ${idx} (len ${data.len()})")
+    }
+    data[idx]
+}
+
+pub fn parse_felt252(data: [uint.U256], starting_from: u64) -> (uint.U256, u64) fails { pkg_types.IndexerError } {
+    (need_felt(data, starting_from)?, starting_from + 1u64)
+}
+
+pub fn parse_address(data: [uint.U256], starting_from: u64) -> (uint.U256, u64) fails { pkg_types.IndexerError } {
+    parse_felt252(data, starting_from)?
+}
+
+pub fn parse_u128(data: [uint.U256], starting_from: u64) -> (uint.U256, u64) fails { pkg_types.IndexerError } {
+    parse_felt252(data, starting_from)?
+}
+
+pub fn parse_u64(data: [uint.U256], starting_from: u64) -> (uint.U256, u64) fails { pkg_types.IndexerError } {
+    parse_u128(data, starting_from)?
+}
+
+pub fn parse_u8(data: [uint.U256], starting_from: u64) -> (i32, u64) fails { pkg_types.IndexerError } {
+    let v = need_felt(data, starting_from)?
+    let n = u256_to_i32(v, "u8")?
+    (n, starting_from + 1u64)
+}
+
+pub fn parse_u256(data: [uint.U256], starting_from: u64) -> (uint.U256, u64) fails { pkg_types.IndexerError } {
+    let lo = need_felt(data, starting_from)?
+    let hi = need_felt(data, starting_from + 1u64)?
+    let val = lo.wrapping_add(hi.shl(128u64))
+    (val, starting_from + 2u64)
+}
+
+/// Exact parity with `parseI129`: `mag * (sign !== 0 ? -1 : 1)`.
+pub fn parse_i129(data: [uint.U256], starting_from: u64) -> (abi.I256, u64) fails { pkg_types.IndexerError } {
+    let mag = need_felt(data, starting_from)?
+    let sign = need_felt(data, starting_from + 1u64)?
+    let negative = !sign.is_zero()
+    let val = try { abi.I256.from_sign_mag(negative, mag)? } catch {
+        _e => fail pkg_types.IndexerError.Decode("Invalid i129 value"),
+    }
+    (val, starting_from + 2u64)
+}
+
+/// Exact parity with `parseBoolean`: only 0 -> false, 1 -> true, else error.
+pub fn parse_boolean(data: [uint.U256], starting_from: u64) -> (bool, u64) fails { pkg_types.IndexerError } {
+    let v = need_felt(data, starting_from)?
+    if v.is_zero() {
+        (false, starting_from + 1u64)
+    } else if v.is_one() {
+        (true, starting_from + 1u64)
+    } else {
+        fail pkg_types.IndexerError.Decode("Invalid boolean value")
+    }
+}
+
+/// Exact parity with `parseUint8Array` in `src/starknet/parse.ts`:
+/// reads bytes from LSB upward (`i = 0..31`), stops at first zero byte, and reverses.
+pub fn parse_uint8_array(data: [uint.U256], starting_from: u64) -> (Vec<u8>, u64) fails { pkg_types.IndexerError } {
+    let value = need_felt(data, starting_from)?
+    let be: [u8; 32] = value.to_be_bytes()
+    let rev: Vec<u8> = []
+    for i in 0u64..31u64 {
+        let byte = be[31u64 - i]
+        if byte == 0u8 {
+            break
+        }
+        rev.push(byte)
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let j: u64 = rev.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(rev[j])
+    }
+    (out, starting_from + 1u64)
+}
+
+/// Exact parity with `parseByteArray` in `src/starknet/parse.ts`.
+pub fn parse_byte_array(data: [uint.U256], starting_from: u64) -> (str, u64) fails { pkg_types.IndexerError } {
+    let count_u256 = need_felt(data, starting_from)?
+    let num_words = u256_to_u64(count_u256, "ByteArray word count")?
+    let idx = starting_from + 1u64
+    let buf = std.bytes.Bytes.with_capacity(num_words * 31u64 + 31u64)
+    let w: u64 = 0u64
+    while w < num_words {
+        let (word_bytes, nxt) = parse_uint8_array(data, idx)?
+        buf.push_bytes(word_bytes)
+        idx = nxt
+        w += 1u64
+    }
+    let (pending_bytes, _after_pending) = parse_uint8_array(data, idx)?
+    buf.push_bytes(pending_bytes)
+    // `parse.ts` skips pending_word and pending_word_len (`words.next + 2`).
+    let _pending_len = need_felt(data, idx + 1u64)?
+    (buf.into_str_lossy(), idx + 2u64)
+}
+
+/// Helper matching `parseSpanOf(parseFelt252)`.
+pub fn parse_felt_span(data: [uint.U256], starting_from: u64) -> (Vec<uint.U256>, u64) fails { pkg_types.IndexerError } {
+    let count_u256 = need_felt(data, starting_from)?
+    let n = u256_to_u64(count_u256, "span length")?
+    let idx = starting_from + 1u64
+    let out: Vec<uint.U256> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let (v, nxt) = parse_felt252(data, idx)?
+        out.push(v)
+        idx = nxt
+        i += 1u64
+    }
+    (out, idx)
+}
+
+// ---------------------------------------------------------------------------
+// Core types & parsers (`src/starknet/core.ts`, `poolKeyHash.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct PoolKey {
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub fee: uint.U256
+    pub tick_spacing: uint.U256
+    pub extension: uint.U256
+}
+
+pub fn PoolKey.same(a: PoolKey, b: PoolKey) -> bool {
+    a.token0 == b.token0 &&
+    a.token1 == b.token1 &&
+    a.fee == b.fee &&
+    a.tick_spacing == b.tick_spacing &&
+    a.extension == b.extension
+}
+
+pub fn parse_pool_key(data: [uint.U256], starting_from: u64) -> (PoolKey, u64) fails { pkg_types.IndexerError } {
+    let (token0, i1) = parse_address(data, starting_from)?
+    let (token1, i2) = parse_address(data, i1)?
+    let (fee, i3) = parse_u128(data, i2)?
+    let (tick_spacing, i4) = parse_u128(data, i3)?
+    let (extension, i5) = parse_address(data, i4)?
+    (PoolKey { token0, token1, fee, tick_spacing, extension }, i5)
+}
+
+/// Exact parity with `src/starknet/poolKeyHash.ts::computeKeyHash`:
+/// SHA-256 over 32B token0 + 32B token1 + 16B fee + 16B tick_spacing + 32B extension (128B BE).
+pub fn compute_key_hash(pool_key: PoolKey) -> uint.U256 {
+    let buf: [u8; 128] = [0u8; 128]
+    let t0 = pool_key.token0.to_be_bytes()
+    let t1 = pool_key.token1.to_be_bytes()
+    let fee_be = pool_key.fee.to_be_bytes()
+    let ts_be = pool_key.tick_spacing.to_be_bytes()
+    let ext = pool_key.extension.to_be_bytes()
+    for i in 0u64..32u64 {
+        buf[i] = t0[i]
+        buf[32u64 + i] = t1[i]
+        buf[96u64 + i] = ext[i]
+    }
+    for i in 0u64..16u64 {
+        buf[64u64 + i] = fee_be[16u64 + i]
+        buf[80u64 + i] = ts_be[16u64 + i]
+    }
+    let digest: [u8; 32] = std.crypto.sha256(buf)
+    uint.U256.from_be_bytes(digest)
+}
+
+@derive(Copy, Eq, Show)
+pub struct CallPoints {
+    pub before_initialize_pool: bool
+    pub after_initialize_pool: bool
+    pub before_swap: bool
+    pub after_swap: bool
+    pub before_update_position: bool
+    pub after_update_position: bool
+    pub before_collect_fees: bool
+    pub after_collect_fees: bool
+}
+
+pub fn parse_call_points(data: [uint.U256], starting_from: u64) -> (CallPoints, u64) fails { pkg_types.IndexerError } {
+    let (b0, i1) = parse_boolean(data, starting_from)?
+    let (b1, i2) = parse_boolean(data, i1)?
+    let (b2, i3) = parse_boolean(data, i2)?
+    let (b3, i4) = parse_boolean(data, i3)?
+    let (b4, i5) = parse_boolean(data, i4)?
+    let (b5, i6) = parse_boolean(data, i5)?
+    let (b6, i7) = parse_boolean(data, i6)?
+    let (b7, i8) = parse_boolean(data, i7)?
+    (CallPoints {
+        before_initialize_pool: b0,
+        after_initialize_pool: b1,
+        before_swap: b2,
+        after_swap: b3,
+        before_update_position: b4,
+        after_update_position: b5,
+        before_collect_fees: b6,
+        after_collect_fees: b7,
+    }, i8)
+}
+
+/// Exact parity with `src/starknet/core.ts::encodeCallPoints`.
+pub fn encode_call_points(p: CallPoints) -> i32 {
+    let out: i32 = 0i32
+    if p.before_initialize_pool { out += 1i32 }
+    if p.after_initialize_pool { out += 128i32 }
+    if p.before_swap { out += 64i32 }
+    if p.after_swap { out += 32i32 }
+    if p.before_update_position { out += 16i32 }
+    if p.after_update_position { out += 8i32 }
+    if p.before_collect_fees { out += 4i32 }
+    if p.after_collect_fees { out += 2i32 }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExtensionCallPointsSetEvent {
+    pub extension: uint.U256
+    pub call_points: CallPoints
+}
+
+pub fn parse_extension_call_points_set(data: [uint.U256], starting_from: u64) -> (ExtensionCallPointsSetEvent, u64) fails { pkg_types.IndexerError } {
+    let (extension, i1) = parse_address(data, starting_from)?
+    let (call_points, i2) = parse_call_points(data, i1)?
+    (ExtensionCallPointsSetEvent { extension, call_points }, i2)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub lower: abi.I256
+    pub upper: abi.I256
+}
+
+pub fn parse_bounds(data: [uint.U256], starting_from: u64) -> (Bounds, u64) fails { pkg_types.IndexerError } {
+    let (lower, i1) = parse_i129(data, starting_from)?
+    let (upper, i2) = parse_i129(data, i1)?
+    (Bounds { lower, upper }, i2)
+}
+
+@derive(Copy, Eq, Show)
+pub struct UpdatePositionParameters {
+    pub salt: uint.U256
+    pub bounds: Bounds
+    pub liquidity_delta: abi.I256
+}
+
+pub fn parse_update_position_params(data: [uint.U256], starting_from: u64) -> (UpdatePositionParameters, u64) fails { pkg_types.IndexerError } {
+    let (salt, i1) = parse_u128(data, starting_from)?
+    let (bounds, i2) = parse_bounds(data, i1)?
+    let (liquidity_delta, i3) = parse_i129(data, i2)?
+    (UpdatePositionParameters { salt, bounds, liquidity_delta }, i3)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Delta {
+    pub amount0: abi.I256
+    pub amount1: abi.I256
+}
+
+pub fn parse_delta(data: [uint.U256], starting_from: u64) -> (Delta, u64) fails { pkg_types.IndexerError } {
+    let (amount0, i1) = parse_i129(data, starting_from)?
+    let (amount1, i2) = parse_i129(data, i1)?
+    (Delta { amount0, amount1 }, i2)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionUpdatedEvent {
+    pub locker: uint.U256
+    pub pool_key: PoolKey
+    pub params: UpdatePositionParameters
+    pub delta: Delta
+}
+
+pub fn parse_position_updated_event(data: [uint.U256], starting_from: u64) -> (PositionUpdatedEvent, u64) fails { pkg_types.IndexerError } {
+    let (locker, i1) = parse_address(data, starting_from)?
+    let (pool_key, i2) = parse_pool_key(data, i1)?
+    let (params, i3) = parse_update_position_params(data, i2)?
+    let (delta, i4) = parse_delta(data, i3)?
+    (PositionUpdatedEvent { locker, pool_key, params, delta }, i4)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionKey {
+    pub salt: uint.U256
+    pub owner: uint.U256
+    pub bounds: Bounds
+}
+
+pub fn parse_position_key(data: [uint.U256], starting_from: u64) -> (PositionKey, u64) fails { pkg_types.IndexerError } {
+    let (salt, i1) = parse_u128(data, starting_from)?
+    let (owner, i2) = parse_address(data, i1)?
+    let (bounds, i3) = parse_bounds(data, i2)?
+    (PositionKey { salt, owner, bounds }, i3)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PositionFeesCollectedEvent {
+    pub pool_key: PoolKey
+    pub position_key: PositionKey
+    pub delta: Delta
+}
+
+pub fn parse_position_fees_collected_event(data: [uint.U256], starting_from: u64) -> (PositionFeesCollectedEvent, u64) fails { pkg_types.IndexerError } {
+    let (pool_key, i1) = parse_pool_key(data, starting_from)?
+    let (position_key, i2) = parse_position_key(data, i1)?
+    let (delta, i3) = parse_delta(data, i2)?
+    (PositionFeesCollectedEvent { pool_key, position_key, delta }, i3)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtocolFeesWithdrawnEvent {
+    pub recipient: uint.U256
+    pub token: uint.U256
+    pub amount: uint.U256
+}
+
+pub fn parse_protocol_fees_withdrawn_event(data: [uint.U256], starting_from: u64) -> (ProtocolFeesWithdrawnEvent, u64) fails { pkg_types.IndexerError } {
+    let (recipient, i1) = parse_address(data, starting_from)?
+    let (token, i2) = parse_address(data, i1)?
+    let (amount, i3) = parse_u128(data, i2)?
+    (ProtocolFeesWithdrawnEvent { recipient, token, amount }, i3)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SwapParameters {
+    pub amount: abi.I256
+    pub is_token1: bool
+    pub sqrt_ratio_limit: uint.U256
+    pub skip_ahead: uint.U256
+}
+
+pub fn parse_swap_parameters(data: [uint.U256], starting_from: u64) -> (SwapParameters, u64) fails { pkg_types.IndexerError } {
+    let (amount, i1) = parse_i129(data, starting_from)?
+    let (is_token1, i2) = parse_boolean(data, i1)?
+    let (sqrt_ratio_limit, i3) = parse_u256(data, i2)?
+    let (skip_ahead, i4) = parse_u128(data, i3)?
+    (SwapParameters { amount, is_token1, sqrt_ratio_limit, skip_ahead }, i4)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SwappedEvent {
+    pub locker: uint.U256
+    pub pool_key: PoolKey
+    pub params: SwapParameters
+    pub delta: Delta
+    pub sqrt_ratio_after: uint.U256
+    pub tick_after: abi.I256
+    pub liquidity_after: uint.U256
+}
+
+pub fn parse_swapped_event(data: [uint.U256], starting_from: u64) -> (SwappedEvent, u64) fails { pkg_types.IndexerError } {
+    let (locker, i1) = parse_address(data, starting_from)?
+    let (pool_key, i2) = parse_pool_key(data, i1)?
+    let (params, i3) = parse_swap_parameters(data, i2)?
+    let (delta, i4) = parse_delta(data, i3)?
+    let (sqrt_ratio_after, i5) = parse_u256(data, i4)?
+    let (tick_after, i6) = parse_i129(data, i5)?
+    let (liquidity_after, i7) = parse_u128(data, i6)?
+    (SwappedEvent { locker, pool_key, params, delta, sqrt_ratio_after, tick_after, liquidity_after }, i7)
+}
+
+@derive(Copy, Eq, Show)
+pub struct PoolInitializationEvent {
+    pub pool_key: PoolKey
+    pub tick: abi.I256
+    pub sqrt_ratio: uint.U256
+}
+
+pub fn parse_pool_initialized_event(data: [uint.U256], starting_from: u64) -> (PoolInitializationEvent, u64) fails { pkg_types.IndexerError } {
+    let (pool_key, i1) = parse_pool_key(data, starting_from)?
+    let (tick, i2) = parse_i129(data, i1)?
+    let (sqrt_ratio, i3) = parse_u256(data, i2)?
+    (PoolInitializationEvent { pool_key, tick, sqrt_ratio }, i3)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProtocolFeesPaidEvent {
+    pub pool_key: PoolKey
+    pub position_key: PositionKey
+    pub delta: Delta
+}
+
+pub fn parse_protocol_fees_paid_event(data: [uint.U256], starting_from: u64) -> (ProtocolFeesPaidEvent, u64) fails { pkg_types.IndexerError } {
+    let (pool_key, i1) = parse_pool_key(data, starting_from)?
+    let (position_key, i2) = parse_position_key(data, i1)?
+    let (delta, i3) = parse_delta(data, i2)?
+    (ProtocolFeesPaidEvent { pool_key, position_key, delta }, i3)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SavedBalanceKey {
+    pub owner: uint.U256
+    pub token: uint.U256
+    pub salt: uint.U256
+}
+
+@derive(Copy, Eq, Show)
+pub struct SavedBalanceEvent {
+    pub key: SavedBalanceKey
+    pub amount: uint.U256
+}
+
+pub fn parse_saved_balance_key(data: [uint.U256], starting_from: u64) -> (SavedBalanceKey, u64) fails { pkg_types.IndexerError } {
+    let (owner, i1) = parse_address(data, starting_from)?
+    let (token, i2) = parse_address(data, i1)?
+    let (salt, i3) = parse_felt252(data, i2)?
+    (SavedBalanceKey { owner, token, salt }, i3)
+}
+
+pub fn parse_saved_balance_event(data: [uint.U256], starting_from: u64) -> (SavedBalanceEvent, u64) fails { pkg_types.IndexerError } {
+    let (key, i1) = parse_saved_balance_key(data, starting_from)?
+    let (amount, i2) = parse_u128(data, i1)?
+    (SavedBalanceEvent { key, amount }, i2)
+}
+
+@derive(Copy, Eq, Show)
+pub struct FeesAccumulatedEvent {
+    pub pool_key: PoolKey
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+}
+
+pub fn parse_fees_accumulated_event(data: [uint.U256], starting_from: u64) -> (FeesAccumulatedEvent, u64) fails { pkg_types.IndexerError } {
+    let (pool_key, i1) = parse_pool_key(data, starting_from)?
+    let (amount0, i2) = parse_u128(data, i1)?
+    let (amount1, i3) = parse_u128(data, i2)?
+    (FeesAccumulatedEvent { pool_key, amount0, amount1 }, i3)
+}
+
+// ---------------------------------------------------------------------------
+// NFT (`src/starknet/nft.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TransferEvent {
+    pub from_addr: uint.U256
+    pub to_addr: uint.U256
+    pub id: uint.U256
+}
+
+pub fn parse_transfer_event(data: [uint.U256], starting_from: u64) -> (TransferEvent, u64) fails { pkg_types.IndexerError } {
+    let (from_addr, i1) = parse_address(data, starting_from)?
+    let (to_addr, i2) = parse_address(data, i1)?
+    let (id, i3) = parse_u256(data, i2)?
+    (TransferEvent { from_addr, to_addr, id }, i3)
+}
+
+// ---------------------------------------------------------------------------
+// Token Registry (`src/starknet/tokenRegistry.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TokenRegistrationEvent {
+    pub address: uint.U256
+    pub name: uint.U256
+    pub symbol: uint.U256
+    pub decimals: i32
+    pub total_supply: uint.U256
+}
+
+pub fn parse_registration_event(data: [uint.U256], starting_from: u64) -> (TokenRegistrationEvent, u64) fails { pkg_types.IndexerError } {
+    let (address, i1) = parse_address(data, starting_from)?
+    let (name, i2) = parse_felt252(data, i1)?
+    let (symbol, i3) = parse_felt252(data, i2)?
+    let (decimals, i4) = parse_u8(data, i3)?
+    let (total_supply, i5) = parse_u128(data, i4)?
+    (TokenRegistrationEvent { address, name, symbol, decimals, total_supply }, i5)
+}
+
+@derive(Eq, Show)
+pub struct TokenRegistrationEventV3 {
+    pub address: uint.U256
+    pub name: str
+    pub symbol: str
+    pub decimals: i32
+    pub total_supply: uint.U256
+}
+
+pub fn parse_registration_event_v3(data: [uint.U256], starting_from: u64) -> (TokenRegistrationEventV3, u64) fails { pkg_types.IndexerError } {
+    let (address, i1) = parse_address(data, starting_from)?
+    let (name, i2) = parse_byte_array(data, i1)?
+    let (symbol, i3) = parse_byte_array(data, i2)?
+    let (decimals, i4) = parse_u8(data, i3)?
+    let (total_supply, i5) = parse_u128(data, i4)?
+    (TokenRegistrationEventV3 { address, name, symbol, decimals, total_supply }, i5)
+}
+
+// ---------------------------------------------------------------------------
+// TWAMM (`src/starknet/twamm.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TwammOrderKey {
+    pub sell_token: uint.U256
+    pub buy_token: uint.U256
+    pub fee: uint.U256
+    pub start_time: uint.U256
+    pub end_time: uint.U256
+}
+
+pub fn parse_order_key(data: [uint.U256], starting_from: u64) -> (TwammOrderKey, u64) fails { pkg_types.IndexerError } {
+    let (sell_token, i1) = parse_address(data, starting_from)?
+    let (buy_token, i2) = parse_address(data, i1)?
+    let (fee, i3) = parse_u128(data, i2)?
+    let (start_time, i4) = parse_u64(data, i3)?
+    let (end_time, i5) = parse_u64(data, i4)?
+    (TwammOrderKey { sell_token, buy_token, fee, start_time, end_time }, i5)
+}
+
+@derive(Copy, Eq, Show)
+pub struct OrderUpdatedEvent {
+    pub owner: uint.U256
+    pub salt: uint.U256
+    pub order_key: TwammOrderKey
+    pub sale_rate_delta: abi.I256
+}
+
+pub fn parse_order_updated(data: [uint.U256], starting_from: u64) -> (OrderUpdatedEvent, u64) fails { pkg_types.IndexerError } {
+    let (owner, i1) = parse_address(data, starting_from)?
+    let (salt, i2) = parse_felt252(data, i1)?
+    let (order_key, i3) = parse_order_key(data, i2)?
+    let (sale_rate_delta, i4) = parse_i129(data, i3)?
+    (OrderUpdatedEvent { owner, salt, order_key, sale_rate_delta }, i4)
+}
+
+@derive(Copy, Eq, Show)
+pub struct OrderProceedsWithdrawnEvent {
+    pub owner: uint.U256
+    pub salt: uint.U256
+    pub order_key: TwammOrderKey
+    pub amount: uint.U256
+}
+
+pub fn parse_order_proceeds_withdrawn(data: [uint.U256], starting_from: u64) -> (OrderProceedsWithdrawnEvent, u64) fails { pkg_types.IndexerError } {
+    let (owner, i1) = parse_address(data, starting_from)?
+    let (salt, i2) = parse_felt252(data, i1)?
+    let (order_key, i3) = parse_order_key(data, i2)?
+    let (amount, i4) = parse_u128(data, i3)?
+    (OrderProceedsWithdrawnEvent { owner, salt, order_key, amount }, i4)
+}
+
+@derive(Copy, Eq, Show)
+pub struct TwammStateKey {
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub fee: uint.U256
+}
+
+pub fn parse_state_key(data: [uint.U256], starting_from: u64) -> (TwammStateKey, u64) fails { pkg_types.IndexerError } {
+    let (token0, i1) = parse_address(data, starting_from)?
+    let (token1, i2) = parse_address(data, i1)?
+    let (fee, i3) = parse_u128(data, i2)?
+    (TwammStateKey { token0, token1, fee }, i3)
+}
+
+@derive(Copy, Eq, Show)
+pub struct VirtualOrdersExecutedEvent {
+    pub key: TwammStateKey
+    pub token0_sale_rate: uint.U256
+    pub token1_sale_rate: uint.U256
+    pub twamm_delta: Delta
+}
+
+pub fn parse_virtual_orders_executed(data: [uint.U256], starting_from: u64) -> (VirtualOrdersExecutedEvent, u64) fails { pkg_types.IndexerError } {
+    let (key, i1) = parse_state_key(data, starting_from)?
+    let (token0_sale_rate, i2) = parse_u128(data, i1)?
+    let (token1_sale_rate, i3) = parse_u128(data, i2)?
+    let (twamm_delta, i4) = parse_delta(data, i3)?
+    (VirtualOrdersExecutedEvent { key, token0_sale_rate, token1_sale_rate, twamm_delta }, i4)
+}
+
+// ---------------------------------------------------------------------------
+// Staker (`src/starknet/staker.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct StakedEvent {
+    pub from_addr: uint.U256
+    pub amount: uint.U256
+    pub delegate: uint.U256
+}
+
+pub fn parse_staked_event(data: [uint.U256], starting_from: u64) -> (StakedEvent, u64) fails { pkg_types.IndexerError } {
+    let (from_addr, i1) = parse_address(data, starting_from)?
+    let (amount, i2) = parse_u128(data, i1)?
+    let (delegate, i3) = parse_address(data, i2)?
+    (StakedEvent { from_addr, amount, delegate }, i3)
+}
+
+@derive(Copy, Eq, Show)
+pub struct WithdrawnEvent {
+    pub from_addr: uint.U256
+    pub delegate: uint.U256
+    pub to_addr: uint.U256
+    pub amount: uint.U256
+}
+
+pub fn parse_withdrawn_event(data: [uint.U256], starting_from: u64) -> (WithdrawnEvent, u64) fails { pkg_types.IndexerError } {
+    let (from_addr, i1) = parse_address(data, starting_from)?
+    let (delegate, i2) = parse_address(data, i1)?
+    let (to_addr, i3) = parse_address(data, i2)?
+    let (amount, i4) = parse_u128(data, i3)?
+    (WithdrawnEvent { from_addr, delegate, to_addr, amount }, i4)
+}
+
+// ---------------------------------------------------------------------------
+// Governor (`src/starknet/governor.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct GovernorCall {
+    pub to_addr: uint.U256
+    pub selector: uint.U256
+    pub calldata: Vec<uint.U256>
+}
+
+pub fn parse_governor_call(data: [uint.U256], starting_from: u64) -> (GovernorCall, u64) fails { pkg_types.IndexerError } {
+    let (to_addr, i1) = parse_address(data, starting_from)?
+    let (selector, i2) = parse_felt252(data, i1)?
+    let (calldata, i3) = parse_felt_span(data, i2)?
+    (GovernorCall { to_addr, selector, calldata }, i3)
+}
+
+@derive(Eq, Show)
+pub struct GovernorProposedEvent {
+    pub id: uint.U256
+    pub proposer: uint.U256
+    pub calls: Vec<GovernorCall>
+    pub config_version: Option<uint.U256>
+}
+
+pub fn parse_governor_proposed_event(data: [uint.U256], starting_from: u64) -> (GovernorProposedEvent, u64) fails { pkg_types.IndexerError } {
+    let (id, i1) = parse_felt252(data, starting_from)?
+    let (proposer, i2) = parse_address(data, i1)?
+    let count_u256 = need_felt(data, i2)?
+    let n = u256_to_u64(count_u256, "GovernorProposed calls len")?
+    let idx = i2 + 1u64
+    let calls: Vec<GovernorCall> = Vec.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let (call, nxt) = parse_governor_call(data, idx)?
+        calls.push(move call)
+        idx = nxt
+        j += 1u64
+    }
+    let config_version: Option<uint.U256> = if idx < data.len() {
+        let (cv, nxt) = parse_u64(data, idx)?
+        idx = nxt
+        .Some(cv)
+    } else {
+        .None
+    }
+    (GovernorProposedEvent { id, proposer, calls, config_version }, idx)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GovernorVotedEvent {
+    pub id: uint.U256
+    pub voter: uint.U256
+    pub weight: uint.U256
+    pub yea: bool
+}
+
+pub fn parse_governor_voted_event(data: [uint.U256], starting_from: u64) -> (GovernorVotedEvent, u64) fails { pkg_types.IndexerError } {
+    let (id, i1) = parse_felt252(data, starting_from)?
+    let (voter, i2) = parse_address(data, i1)?
+    let (weight, i3) = parse_u128(data, i2)?
+    let (yea, i4) = parse_boolean(data, i3)?
+    (GovernorVotedEvent { id, voter, weight, yea }, i4)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GovernorCanceledEvent {
+    pub id: uint.U256
+}
+
+pub fn parse_governor_canceled_event(data: [uint.U256], starting_from: u64) -> (GovernorCanceledEvent, u64) fails { pkg_types.IndexerError } {
+    let (id, i1) = parse_felt252(data, starting_from)?
+    (GovernorCanceledEvent { id }, i1)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GovernorCreationThresholdBreached {
+    pub id: uint.U256
+    pub breach_timestamp: uint.U256
+}
+
+pub fn parse_governor_creation_threshold_breached(data: [uint.U256], starting_from: u64) -> (GovernorCreationThresholdBreached, u64) fails { pkg_types.IndexerError } {
+    let (id, i1) = parse_felt252(data, starting_from)?
+    let (breach_timestamp, i2) = parse_u64(data, i1)?
+    (GovernorCreationThresholdBreached { id, breach_timestamp }, i2)
+}
+
+@derive(Eq, Show)
+pub struct GovernorExecutedEvent {
+    pub id: uint.U256
+    pub result_data: Vec<Vec<uint.U256>>
+}
+
+pub fn parse_governor_executed_event(data: [uint.U256], starting_from: u64) -> (GovernorExecutedEvent, u64) fails { pkg_types.IndexerError } {
+    let (id, i1) = parse_felt252(data, starting_from)?
+    let count_u256 = need_felt(data, i1)?
+    let n = u256_to_u64(count_u256, "GovernorExecuted results len")?
+    let idx = i1 + 1u64
+    let result_data: Vec<Vec<uint.U256>> = Vec.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let (span, nxt) = parse_felt_span(data, idx)?
+        result_data.push(move span)
+        idx = nxt
+        j += 1u64
+    }
+    (GovernorExecutedEvent { id, result_data }, idx)
+}
+
+@derive(Eq, Show)
+pub struct DescribedEvent {
+    pub id: uint.U256
+    pub description: str
+}
+
+pub fn parse_described_event(data: [uint.U256], starting_from: u64) -> (DescribedEvent, u64) fails { pkg_types.IndexerError } {
+    let (id, i1) = parse_felt252(data, starting_from)?
+    let (description, i2) = parse_byte_array(data, i1)?
+    (DescribedEvent { id, description }, i2)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GovernorConfig {
+    pub voting_start_delay: uint.U256
+    pub voting_period: uint.U256
+    pub voting_weight_smoothing_duration: uint.U256
+    pub quorum: uint.U256
+    pub proposal_creation_threshold: uint.U256
+    pub execution_delay: uint.U256
+    pub execution_window: uint.U256
+}
+
+pub fn parse_governor_config(data: [uint.U256], starting_from: u64) -> (GovernorConfig, u64) fails { pkg_types.IndexerError } {
+    let (voting_start_delay, i1) = parse_u64(data, starting_from)?
+    let (voting_period, i2) = parse_u64(data, i1)?
+    let (voting_weight_smoothing_duration, i3) = parse_u64(data, i2)?
+    let (quorum, i4) = parse_u128(data, i3)?
+    let (proposal_creation_threshold, i5) = parse_u128(data, i4)?
+    let (execution_delay, i6) = parse_u64(data, i5)?
+    let (execution_window, i7) = parse_u64(data, i6)?
+    (GovernorConfig {
+        voting_start_delay,
+        voting_period,
+        voting_weight_smoothing_duration,
+        quorum,
+        proposal_creation_threshold,
+        execution_delay,
+        execution_window,
+    }, i7)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GovernorReconfiguredEvent {
+    pub new_config: GovernorConfig
+    pub version: uint.U256
+}
+
+pub fn parse_governor_reconfigured(data: [uint.U256], starting_from: u64) -> (GovernorReconfiguredEvent, u64) fails { pkg_types.IndexerError } {
+    let (new_config, i1) = parse_governor_config(data, starting_from)?
+    let (version, i2) = parse_u64(data, i1)?
+    (GovernorReconfiguredEvent { new_config, version }, i2)
+}
+
+// ---------------------------------------------------------------------------
+// Oracle (`src/starknet/oracle.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct OracleSnapshot {
+    pub block_timestamp: uint.U256
+    pub tick_cumulative: abi.I256
+}
+
+pub fn parse_snapshot(data: [uint.U256], starting_from: u64) -> (OracleSnapshot, u64) fails { pkg_types.IndexerError } {
+    let (block_timestamp, i1) = parse_u64(data, starting_from)?
+    let (tick_cumulative, i2) = parse_i129(data, i1)?
+    (OracleSnapshot { block_timestamp, tick_cumulative }, i2)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SnapshotEvent {
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub index: uint.U256
+    pub snapshot: OracleSnapshot
+}
+
+pub fn parse_snapshot_event(data: [uint.U256], starting_from: u64) -> (SnapshotEvent, u64) fails { pkg_types.IndexerError } {
+    let (token0, i1) = parse_address(data, starting_from)?
+    let (token1, i2) = parse_address(data, i1)?
+    let (index, i3) = parse_u64(data, i2)?
+    let (snapshot, i4) = parse_snapshot(data, i3)?
+    (SnapshotEvent { token0, token1, index, snapshot }, i4)
+}
+
+// ---------------------------------------------------------------------------
+// Limit Orders (`src/starknet/limitOrders.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct LimitOrderKey {
+    pub token0: uint.U256
+    pub token1: uint.U256
+    pub tick: abi.I256
+}
+
+pub fn parse_limit_order_key(data: [uint.U256], starting_from: u64) -> (LimitOrderKey, u64) fails { pkg_types.IndexerError } {
+    let (token0, i1) = parse_address(data, starting_from)?
+    let (token1, i2) = parse_address(data, i1)?
+    let (tick, i3) = parse_i129(data, i2)?
+    (LimitOrderKey { token0, token1, tick }, i3)
+}
+
+@derive(Copy, Eq, Show)
+pub struct OrderPlacedEvent {
+    pub owner: uint.U256
+    pub salt: uint.U256
+    pub order_key: LimitOrderKey
+    pub liquidity: uint.U256
+    pub amount: uint.U256
+}
+
+pub fn parse_order_placed(data: [uint.U256], starting_from: u64) -> (OrderPlacedEvent, u64) fails { pkg_types.IndexerError } {
+    let (owner, i1) = parse_address(data, starting_from)?
+    let (salt, i2) = parse_felt252(data, i1)?
+    let (order_key, i3) = parse_limit_order_key(data, i2)?
+    let (liquidity, i4) = parse_u128(data, i3)?
+    let (amount, i5) = parse_u128(data, i4)?
+    (OrderPlacedEvent { owner, salt, order_key, liquidity, amount }, i5)
+}
+
+@derive(Copy, Eq, Show)
+pub struct OrderClosedEvent {
+    pub owner: uint.U256
+    pub salt: uint.U256
+    pub order_key: LimitOrderKey
+    pub amount0: uint.U256
+    pub amount1: uint.U256
+}
+
+pub fn parse_order_closed(data: [uint.U256], starting_from: u64) -> (OrderClosedEvent, u64) fails { pkg_types.IndexerError } {
+    let (owner, i1) = parse_address(data, starting_from)?
+    let (salt, i2) = parse_felt252(data, i1)?
+    let (order_key, i3) = parse_limit_order_key(data, i2)?
+    let (amount0, i4) = parse_u128(data, i3)?
+    let (amount1, i5) = parse_u128(data, i4)?
+    (OrderClosedEvent { owner, salt, order_key, amount0, amount1 }, i5)
+}
+
+// ---------------------------------------------------------------------------
+// Spline Liquidity Provider (`src/starknet/spline.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct LiquidityUpdatedEvent {
+    pub pool_key: PoolKey
+    pub sender: uint.U256
+    pub liquidity_factor: abi.I256
+    pub shares: uint.U256
+    pub amount0: abi.I256
+    pub amount1: abi.I256
+    pub protocol_fees0: uint.U256
+    pub protocol_fees1: uint.U256
+}
+
+pub fn parse_liquidity_updated(data: [uint.U256], starting_from: u64) -> (LiquidityUpdatedEvent, u64) fails { pkg_types.IndexerError } {
+    let (pool_key, i1) = parse_pool_key(data, starting_from)?
+    let (sender, i2) = parse_address(data, i1)?
+    let (liquidity_factor, i3) = parse_i129(data, i2)?
+    let (shares, i4) = parse_u256(data, i3)?
+    let (amount0, i5) = parse_i129(data, i4)?
+    let (amount1, i6) = parse_i129(data, i5)?
+    let (protocol_fees0, i7) = parse_u128(data, i6)?
+    let (protocol_fees1, i8) = parse_u128(data, i7)?
+    (LiquidityUpdatedEvent {
+        pool_key,
+        sender,
+        liquidity_factor,
+        shares,
+        amount0,
+        amount1,
+        protocol_fees0,
+        protocol_fees1,
+    }, i8)
+}

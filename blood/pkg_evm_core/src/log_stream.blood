@@ -1,0 +1,668 @@
+/// EVM log stream filtering, dynamic address discovery, grouping, truncation-guarded
+/// `fetch_logs_checked`, and fresh block timestamp completion.
+/// 1:1 parity with `src/evm/logStream.ts` and `src/_shared/rpcRecords.ts`.
+namespace pkg_evm_core
+
+pub const MAX_EVENT_INDEX: i64 = 65_536i64
+pub const MAX_ADDRESSES_PER_GET_LOGS: u64 = 1_000u64
+pub const DEFAULT_SUSPECT_LOG_COUNT: u64 = 10_000u64
+
+@derive(Eq, Show)
+pub struct LogStreamFilter {
+    pub id: u32
+    pub address: abi.Address20
+    pub topics: Vec<Option<uint.U256>>
+    pub strict: bool
+    pub discovered_by: Option<pkg_types.DiscoveredAddressSource>
+}
+
+pub struct DiscoveredAddresses {
+    pub by_source: Map<str, Map<abi.Address20, bool>>
+}
+
+pub fn DiscoveredAddresses.empty() -> DiscoveredAddresses {
+    DiscoveredAddresses { by_source: Map.new<str, Map<abi.Address20, bool>>() }
+}
+
+pub fn DiscoveredAddresses.clone_val(d: DiscoveredAddresses) -> DiscoveredAddresses {
+    let out = Map.new<str, Map<abi.Address20, bool>>()
+    let skeys = d.by_source.keys_view()
+    for i in 0u64..skeys.len() {
+        let sk = skeys[i].clone()
+        if d.by_source.get_view(sk) is .Some(existing) {
+            let set_copy = Map.new<abi.Address20, bool>()
+            let addrs = existing.keys_view()
+            for j in 0u64..addrs.len() {
+                set_copy.insert(addrs[j], true)
+            }
+            out.insert(move sk, move set_copy)
+        }
+    }
+    DiscoveredAddresses { by_source: move out }
+}
+
+pub fn DiscoveredAddresses.contains(d: DiscoveredAddresses, source_key: str, addr: abi.Address20) -> bool {
+    match d.by_source.get_view(source_key) {
+        .Some(set) => set.contains(addr),
+        .None => false,
+    }
+}
+
+pub fn DiscoveredAddresses.all_addresses(d: DiscoveredAddresses) -> Vec<abi.Address20> {
+    let seen: Map<abi.Address20, bool> = Map.new<abi.Address20, bool>()
+    let out: Vec<abi.Address20> = []
+    let skeys = d.by_source.keys_view()
+    for i in 0u64..skeys.len() {
+        let sk = skeys[i]
+        if d.by_source.get_view(sk) is .Some(set) {
+            let addrs = set.keys_view()
+            for j in 0u64..addrs.len() {
+                let a = addrs[j]
+                if !seen.contains(a) {
+                    seen.insert(a, true)
+                    out.push(a)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn DiscoveredAddresses.add_known_for_source(
+    mut d: DiscoveredAddresses,
+    source: pkg_types.DiscoveredAddressSource,
+    addresses: [abi.Address20],
+) {
+    let key = source.source_key()
+    let set: Map<abi.Address20, bool> = Map.new<abi.Address20, bool>()
+    if d.by_source.get_view(key) is .Some(existing) {
+        let ks = existing.keys_view()
+        for i in 0u64..ks.len() {
+            set.insert(ks[i], true)
+        }
+    }
+    for i in 0u64..addresses.len() {
+        set.insert(addresses[i], true)
+    }
+    d.by_source.insert(move key, move set)
+}
+
+/// Checks `0 <= idx < 65536` matching `blockStream.ts::requireRepresentableIndex`.
+pub fn require_representable_index(
+    event_index: i64,
+    block_number: i64,
+    numbering: str,
+) -> i32 fails { pkg_types.IndexerError } {
+    if event_index < 0i64 || event_index >= MAX_EVENT_INDEX {
+        fail pkg_types.IndexerError.Validation(
+            "Block ${block_number} contains an event at index ${event_index}, which compute_event_id cannot represent (the limit is ${MAX_EVENT_INDEX}) for ${numbering}"
+        )
+    }
+    event_index.to_i32()
+}
+
+/// Checks `from <= block_number <= to` matching `rpcRecords.ts::requireBlockInRange`.
+pub fn require_block_in_range(
+    block_number: i64,
+    from_block: i64,
+    to_block: i64,
+) fails { pkg_types.IndexerError } {
+    if block_number < from_block || block_number > to_block {
+        fail pkg_types.IndexerError.Rpc(
+            "RPC returned block ${block_number} outside requested range ${from_block}..${to_block}"
+        )
+    }
+}
+
+/// Records `(block_number, block_hash, log_index)` matching `rpcRecords.ts::recordEventIdentity`.
+pub fn record_event_identity(
+    mut seen: Map<str, uint.U256>,
+    block_number: i64,
+    block_hash: uint.U256,
+    event_position: str,
+) fails { pkg_types.IndexerError } {
+    if block_number < 0i64 {
+        fail pkg_types.IndexerError.Rpc("Invalid event block number ${block_number}")
+    }
+    let block_key = "block:${block_number}"
+    match seen.get_view(block_key) {
+        .Some(held) => {
+            if held != block_hash {
+                fail pkg_types.IndexerError.Rpc("Mixed block hashes for block ${block_number}")
+            }
+        }
+        .None => {
+            seen.insert(block_key, block_hash)
+        }
+    }
+    let event_key = "${block_number}:${event_position}"
+    if seen.contains(event_key) {
+        fail pkg_types.IndexerError.Rpc("Duplicate event position ${event_key}")
+    }
+    seen.insert(event_key, block_hash)
+}
+
+priv fn named_address(
+    log: RawEvmLog,
+    source: pkg_types.DiscoveredAddressSource,
+) -> Option<abi.Address20> {
+    if log.address != source.address {
+        return .None
+    }
+    if log.topics.is_empty() || log.topics[0u64] != source.topic0 {
+        return .None
+    }
+    if source.topic_index >= log.topics.len() {
+        return .None
+    }
+    let topic_word = log.topics[source.topic_index].to_be_bytes()
+    let arr: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        arr[i] = topic_word[12u64 + i]
+    }
+    .Some(abi.Address20 { bytes: arr })
+}
+
+pub fn discovery_sources(filters: [LogStreamFilter]) -> Vec<pkg_types.DiscoveredAddressSource> {
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let out: Vec<pkg_types.DiscoveredAddressSource> = []
+    for i in 0u64..filters.len() {
+        if filters[i].discovered_by is .Some(src) {
+            let k = src.source_key()
+            if !seen.contains(k) {
+                seen.insert(move k, true)
+                out.push(src)
+            }
+        }
+    }
+    out
+}
+
+/// Scans the entire batch for newly discovered addresses BEFORE matching any log,
+/// matching `logStream.ts::discoverAddresses`.
+pub fn discover_addresses(
+    logs: [RawEvmLog],
+    filters: [LogStreamFilter],
+    known: DiscoveredAddresses,
+) -> DiscoveredAddresses {
+    let sources = discovery_sources(filters)
+    let out: Map<str, Map<abi.Address20, bool>> = Map.new<str, Map<abi.Address20, bool>>()
+    for si in 0u64..sources.len() {
+        let src = sources[si]
+        let key = src.source_key()
+        let set: Map<abi.Address20, bool> = Map.new<abi.Address20, bool>()
+        if known.by_source.get_view(key) is .Some(prev) {
+            let pkeys = prev.keys_view()
+            for pi in 0u64..pkeys.len() {
+                set.insert(pkeys[pi], true)
+            }
+        }
+        for li in 0u64..logs.len() {
+            if logs[li].removed {
+                continue
+            }
+            if named_address(logs[li], src) is .Some(addr) {
+                set.insert(addr, true)
+            }
+        }
+        out.insert(move key, move set)
+    }
+    DiscoveredAddresses { by_source: move out }
+}
+
+priv fn address_matches(
+    addr: abi.Address20,
+    filter: LogStreamFilter,
+    discovered: DiscoveredAddresses,
+) -> bool {
+    match filter.discovered_by {
+        .None => addr == filter.address,
+        .Some(src) => discovered.contains(src.source_key(), addr),
+    }
+}
+
+/// Exact parity with `logStream.ts::logMatchesFilter`.
+pub fn log_matches_filter(
+    log: RawEvmLog,
+    filter: LogStreamFilter,
+    discovered: DiscoveredAddresses,
+) -> bool {
+    if !address_matches(log.address, filter, discovered) {
+        return false
+    }
+    if filter.strict {
+        if log.topics.len() != filter.topics.len() {
+            return false
+        }
+    } else {
+        if log.topics.len() < filter.topics.len() {
+            return false
+        }
+    }
+    for i in 0u64..filter.topics.len() {
+        if filter.topics[i] is .Some(expected) {
+            if i >= log.topics.len() || log.topics[i] != expected {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Exact parity with `logStream.ts::matchingFilterIds`.
+pub fn matching_filter_ids(
+    log: RawEvmLog,
+    filters: [LogStreamFilter],
+    discovered: DiscoveredAddresses,
+) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for i in 0u64..filters.len() {
+        if log_matches_filter(log, filters[i], discovered) {
+            ids.push(filters[i].id)
+        }
+    }
+    ids
+}
+
+priv fn clone_u256_vec(xs: [uint.U256]) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn clone_u8_vec(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn clone_u32_vec(xs: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+priv fn sort_stream_logs_by_log_index(mut logs: Vec<pkg_types.StreamEvmLog>) {
+    let n = logs.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && logs[j - 1u64].log_index > logs[j].log_index {
+            logs.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+priv fn sort_stream_blocks_by_number(mut blocks: Vec<pkg_types.StreamEvmBlock>) {
+    let n = blocks.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && blocks[j - 1u64].header.number > blocks[j].header.number {
+            blocks.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+priv struct MatchedLogItem {
+    block_header: pkg_types.ChainHead
+    log: pkg_types.StreamEvmLog
+}
+
+priv fn clone_matched_item(m: MatchedLogItem) -> MatchedLogItem {
+    MatchedLogItem {
+        block_header: m.block_header.clone_val(),
+        log: pkg_types.StreamEvmLog {
+            address: m.log.address,
+            topics: clone_u256_vec(m.log.topics),
+            data: clone_u8_vec(m.log.data),
+            transaction_hash: m.log.transaction_hash,
+            transaction_index: m.log.transaction_index,
+            log_index: m.log.log_index,
+            filter_ids: clone_u32_vec(m.log.filter_ids),
+        },
+    }
+}
+
+priv fn matched_item_le(a: MatchedLogItem, b: MatchedLogItem) -> bool {
+    if a.block_header.number < b.block_header.number {
+        true
+    } else if a.block_header.number > b.block_header.number {
+        false
+    } else {
+        a.log.log_index <= b.log.log_index
+    }
+}
+
+/// Stable `O(N log N)` bottom-up merge sort with `O(N)` already-sorted fast path
+/// so multi-thousand-log batches on Ethereum/Arbitrum never hit `O(N^2)` quadratic swaps.
+priv fn sort_matched_items(mut items: Vec<MatchedLogItem>) {
+    let n = items.len()
+    if n <= 1u64 {
+        return
+    }
+    let already_sorted = true
+    for i in 1u64..n {
+        if !matched_item_le(items[i - 1u64], items[i]) {
+            already_sorted = false
+            break
+        }
+    }
+    if already_sorted {
+        return
+    }
+    let width: u64 = 1u64
+    while width < n {
+        let next: Vec<MatchedLogItem> = Vec.with_capacity(n)
+        let left: u64 = 0u64
+        while left < n {
+            let mid = std.num.min<u64>(left + width, n)
+            let right = std.num.min<u64>(left + (width * 2u64), n)
+            let p = left
+            let q = mid
+            while p < mid && q < right {
+                if matched_item_le(items[p], items[q]) {
+                    next.push(clone_matched_item(items[p]))
+                    p += 1u64
+                } else {
+                    next.push(clone_matched_item(items[q]))
+                    q += 1u64
+                }
+            }
+            while p < mid {
+                next.push(clone_matched_item(items[p]))
+                p += 1u64
+            }
+            while q < right {
+                next.push(clone_matched_item(items[q]))
+                q += 1u64
+            }
+            left = right
+        }
+        items.clear()
+        for k in 0u64..next.len() {
+            items.push(clone_matched_item(next[k]))
+        }
+        width = width * 2u64
+    }
+}
+
+/// Exact parity with `logStream.ts::groupLogsByBlock`.
+/// Scans the full batch for discovered addresses BEFORE matching any log, validates
+/// `0 <= tx_idx < 65536` and `0 <= log_idx < 65536`, rejects mixed block hashes or duplicate
+/// log indices, sorts blocks ascending by block number and logs ascending by `log_index`.
+pub fn group_logs_by_block(
+    logs: [RawEvmLog],
+    filters: [LogStreamFilter],
+    known: DiscoveredAddresses,
+) -> Vec<pkg_types.StreamEvmBlock> fails { pkg_types.IndexerError } {
+    let discovered = discover_addresses(logs, filters, known)
+    let seen: Map<str, uint.U256> = Map.new<str, uint.U256>()
+    let matched: Vec<MatchedLogItem> = []
+
+    for i in 0u64..logs.len() {
+        let log = logs[i]
+        if log.removed {
+            continue
+        }
+        let filter_ids = matching_filter_ids(log, filters, discovered)
+        if filter_ids.is_empty() {
+            continue
+        }
+        let block_number = log.block_number
+        let tx_idx = require_representable_index(log.transaction_index, block_number, "the transaction index")?
+        let log_idx = require_representable_index(log.log_index, block_number, "the block-wide log index")?
+        record_event_identity(mut seen, block_number, log.block_hash, "${log_idx}")?
+
+        let ts_ms: i64 = match log.block_timestamp_sec {
+            .Some(s) => s * 1000i64,
+            .None => 0i64,
+        }
+        matched.push(MatchedLogItem {
+            block_header: pkg_types.ChainHead {
+                number: block_number,
+                hash_hex: log.block_hash_hex.clone(),
+                hash: log.block_hash,
+                timestamp_ms: ts_ms,
+                base_fee_per_gas: .None,
+            },
+            log: pkg_types.StreamEvmLog {
+                address: log.address,
+                topics: clone_u256_vec(log.topics),
+                data: clone_u8_vec(log.data),
+                transaction_hash: log.transaction_hash,
+                transaction_index: tx_idx,
+                log_index: log_idx,
+                filter_ids: move filter_ids,
+            },
+        })
+    }
+
+    sort_matched_items(mut matched)
+    let blocks: Vec<pkg_types.StreamEvmBlock> = []
+    let i: u64 = 0u64
+    let n = matched.len()
+    while i < n {
+        let bn = matched[i].block_header.number
+        let header = matched[i].block_header.clone_val()
+        let blk_logs: Vec<pkg_types.StreamEvmLog> = []
+        while i < n && matched[i].block_header.number == bn {
+            let m = matched[i]
+            blk_logs.push(pkg_types.StreamEvmLog {
+                address: m.log.address,
+                topics: clone_u256_vec(m.log.topics),
+                data: clone_u8_vec(m.log.data),
+                transaction_hash: m.log.transaction_hash,
+                transaction_index: m.log.transaction_index,
+                log_index: m.log.log_index,
+                filter_ids: clone_u32_vec(m.log.filter_ids),
+            })
+            i += 1u64
+        }
+        blocks.push(pkg_types.StreamEvmBlock {
+            header: move header,
+            logs: move blk_logs,
+        })
+    }
+    blocks
+}
+
+/// Finds newly discovered addresses in `after` not present in `before`, together with the
+/// earliest block number in `logs` that names any of them.
+pub fn newly_discovered(
+    logs: [RawEvmLog],
+    filters: [LogStreamFilter],
+    before: DiscoveredAddresses,
+    after: DiscoveredAddresses,
+) -> Option<(Vec<abi.Address20>, i64)> {
+    let before_all = before.all_addresses()
+    let before_set: Map<abi.Address20, bool> = Map.new<abi.Address20, bool>()
+    for i in 0u64..before_all.len() {
+        before_set.insert(before_all[i], true)
+    }
+    let after_all = after.all_addresses()
+    let fresh_addrs: Vec<abi.Address20> = []
+    let fresh_set: Map<abi.Address20, bool> = Map.new<abi.Address20, bool>()
+    for i in 0u64..after_all.len() {
+        let a = after_all[i]
+        if !before_set.contains(a) {
+            fresh_set.insert(a, true)
+            fresh_addrs.push(a)
+        }
+    }
+    if fresh_addrs.is_empty() {
+        return .None
+    }
+    let sources = discovery_sources(filters)
+    let min_block: Option<i64> = .None
+    for li in 0u64..logs.len() {
+        let log = logs[li]
+        for si in 0u64..sources.len() {
+            if named_address(log, sources[si]) is .Some(addr) {
+                if fresh_set.contains(addr) {
+                    min_block = match min_block {
+                        .None => .Some(log.block_number),
+                        .Some(prev) => .Some(std.num.min<i64>(prev, log.block_number)),
+                    }
+                    break
+                }
+            }
+        }
+    }
+    match min_block {
+        .Some(fb) => .Some((move fresh_addrs, fb)),
+        .None => .None,
+    }
+}
+
+/// Exact parity with `logStream.ts::fetchLogsChecked`:
+/// when `logs.len() == suspect_log_count`, sequentially bisects `[from, mid]` and `[mid + 1, to]`;
+/// if `from == to` still hits `suspect_log_count`, fails closed rather than accepting truncated logs.
+pub fn fetch_logs_checked(
+    url: str,
+    from_block: i64,
+    to_block: i64,
+    addresses: [abi.Address20],
+    suspect_log_count: u64,
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let logs = try { evm_eth_get_logs(url, from_block, to_block, addresses)? } catch {
+        err => fail pkg_types.IndexerError.Rpc(
+            "eth_getLogs failed for blocks ${from_block}..${to_block} (${to_block - from_block + 1i64} blocks, ${addresses.len()} addresses): ${err}"
+        ),
+    }
+    if logs.len() != suspect_log_count {
+        return logs
+    }
+    if from_block == to_block {
+        fail pkg_types.IndexerError.Rpc(
+            "eth_getLogs returned exactly ${logs.len()} logs for single block ${from_block}, matching SUSPECT_LOG_COUNT; refusing potentially truncated response"
+        )
+    }
+    let middle: i64 = from_block + ((to_block - from_block) / 2i64)
+    let left = fetch_logs_checked(url, from_block, middle, addresses, suspect_log_count)?
+    let right = fetch_logs_checked(url, middle + 1i64, to_block, addresses, suspect_log_count)?
+    let combined: Vec<RawEvmLog> = Vec.with_capacity(left.len() + right.len())
+    for i in 0u64..left.len() {
+        combined.push(left[i].clone_val())
+    }
+    for i in 0u64..right.len() {
+        combined.push(right[i].clone_val())
+    }
+    combined
+}
+
+/// Exact parity with `logStream.ts::fetchLogsForAddresses`:
+/// chunks address list by `MAX_ADDRESSES_PER_GET_LOGS`, verifies block range and `!removed`.
+pub fn fetch_logs_for_addresses(
+    url: str,
+    from_block: i64,
+    to_block: i64,
+    addresses: [abi.Address20],
+    suspect_log_count: u64,
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let out: Vec<RawEvmLog> = []
+    let start: u64 = 0u64
+    while start < addresses.len() {
+        let end = std.num.min<u64>(start + MAX_ADDRESSES_PER_GET_LOGS, addresses.len())
+        let chunk: Vec<abi.Address20> = Vec.with_capacity(end - start)
+        for j in start..end {
+            chunk.push(addresses[j])
+        }
+        let batch = fetch_logs_checked(url, from_block, to_block, chunk, suspect_log_count)?
+        for j in 0u64..batch.len() {
+            out.push(batch[j].clone_val())
+        }
+        start = end
+    }
+    for i in 0u64..out.len() {
+        require_block_in_range(out[i].block_number, from_block, to_block)?
+        if out[i].removed {
+            fail pkg_types.IndexerError.Rpc("eth_getLogs returned a removed log in a numbered range")
+        }
+    }
+    out
+}
+
+/// Exact parity with `logStream.ts::completeBlocks`:
+/// fills missing block timestamps (and `head`'s `baseFeePerGas`) via `eth_getBlockByNumber`,
+/// verifying block number and block hash match the log read.
+pub fn complete_fresh_timestamps(
+    endpoint: EvmRpcEndpoint,
+    mut blocks: Vec<pkg_types.StreamEvmBlock>,
+    head: pkg_types.ChainHead,
+) needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    for i in 0u64..blocks.len() {
+        let number = blocks[i].header.number
+        if number != head.number && blocks[i].header.timestamp_ms > 0i64 {
+            continue
+        }
+        let filled_opt: Option<pkg_types.ChainHead> = if number == head.number {
+            .Some(head.clone_val())
+        } else {
+            evm_eth_get_block_by_number(endpoint, .Number(number))?
+        }
+        let .Some(filled) = filled_opt else {
+            fail pkg_types.IndexerError.Rpc("Could not verify event-bearing block ${number}")
+        }
+        if filled.number != number || filled.hash != blocks[i].header.hash {
+            fail pkg_types.IndexerError.Rpc(
+                "Block ${number} changed hash between log read (${blocks[i].header.hash_hex}) and header read (${filled.hash_hex})"
+            )
+        }
+        blocks[i].header.timestamp_ms = filled.timestamp_ms
+        blocks[i].header.base_fee_per_gas = filled.base_fee_per_gas
+    }
+}
+
+/// Static unique non-discovered addresses from `filters`.
+pub fn static_filter_addresses(filters: [LogStreamFilter]) -> Vec<abi.Address20> {
+    let seen: Map<abi.Address20, bool> = Map.new<abi.Address20, bool>()
+    let out: Vec<abi.Address20> = []
+    for i in 0u64..filters.len() {
+        if filters[i].discovered_by is .None {
+            let addr = filters[i].address
+            if !seen.contains(addr) {
+                seen.insert(addr, true)
+                out.push(addr)
+            }
+        }
+    }
+    out
+}
+
+/// Reads `[from_block, to_block]` from `url`, re-reading any newly discovered contract
+/// addresses from their naming block to `to_block`, then groups logs by block.
+pub fn read_evm_range(
+    url: str,
+    filters: [LogStreamFilter],
+    from_block: i64,
+    to_block: i64,
+    suspect_log_count: u64,
+    mut known: DiscoveredAddresses,
+) -> Vec<pkg_types.StreamEvmBlock> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let addrs = static_filter_addresses(filters)
+    if addrs.is_empty() {
+        fail pkg_types.IndexerError.Config("createLogStream requires at least one static filter")
+    }
+    let known_all = known.all_addresses()
+    for i in 0u64..known_all.len() {
+        addrs.push(known_all[i])
+    }
+    let logs = fetch_logs_for_addresses(url, from_block, to_block, addrs, suspect_log_count)?
+    let discovered = discover_addresses(logs, filters, known)
+    if newly_discovered(logs, filters, known, discovered) is .Some((fresh_addrs, fresh_from)) {
+        let extra = fetch_logs_for_addresses(url, fresh_from, to_block, fresh_addrs, suspect_log_count)?
+        for i in 0u64..extra.len() {
+            logs.push(extra[i].clone_val())
+        }
+    }
+    let blocks = group_logs_by_block(logs, filters, discovered)?
+    known = discovered
+    blocks
+}

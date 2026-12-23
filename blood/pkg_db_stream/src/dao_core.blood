@@ -1,0 +1,513 @@
+/// Core Ekubo event DAO inserts (`src/_shared/dao.ts`) and the unified `dao_apply_op`
+/// dispatcher covering every variant of `pkg_types.DaoOp`.
+namespace pkg_db_stream
+
+pub fn dao_insert_nonfungible_token_transfer(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    transfer: pkg_types.NonfungibleTokenTransfer,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 9] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(transfer.id),
+        pkg_types.param_numeric_u256(transfer.from_addr),
+        pkg_types.param_numeric_u256(transfer.to_addr),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO nonfungible_token_transfers (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token_id, from_address, to_address) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (chain_id, event_id) DO NOTHING",
+        params,
+        "insertNonfungibleTokenTransferEvent",
+    )?
+}
+
+pub fn dao_insert_position_minted_with_referrer(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.PositionMintedWithReferrerInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 8] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.token_id),
+        pkg_types.param_numeric_u256(ev.referrer),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO position_minted_with_referrer (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token_id, referrer) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        params,
+        "insertPositionMintedWithReferrerEvent",
+    )?
+}
+
+pub fn dao_insert_position_updated(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.PositionUpdatedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.locker),
+        pkg_types.param_numeric_u256(ev.params.salt),
+        pkg_types.param_i32(ev.params.bounds.lower),
+        pkg_types.param_i32(ev.params.bounds.upper),
+        pkg_types.param_numeric_i256(ev.params.liquidity_delta),
+        pkg_types.param_numeric_i256(ev.delta0),
+        pkg_types.param_numeric_i256(ev.delta1),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO position_updates (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, liquidity_delta, delta0, delta1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), $8, $9, $10, $11, $12, $13, $14)",
+        params,
+        "insertPositionUpdatedEvent",
+    )?
+}
+
+pub fn dao_insert_position_updated_with_synthetic_protocol_fees_paid(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.PositionUpdatedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.locker),
+        pkg_types.param_numeric_u256(ev.params.salt),
+        pkg_types.param_i32(ev.params.bounds.lower),
+        pkg_types.param_i32(ev.params.bounds.upper),
+        pkg_types.param_numeric_i256(ev.params.liquidity_delta),
+        pkg_types.param_numeric_i256(ev.delta0),
+        pkg_types.param_numeric_i256(ev.delta1),
+    ]
+    let sql = "WITH inserted_position_update AS (INSERT INTO position_updates (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, liquidity_delta, delta0, delta1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), $8, $9, $10, $11, $12, $13, $14)) INSERT INTO protocol_fees_paid (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, delta0, delta1) SELECT $1, $2, $3, $4, $5, $6, pool_key_id, $8, $9, $10, $11, FLOOR(($13 * fee_denominator) / (fee_denominator - fee)) - $13, FLOOR(($14 * fee_denominator) / (fee_denominator - fee)) - $14 FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7 AND fee != 0 AND $12 < 0::NUMERIC"
+    let _ = dao_exec_checked(
+        mut conn,
+        sql,
+        params,
+        "insertPositionUpdatedEventWithSyntheticProtocolFeesPaid",
+    )?
+}
+
+pub fn dao_insert_position_fees_collected(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.PositionFeesCollectedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 13] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.position_key.owner),
+        pkg_types.param_numeric_u256(ev.position_key.salt),
+        pkg_types.param_i32(ev.position_key.bounds.lower),
+        pkg_types.param_i32(ev.position_key.bounds.upper),
+        pkg_types.param_numeric_i256(ev.amount0),
+        pkg_types.param_numeric_i256(ev.amount1),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO position_fees_collected (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, delta0, delta1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), $8, $9, $10, $11, -$12, -$13)",
+        params,
+        "insertPositionFeesCollectedEvent",
+    )?
+}
+
+pub fn dao_insert_pool_initialized(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.PoolInitializedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let config_type = ev.pool_key.pool_config_type.as_str()
+    let params: [pg.Param; 18] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.pool_key.token0),
+        pkg_types.param_numeric_u256(ev.pool_key.token1),
+        pkg_types.param_numeric_u256(ev.pool_key.fee),
+        pkg_types.param_opt_i32(ev.pool_key.tick_spacing),
+        pkg_types.param_numeric_u256(ev.pool_key.extension),
+        pkg_types.param_numeric_u256(ev.fee_denominator),
+        pkg_types.param_numeric_opt_u256(ev.pool_key.pool_config),
+        pkg_types.param_text(config_type),
+        pkg_types.param_opt_i32(ev.pool_key.stableswap_center_tick),
+        pkg_types.param_opt_i16(ev.pool_key.stableswap_amplification),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_i32(ev.tick),
+    ]
+    let params19: [pg.Param; 19] = [
+        params[0u64].clone(), params[1u64].clone(), params[2u64].clone(), params[3u64].clone(),
+        params[4u64].clone(), params[5u64].clone(), params[6u64].clone(), params[7u64].clone(),
+        params[8u64].clone(), params[9u64].clone(), params[10u64].clone(), params[11u64].clone(),
+        params[12u64].clone(), params[13u64].clone(), params[14u64].clone(), params[15u64].clone(),
+        params[16u64].clone(), params[17u64].clone(),
+        pkg_types.param_numeric_u256(ev.sqrt_ratio),
+    ]
+    let sql = "WITH inserted AS (INSERT INTO pool_keys (chain_id, core_address, pool_id, token0, token1, fee, tick_spacing, pool_extension, fee_denominator, pool_config, pool_config_type, stableswap_center_tick, stableswap_amplification) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::pool_config_type, $12, $13) ON CONFLICT (chain_id, core_address, pool_id) DO NOTHING RETURNING pool_key_id), pool_key AS (SELECT pool_key_id FROM inserted UNION ALL SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $2 AND pk.pool_id = $3 LIMIT 1) INSERT INTO pool_initializations (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, tick, sqrt_ratio) SELECT $1, $14, $15, $16, $17, $2, pool_key.pool_key_id, $18, $19 FROM pool_key"
+    let _ = dao_exec_checked(mut conn, sql, params19, "insertPoolInitializedEvent")?
+}
+
+pub fn dao_insert_mev_capture_pool_key(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    core_address: uint.U256,
+    pool_id: uint.U256,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(core_address),
+        pkg_types.param_numeric_u256(pool_id),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO mev_capture_pool_keys (pool_key_id) (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $2 AND pool_id = $3) ON CONFLICT DO NOTHING",
+        params,
+        "insertMEVCapturePoolKey",
+    )?
+}
+
+pub fn dao_insert_zero_seed_launch_pool_key(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    core_address: uint.U256,
+    pool_id: uint.U256,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(core_address),
+        pkg_types.param_numeric_u256(pool_id),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO zero_seed_launch_pool_keys (pool_key_id) (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $2 AND pool_id = $3) ON CONFLICT DO NOTHING",
+        params,
+        "insertZeroSeedLaunchPoolKey",
+    )?
+}
+
+pub fn dao_insert_protocol_fees_withdrawn(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.ProtocolFeesWithdrawnInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 9] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.recipient),
+        pkg_types.param_numeric_u256(ev.token),
+        pkg_types.param_numeric_u256(ev.amount),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO protocol_fees_withdrawn (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, recipient, token, amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        params,
+        "insertProtocolFeesWithdrawn",
+    )?
+}
+
+pub fn dao_insert_protocol_fees_paid(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.ProtocolFeesPaidInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 13] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.locker),
+        pkg_types.param_numeric_u256(ev.salt),
+        pkg_types.param_i32(ev.bounds.lower),
+        pkg_types.param_i32(ev.bounds.upper),
+        pkg_types.param_numeric_i256(ev.delta0),
+        pkg_types.param_numeric_i256(ev.delta1),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO protocol_fees_paid (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, delta0, delta1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), $8, $9, $10, $11, $12, $13)",
+        params,
+        "insertProtocolFeesPaid",
+    )?
+}
+
+pub fn dao_insert_position_fees_withheld(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.PositionFeesWithheldInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    if ev.amount0.is_negative() || ev.amount1.is_negative() {
+        fail pkg_types.IndexerError.Validation("position_fees_withheld amounts must be non-negative")
+    }
+    if ev.amount0.is_zero() && ev.amount1.is_zero() {
+        return
+    }
+    let params: [pg.Param; 13] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.locker),
+        pkg_types.param_numeric_u256(ev.salt),
+        pkg_types.param_i32(ev.bounds.lower),
+        pkg_types.param_i32(ev.bounds.upper),
+        pkg_types.param_numeric_i256(ev.amount0),
+        pkg_types.param_numeric_i256(ev.amount1),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO position_fees_withheld (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, amount0, amount1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), $8, $9, $10, $11, $12, $13)",
+        params,
+        "insertPositionFeesWithheld",
+    )?
+}
+
+pub fn dao_insert_position_withdrawal_fees_withheld(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.PositionWithdrawalFeesWithheldInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    if ev.withdrawal_protocol_fee_divisor.is_zero() {
+        return
+    }
+    let params: [pg.Param; 14] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.locker),
+        pkg_types.param_numeric_u256(ev.salt),
+        pkg_types.param_i32(ev.bounds.lower),
+        pkg_types.param_i32(ev.bounds.upper),
+        pkg_types.param_numeric_i256(ev.amount0),
+        pkg_types.param_numeric_i256(ev.amount1),
+        pkg_types.param_numeric_u256(ev.withdrawal_protocol_fee_divisor),
+    ]
+    let sql = "WITH pool_key AS (SELECT pool_key_id, fee, fee_denominator FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), computed AS (SELECT pool_key_id, CASE WHEN $12 > 0 THEN CEIL(($12 * fee) / (fee_denominator * $14)) ELSE 0 END AS protocol_fee0, CASE WHEN $13 > 0 THEN CEIL(($13 * fee) / (fee_denominator * $14)) ELSE 0 END AS protocol_fee1 FROM pool_key) INSERT INTO position_fees_withheld (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, amount0, amount1) SELECT $1, $2, $3, $4, $5, $6, c.pool_key_id, $8, $9, $10, $11, c.protocol_fee0, c.protocol_fee1 FROM computed c WHERE c.protocol_fee0 <> 0 OR c.protocol_fee1 <> 0"
+    let _ = dao_exec_checked(
+        mut conn,
+        sql,
+        params,
+        "insertPositionWithdrawalFeesWithheld",
+    )?
+}
+
+pub fn dao_insert_extension_registered(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.ExtensionRegisteredInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 7] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.extension),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO extension_registrations (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_extension) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        params,
+        "insertExtensionRegistered",
+    )?
+}
+
+pub fn dao_insert_starknet_extension_call_points(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.StarknetExtensionCallPointsInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 8] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.extension),
+        pkg_types.param_i32(ev.call_points),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO starknet_extension_call_points (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_extension, call_points) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        params,
+        "insertStarknetExtensionCallPoints",
+    )?
+}
+
+pub fn dao_insert_fees_accumulated(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.FeesAccumulatedInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 9] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.amount0),
+        pkg_types.param_numeric_u256(ev.amount1),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO fees_accumulated (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, delta0, delta1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), $8, $9)",
+        params,
+        "insertFeesAccumulatedEvent",
+    )?
+}
+
+pub fn dao_insert_swapped(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    ev: pkg_types.SwapEventInsert,
+    key: pkg_types.EventKey,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let params: [pg.Param; 13] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(key.block_number),
+        pkg_types.param_i32(key.transaction_index),
+        pkg_types.param_i32(key.event_index),
+        pkg_types.param_numeric_u256(key.transaction_hash),
+        pkg_types.param_numeric_u256(key.emitter),
+        pkg_types.param_numeric_u256(ev.pool_id),
+        pkg_types.param_numeric_u256(ev.locker),
+        pkg_types.param_numeric_i256(ev.delta0),
+        pkg_types.param_numeric_i256(ev.delta1),
+        pkg_types.param_numeric_u256(ev.sqrt_ratio_after),
+        pkg_types.param_i32(ev.tick_after),
+        pkg_types.param_numeric_u256(ev.liquidity_after),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO swaps (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, delta0, delta1, sqrt_ratio_after, tick_after, liquidity_after) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), $8, $9, $10, $11, $12, $13)",
+        params,
+        "insertSwappedEvent",
+    )?
+}
+
+/// Executes any single `pkg_types.DaoOp` against PostgreSQL using the exact SQL from `dao.ts`.
+pub fn dao_apply_op(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    op: pkg_types.DaoOp,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    match op {
+        .NonfungibleTokenTransfer { key, data } => dao_insert_nonfungible_token_transfer(mut conn, chain_id, data, key)?,
+        .PositionMintedWithReferrer { key, data } => dao_insert_position_minted_with_referrer(mut conn, chain_id, data, key)?,
+        .PositionUpdated { key, data } => dao_insert_position_updated(mut conn, chain_id, data, key)?,
+        .PositionUpdatedWithSyntheticProtocolFeesPaid { key, data } => dao_insert_position_updated_with_synthetic_protocol_fees_paid(mut conn, chain_id, data, key)?,
+        .PositionFeesCollected { key, data } => dao_insert_position_fees_collected(mut conn, chain_id, data, key)?,
+        .PositionFeesWithheld { key, data } => dao_insert_position_fees_withheld(mut conn, chain_id, data, key)?,
+        .PositionWithdrawalFeesWithheld { key, data } => dao_insert_position_withdrawal_fees_withheld(mut conn, chain_id, data, key)?,
+        .PoolInitialized { key, data } => dao_insert_pool_initialized(mut conn, chain_id, data, key)?,
+        .MEVCapturePoolKey { core_address, pool_id } => dao_insert_mev_capture_pool_key(mut conn, chain_id, core_address, pool_id)?,
+        .ZeroSeedLaunchPoolKey { core_address, pool_id } => dao_insert_zero_seed_launch_pool_key(mut conn, chain_id, core_address, pool_id)?,
+        .MEVCaptureV21Pool { key, extension, pool_id } => dao_insert_mev_capture_v21_pool(mut conn, chain_id, extension, pool_id, key)?,
+        .MEVCaptureV21GateFailed { key, data } => dao_insert_mev_capture_v21_gate_failed(mut conn, chain_id, data, key)?,
+        .ProtocolFeesWithdrawn { key, data } => dao_insert_protocol_fees_withdrawn(mut conn, chain_id, data, key)?,
+        .ProtocolFeesPaid { key, data } => dao_insert_protocol_fees_paid(mut conn, chain_id, data, key)?,
+        .ExtensionRegistered { key, data } => dao_insert_extension_registered(mut conn, chain_id, data, key)?,
+        .StarknetExtensionCallPoints { key, data } => dao_insert_starknet_extension_call_points(mut conn, chain_id, data, key)?,
+        .FeesAccumulated { key, data } => dao_insert_fees_accumulated(mut conn, chain_id, data, key)?,
+        .Swapped { key, data } => dao_insert_swapped(mut conn, chain_id, data, key)?,
+        .TwammOrderUpdated { key, data } => dao_insert_twamm_order_updated(mut conn, chain_id, data, key)?,
+        .TwammOrderProceedsWithdrawn { key, data } => dao_insert_twamm_order_proceeds_withdrawn(mut conn, chain_id, data, key)?,
+        .TwammVirtualOrdersExecuted { key, data } => dao_insert_twamm_virtual_orders_executed(mut conn, chain_id, data, key)?,
+        .BoostedFeesDonated { key, data } => dao_insert_boosted_fees_donated(mut conn, chain_id, data, key)?,
+        .BoostedFeesPoolBoosted { key, data } => dao_insert_boosted_fees_pool_boosted(mut conn, chain_id, data, key)?,
+        .AuctionCompleted { key, data } => dao_insert_auction_completed(mut conn, chain_id, data, key)?,
+        .AuctionFundsAdded { key, data } => dao_insert_auction_funds_added(mut conn, chain_id, data, key)?,
+        .AuctionBoostStarted { key, data } => dao_insert_auction_boost_started(mut conn, chain_id, data, key)?,
+        .CreatorProceedsCollected { key, data } => dao_insert_creator_proceeds_collected(mut conn, chain_id, data, key)?,
+        .OracleSnapshot { key, data } => dao_insert_oracle_snapshot(mut conn, chain_id, data, key)?,
+        .IncentivesRefunded { key, data } => dao_insert_incentives_refunded(mut conn, chain_id, key, data)?,
+        .IncentivesFunded { key, data } => dao_insert_incentives_funded(mut conn, chain_id, key, data)?,
+        .TokenWrapperDeployed { key, data } => dao_insert_token_wrapper_deployed(mut conn, chain_id, key, data)?,
+        .Ve33StakeChanged { key, data } => dao_insert_ve33_stake_changed(mut conn, chain_id, key, data)?,
+        .Ve33VoteWeightApplied { key, data } => dao_insert_ve33_vote_weight_applied(mut conn, chain_id, key, data)?,
+        .Ve33PoolFeesAccounted { key, data } => dao_insert_ve33_pool_fees_accounted(mut conn, chain_id, key, data)?,
+        .Ve33PoolFeesClaimed { key, data } => dao_insert_ve33_pool_fees_claimed(mut conn, chain_id, key, data)?,
+        .Ve33EmissionsScheduled { key, data } => dao_insert_ve33_emissions_scheduled(mut conn, chain_id, key, data)?,
+        .Ve33PoolEmissionsAccrued { key, data } => dao_insert_ve33_pool_emissions_accrued(mut conn, chain_id, key, data)?,
+        .Ve33RewardsClaimed { key, data } => dao_insert_ve33_rewards_claimed(mut conn, chain_id, key, data)?,
+        .ZeroSeedLaunchTokenEvent { key, data } => dao_insert_zero_seed_launch_token_event(mut conn, chain_id, key, data)?,
+        .ZeroSeedLaunchCreated { key, data } => dao_insert_zero_seed_launch_created_event(mut conn, chain_id, key, data)?,
+        .ZeroSeedLaunchSwapped { key, data } => dao_insert_zero_seed_launch_swapped_event(mut conn, chain_id, key, data)?,
+        .ZeroSeedLaunchFeesClaimed { key, data } => dao_insert_zero_seed_launch_fees_claimed_event(mut conn, chain_id, key, data)?,
+        .ZeroSeedLaunchOwnerChanged { key, data } => dao_insert_zero_seed_launch_owner_changed_event(mut conn, chain_id, key, data)?,
+        .ZeroSeedLaunchFeesPaid { key, data } => dao_insert_zero_seed_launch_fees_paid_event(mut conn, chain_id, key, data)?,
+        .TokenRegistration { key, data } => dao_insert_token_registration(mut conn, chain_id, data, key)?,
+        .TokenRegistrationV3 { key, data } => dao_insert_token_registration_v3(mut conn, chain_id, data, key)?,
+        .StakerStaked { key, data } => dao_insert_staker_staked(mut conn, chain_id, data, key)?,
+        .StakerWithdrawn { key, data } => dao_insert_staker_withdrawn(mut conn, chain_id, data, key)?,
+        .GovernorReconfigured { key, data } => dao_insert_governor_reconfigured(mut conn, chain_id, data, key)?,
+        .GovernorProposed { key, data } => dao_insert_governor_proposed(mut conn, chain_id, data, key)?,
+        .GovernorCanceled { key, data } => dao_insert_governor_canceled(mut conn, chain_id, data, key)?,
+        .GovernorVoted { key, data } => dao_insert_governor_voted(mut conn, chain_id, data, key)?,
+        .GovernorExecuted { key, data } => dao_insert_governor_executed(mut conn, chain_id, data, key)?,
+        .GovernorProposalDescribed { key, data } => dao_insert_governor_proposal_described(mut conn, chain_id, data, key)?,
+        .LimitOrderPlaced { key, data } => dao_insert_limit_order_placed(mut conn, chain_id, data, key)?,
+        .LimitOrderClosed { key, data } => dao_insert_limit_order_closed(mut conn, chain_id, data, key)?,
+        .EvmLimitOrderTake { key, data } => dao_insert_evm_limit_order_take(mut conn, chain_id, data, key)?,
+        .EvmLimitOrderSetBatch { key, data } => dao_insert_evm_limit_order_set_batch(mut conn, chain_id, data, key)?,
+        .SplineLiquidityUpdated { key, data } => dao_insert_spline_liquidity_updated(mut conn, chain_id, data, key)?,
+        .LaunchyEvent { key, data, pin } => dao_insert_launchy_event(mut conn, chain_id, key, data, pin)?,
+    }
+}

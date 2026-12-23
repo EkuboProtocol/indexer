@@ -1,0 +1,327 @@
+/// Price persistence SQL (`src/price-sync/persistPriceUpdates.ts`), expiration
+/// refresh (`refresh_expired_erc20_token_latest_prices`), `last_stored_price_at`
+/// resume helper, and HTTP JSON helper (`src/price-sync/http.ts`).
+namespace pkg_price_monitor
+
+pub const PRICE_HTTP_TIMEOUT_MS: u64 = 30_000u64
+pub const QUOTER_HTTP_TIMEOUT_MS: u64 = 10_000u64
+
+@derive(Eq, Show)
+pub struct ValidatedPriceRow {
+    pub chain_id: i64
+    pub token_address_dec: str
+    pub timestamp_iso: str
+    pub source: str
+    pub usd_price: f64
+    pub valid_until_iso: str
+}
+
+/// Validates one `PriceUpdate` and converts it to its exact SQL row tuple,
+/// matching `src/price-sync/persistPriceUpdates.ts::toPriceRow`.
+pub fn to_price_row(
+    source: str,
+    update: PriceUpdate,
+    default_validity_ms: i64,
+) -> ValidatedPriceRow fails { PriceSyncError } {
+    if !is_finite_f64(update.usd_price) || update.usd_price <= 0.0 {
+        fail PriceSyncError.new(source, "persist price updates", "Invalid USD price: ${update.usd_price}")
+    }
+    let valid_until_ms = match update.valid_until_ms {
+        .Some(v) => v,
+        .None => update.timestamp_ms + default_validity_ms,
+    }
+    if valid_until_ms <= update.timestamp_ms {
+        fail PriceSyncError.new(source, "persist price updates", "Invalid price update validity horizon")
+    }
+    ValidatedPriceRow {
+        chain_id: update.chain_id,
+        token_address_dec: std.text.show(update.token_address),
+        timestamp_iso: pkg_types.format_iso8601_utc_ms(update.timestamp_ms),
+        source: source.clone(),
+        usd_price: update.usd_price,
+        valid_until_iso: pkg_types.format_iso8601_utc_ms(valid_until_ms),
+    }
+}
+
+/// Validates an entire batch before issuing any SQL statement.
+pub fn validate_price_batch(
+    source: str,
+    updates: [PriceUpdate],
+    default_validity_ms: i64,
+) -> Vec<ValidatedPriceRow> fails { PriceSyncError } {
+    let rows: Vec<ValidatedPriceRow> = Vec.with_capacity(updates.len())
+    for i in 0u64..updates.len() {
+        rows.push(to_price_row(source, updates[i], default_validity_ms)?)
+    }
+    rows
+}
+
+/// Encodes a PostgreSQL `text[]` / `numeric[]` / `timestamptz[]` / `float8[]` array literal.
+priv fn param_array_with_oid(oid: u32, items: [str], quote: bool) -> pg.Param {
+    let out = std.bytes.Bytes.with_capacity(items.len() * 16u64 + 2u64)
+    out.push_byte('{')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let s = items[i]
+        if quote {
+            out.push_byte('"')
+            for j in 0u64..s.len() {
+                let b = s.byte(j)
+                if b == '"' || b == '\\' {
+                    out.push_byte('\\')
+                }
+                out.push_byte(b)
+            }
+            out.push_byte('"')
+        } else {
+            out.push_str(s)
+        }
+    }
+    out.push_byte('}')
+    pg.Param.ext(oid, false, .Some(out.into_vec()))
+}
+
+pub fn param_numeric_dec_array(items: [str]) -> pg.Param {
+    // PG numeric[] OID = 1231
+    param_array_with_oid(1231u32, items, false)
+}
+
+pub fn param_timestamptz_array(items: [str]) -> pg.Param {
+    // PG timestamptz[] OID = 1185
+    param_array_with_oid(1185u32, items, true)
+}
+
+pub fn param_f64_array(items: [f64]) -> pg.Param {
+    let strs: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        strs.push(std.text.show(items[i]))
+    }
+    // PG float8[] OID = 1022
+    param_array_with_oid(1022u32, strs, false)
+}
+
+pub const PERSIST_PRICE_UPDATES_SQL: str = "INSERT INTO erc20_tokens_usd_prices (chain_id, token_address, \"timestamp\", source, value, valid_until) SELECT data.chain_id, data.token_address, data.timestamp, data.source, data.usd_price, data.valid_until FROM unnest($1::int8[], $2::numeric[], $3::timestamptz[], $4::text[], $5::double precision[], $6::timestamptz[]) AS data (chain_id, token_address, timestamp, source, usd_price, valid_until) JOIN erc20_tokens AS t ON t.chain_id = data.chain_id AND t.token_address = data.token_address"
+
+/// Single-statement batch insert into `erc20_tokens_usd_prices` with 100% SQL parity.
+pub fn persist_price_updates(
+    mut conn: pg.Conn,
+    source: str,
+    updates: [PriceUpdate],
+    default_validity_ms: i64,
+) -> i64 needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+    if updates.is_empty() {
+        return 0i64
+    }
+    let rows = validate_price_batch(source, updates, default_validity_ms)?
+    let n = rows.len()
+    let c_chains: Vec<i64> = Vec.with_capacity(n)
+    let c_addrs: Vec<str> = Vec.with_capacity(n)
+    let c_ts: Vec<str> = Vec.with_capacity(n)
+    let c_srcs: Vec<str> = Vec.with_capacity(n)
+    let c_vals: Vec<f64> = Vec.with_capacity(n)
+    let c_valid: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        c_chains.push(rows[i].chain_id)
+        c_addrs.push(rows[i].token_address_dec.clone())
+        c_ts.push(rows[i].timestamp_iso.clone())
+        c_srcs.push(rows[i].source.clone())
+        c_vals.push(rows[i].usd_price)
+        c_valid.push(rows[i].valid_until_iso.clone())
+    }
+    let params: [pg.Param; 6] = [
+        pkg_types.param_i64_array(c_chains),
+        param_numeric_dec_array(c_addrs),
+        param_timestamptz_array(c_ts),
+        pkg_types.param_text_array(c_srcs),
+        param_f64_array(c_vals),
+        param_timestamptz_array(c_valid),
+    ]
+    try {
+        conn.exec(PERSIST_PRICE_UPDATES_SQL, params, 0u64, .None)?
+    } catch {
+        e => fail PriceSyncError.new(source, "persist ${n} price updates", "${e}"),
+    }
+}
+
+/// Calls `SELECT refresh_expired_erc20_token_latest_prices()` (`expirationLoop`).
+pub fn refresh_expired_prices(
+    mut conn: pg.Conn,
+) needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+    try {
+        let _ = conn.simple_query("SELECT refresh_expired_erc20_token_latest_prices()")?
+    } catch {
+        e => fail PriceSyncError.new("expiry", "refresh expired token prices", "${e}"),
+    }
+}
+
+/// Exact parity with `lastStoredPriceAt(sql, job)` for `resume_from_last_run` jobs.
+pub fn last_stored_price_at(
+    mut conn: pg.Conn,
+    source: str,
+    chain_ids: [i64],
+) -> Option<i64> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+    let sql = "SELECT max(\"timestamp\")::text AS last FROM erc20_tokens_latest_price_by_source WHERE source = $1 AND chain_id = ANY($2::int8[])"
+    let params: [pg.Param; 2] = [
+        pkg_types.param_text(source),
+        pkg_types.param_i64_array(chain_ids),
+    ]
+    let res = try {
+        conn.query(sql, params, 0u64, .None)?
+    } catch {
+        e => fail PriceSyncError.new(source, "read the newest ${source} price", "${e}"),
+    }
+    if res.rows.is_empty() {
+        return .None
+    }
+    let s_opt = try {
+        pkg_types.cell_opt_str(res.rows[0u64], 0u64, "last")?
+    } catch {
+        e => fail PriceSyncError.new(source, "read the newest ${source} price", "${e}"),
+    }
+    match s_opt {
+        .Some(s) => parse_iso8601_utc_ms(s),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP JSON client helpers (`src/price-sync/http.ts`)
+// ---------------------------------------------------------------------------
+
+pub struct HttpHeaderKV {
+    pub name: str
+    pub value: str
+}
+
+/// Performs an HTTP GET returning the UTF-8 response body on 2xx, or failing with
+/// `PriceSyncError` whose message starts with `<status> <body>` (preserving
+/// `429 ... "error_code":10006` for `is_monthly_quota_error`!).
+pub fn fetch_json_text(
+    source: str,
+    operation: str,
+    url: str,
+    extra_headers: [HttpHeaderKV],
+    referrer: Option<str>,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+    let timeout = http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    let req = try {
+        let r = http.ClientRequest.get(url)
+            .with_header("Accept", "application/json")?
+            .with_timeout(timeout)
+        if referrer is .Some(ref_val) {
+            r = r.with_header("Referer", ref_val)?
+        }
+        for i in 0u64..extra_headers.len() {
+            r = r.with_header(extra_headers[i].name, extra_headers[i].value)?
+        }
+        r
+    } catch {
+        e => fail PriceSyncError.new(source, operation, "invalid request header: ${e}"),
+    }
+    let cfg = pkg_types.default_http_fetch_config()
+    let resp = try {
+        provide { http.DnsLookup, http.ClientFetch(cfg) } {
+            http.Client.execute(req)?
+        }
+    } catch {
+        e => fail PriceSyncError.new(source, operation, "${e}"),
+    }
+    let body_res: Result<str, str> = try {
+        Result.Ok(resp.text()?)
+    } catch {
+        e => Result.Err("${e}"),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let err_body = match body_res {
+            .Ok(b) => b,
+            .Err(msg) => "<undecodable response body: ${msg}>",
+        }
+        fail PriceSyncError.new(source, operation, "${resp.status}: ${err_body}")
+    }
+    let body = match body_res {
+        .Ok(b) => b,
+        .Err(msg) => fail PriceSyncError.new(source, operation, "failed to decode UTF-8 response body: ${msg}"),
+    }
+    if pkg_types.trim_ws(body).is_empty() {
+        fail PriceSyncError.new(source, operation, "empty HTTP response body")
+    }
+    body
+}
+
+/// Performs an HTTP POST with JSON body returning the UTF-8 response body on 2xx.
+pub fn post_json_text(
+    source: str,
+    operation: str,
+    url: str,
+    json_body: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+    let timeout = http.ClientTimeout {
+        connect_ms: timeout_ms,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_header("Accept", "application/json")?
+            .with_header("Content-Type", "application/json")?
+            .with_json_body(json_body)
+            .with_timeout(timeout)
+    } catch {
+        e => fail PriceSyncError.new(source, operation, "invalid request header: ${e}"),
+    }
+    let cfg = pkg_types.default_http_fetch_config()
+    let resp = try {
+        provide { http.DnsLookup, http.ClientFetch(cfg) } {
+            http.Client.execute(req)?
+        }
+    } catch {
+        e => fail PriceSyncError.new(source, operation, "${e}"),
+    }
+    let body_res: Result<str, str> = try {
+        Result.Ok(resp.text()?)
+    } catch {
+        e => Result.Err("${e}"),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        let err_body = match body_res {
+            .Ok(b) => b,
+            .Err(msg) => "<undecodable response body: ${msg}>",
+        }
+        fail PriceSyncError.new(source, operation, "${resp.status}: ${err_body}")
+    }
+    let body = match body_res {
+        .Ok(b) => b,
+        .Err(msg) => fail PriceSyncError.new(source, operation, "failed to decode UTF-8 response body: ${msg}"),
+    }
+    if pkg_types.trim_ws(body).is_empty() {
+        fail PriceSyncError.new(source, operation, "empty HTTP response body")
+    }
+    body
+}
+
+/// Minimal percent-encoder for URL query parameter values (keeps unreserved + `,`).
+pub fn percent_encode_query_keep_commas(s: str) -> str {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~' || b == ','
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 0x0f).to_u64()])
+        }
+    }
+    out.to_str() ?? s
+}

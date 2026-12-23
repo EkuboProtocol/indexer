@@ -1,0 +1,298 @@
+/// PostgreSQL `COPY OUT` and `COPY IN` streaming sub-protocol helpers.
+namespace pg
+
+priv const COPY_BOTH_TAG: u8 = 'W'
+
+priv enum CopyOutStep {
+    Data(Vec<u8>),
+    Done,
+    ServerErr(ServerError),
+}
+
+priv fn drain_after_error(mut c: Conn, move first: ServerError) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let saved: Option<ServerError> = .Some(move first)
+    while true {
+        let msg: BackendMsg = read_non_async_preserving_err(mut c, mut saved)?
+        match move msg {
+            .ErrorResponse(_) | .CopyData { .. } | .CopyDone | .CommandComplete { .. } => (),
+            .ReadyForQuery { status } => {
+                conn_set_tx_status(mut c, status)
+                let out: Option<ServerError> = std.mem.replace<Option<ServerError>>(mut saved, .None)
+                if out is .Some(srv) {
+                    fail Error.Server(move srv)
+                }
+                fail Error.Protocol("missing server error")
+            }
+            _ => {
+                conn_mark_closed(mut c)
+                let out: Option<ServerError> = std.mem.replace<Option<ServerError>>(mut saved, .None)
+                if out is .Some(srv) {
+                    fail Error.Server(move srv)
+                }
+                fail Error.Protocol("unexpected backend message while draining COPY error")
+            }
+        }
+    }
+}
+
+priv fn copy_expect_start(mut c: Conn, want_in: bool, sql: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_send_simple_query(mut c, sql)?
+    match conn_read_non_async(mut c)? {
+        .CopyInResponse { .. } => if !want_in { fail conn_protocol_err(mut c, "expected CopyOutResponse, got CopyInResponse") },
+        .CopyOutResponse { .. } => if want_in { fail conn_protocol_err(mut c, "expected CopyInResponse, got CopyOutResponse") },
+        .ErrorResponse(srv) => drain_after_error(mut c, move srv)?,
+        .Unknown { tag } => {
+            if tag == COPY_BOTH_TAG {
+                conn_mark_closed(mut c)
+                fail Error.Unsupported("CopyBothResponse is not supported")
+            }
+            fail conn_protocol_err(mut c, "unexpected backend message starting COPY")
+        }
+        _ => fail conn_protocol_err(mut c, if want_in { "expected CopyInResponse" } else { "expected CopyOutResponse" }),
+    }
+}
+
+priv fn copy_out_next(mut c: Conn) -> CopyOutStep needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match conn_read_non_async(mut c)? {
+        .CopyData { data } => .Data(move data),
+        .CopyDone => .Done,
+        .ErrorResponse(srv) => .ServerErr(move srv),
+        _ => fail conn_protocol_err(mut c, "unexpected backend message during COPY OUT"),
+    }
+}
+
+priv fn copy_finish_to_ready(mut c: Conn) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let rows: u64 = 0u64
+    let first_err: Option<ServerError> = .None
+    while true {
+        let msg: BackendMsg = read_non_async_preserving_err(mut c, mut first_err)?
+        match move msg {
+            .CommandComplete { tag } => {
+                let _ = apply_tag_invalidation(mut c, tag)
+                let parsed: i64 = parse_command_tag_rows(tag)
+                if parsed > 0i64 {
+                    rows = parsed.to_u64()
+                }
+            }
+            .ErrorResponse(srv) => {
+                if first_err is .None {
+                    first_err = .Some(move srv)
+                }
+            }
+            .ReadyForQuery { status } => {
+                conn_set_tx_status(mut c, status)
+                if first_err is .Some(srv) {
+                    fail Error.Server(move srv)
+                }
+                return rows
+            }
+            _ => fail conn_protocol_err(mut c, "unexpected backend message finishing COPY")
+        }
+    }
+    rows
+}
+
+priv fn copy_drain_quiet(mut c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    if c.is_closed() { return }
+    while true {
+        match (try conn_read_non_async(mut c)) {
+            .Err(_) => { conn_mark_closed(mut c); return }
+            .Ok(msg) => match move msg {
+                .CopyData { .. } | .CopyDone | .CommandComplete { .. } | .ErrorResponse(_) => (),
+                .ReadyForQuery { status } => {
+                    conn_set_tx_status(mut c, status)
+                    return
+                }
+                _ => {
+                    conn_mark_closed(mut c)
+                    return
+                }
+            },
+        }
+    }
+}
+
+/// Streams a `COPY ... TO STDOUT` statement, invoking `on_chunk` for each `CopyData` payload.
+/// Returns the row count parsed from `CommandComplete` (`0` if absent). If `on_chunk` fails, the
+/// remaining `COPY OUT` stream is drained to `ReadyForQuery` (or `c` is marked closed on I/O or
+/// protocol error) before propagating the callback's error.
+@inline
+pub fn Conn.copy_out(
+    mut c: Conn,
+    sql: str,
+    on_chunk: |[u8]| -> () from { on_chunk } fails E,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error, E } {
+    copy_expect_start(mut c, false, sql)?
+    let finished: bool = false
+    defer {
+        if !finished {
+            copy_drain_quiet(mut c)
+        }
+    }
+    let srv_err: Option<ServerError> = .None
+    while true {
+        match copy_out_next(mut c)? {
+            .Data(chunk) => on_chunk(chunk.view_of())?,
+            .Done => break,
+            .ServerErr(srv) => {
+                srv_err = .Some(move srv)
+                break
+            }
+        }
+    }
+    finished = true
+    if srv_err is .Some(srv) {
+        drain_after_error(mut c, move srv)?
+        return 0u64
+    }
+    copy_finish_to_ready(mut c)?
+}
+
+/// Executes a `COPY ... TO STDOUT` statement and returns all `CopyData` chunks collected in memory.
+pub fn Conn.copy_out_chunks(mut c: Conn, sql: str) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    copy_expect_start(mut c, false, sql)?
+    let out: Vec<Vec<u8>> = []
+    let srv_err: Option<ServerError> = .None
+    while true {
+        match copy_out_next(mut c)? {
+            .Data(chunk) => out.push(move chunk),
+            .Done => break,
+            .ServerErr(srv) => {
+                srv_err = .Some(move srv)
+                break
+            }
+        }
+    }
+    if srv_err is .Some(srv) {
+        drain_after_error(mut c, move srv)?
+        return out
+    }
+    let _ = copy_finish_to_ready(mut c)?
+    out
+}
+
+priv fn copy_abort_conn(mut c: Conn, reason: str) needs { std.sys.Net, std.sys.Poll } {
+    if c.is_closed() { return }
+    let sent: Result<(), Error> = try {
+        conn_send_copy_fail(mut c, reason)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match sent {
+        .Ok(()) => copy_drain_quiet(mut c),
+        .Err(_) => conn_mark_closed(mut c),
+    }
+}
+
+/// Linear push-style handle for an active `COPY ... FROM STDIN` stream.
+/// Owns `Conn` so callers cannot interleave queries mid-COPY; consume via `CopyIn.finish` or
+/// `CopyIn.abort` to reclaim the `Conn`.
+pub linear struct CopyIn {
+    priv conn: Conn,
+    priv io_failed: bool,
+}
+
+/// Outcome of `CopyIn.open`, always returning the linear `Conn` on error.
+pub enum CopyInOpen {
+    Opened { writer: CopyIn },
+    Failed { conn: Conn, error: Error },
+}
+
+/// Starts a `COPY ... FROM STDIN` session, taking ownership of `c` into a `CopyIn` handle.
+pub fn CopyIn.open(move c: Conn, sql: str) -> CopyInOpen needs { std.sys.Net, std.sys.Poll } {
+    let started: Result<(), Error> = try {
+        copy_expect_start(mut c, true, sql)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    match started {
+        .Ok(()) => CopyInOpen.Opened { writer: CopyIn { conn: move c, io_failed: false } },
+        .Err(error) => CopyInOpen.Failed { conn: move c, error },
+    }
+}
+
+/// Writes `data` as one or more `CopyData` (`'d'`) frames to the active `COPY IN` stream.
+pub fn CopyIn.write(mut w: CopyIn, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let res: Result<(), Error> = try {
+        conn_send_copy_data(mut w.conn, data)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if res is .Err(err) {
+        w.io_failed = true
+        fail err
+    }
+}
+
+/// Finishes `w` by sending `CopyDone` (`'c'`) and draining to `ReadyForQuery`, returning `Conn`.
+pub fn CopyIn.finish(move w: CopyIn) -> (Conn, Result<u64, Error>) needs { std.sys.Net, std.sys.Poll } {
+    let CopyIn { conn, io_failed } = move w
+    if io_failed || conn.is_closed() {
+        conn_mark_closed(mut conn)
+        return (conn, .Err(.Closed))
+    }
+    let res: Result<u64, Error> = try {
+        conn_send_copy_done(mut conn)?
+        .Ok(copy_finish_to_ready(mut conn)?)
+    } catch { err => .Err(err) }
+    (conn, res)
+}
+
+/// Aborts `w` by sending `CopyFail` (`'f'`) (unless an I/O error already closed the connection)
+/// and draining to `ReadyForQuery`, returning `Conn`.
+pub fn CopyIn.abort(move w: CopyIn, reason: str) -> Conn needs { std.sys.Net, std.sys.Poll } {
+    let CopyIn { conn, io_failed } = move w
+    if io_failed || conn.is_closed() {
+        conn_mark_closed(mut conn)
+        return conn
+    }
+    copy_abort_conn(mut conn, reason)
+    conn
+}
+
+/// Runs a streaming `COPY ... FROM STDIN` statement without buffering the whole payload.
+/// Repeatedly clears `buf` and invokes `next_chunk(mut buf)`: return `true` to transmit `buf`
+/// as `CopyData` (`'d'`), or `false` when all data has been produced (any bytes written before
+/// returning `false` are ignored). Sends `CopyDone` (`'c'`) and drains to `ReadyForQuery` on
+/// completion; if `next_chunk` fails, sends `CopyFail` (`'f'`), drains to `ReadyForQuery`, and
+/// preserves the original error `E`.
+@inline
+pub fn Conn.copy_in(
+    mut c: Conn,
+    sql: str,
+    next_chunk: |mut Vec<u8>| -> bool from { next_chunk } fails E,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error, E } {
+    copy_expect_start(mut c, true, sql)?
+    let done: bool = false
+    let io_failed: bool = false
+    defer {
+        if !done && !io_failed {
+            copy_abort_conn(mut c, "copy aborted by client")
+        }
+    }
+    let buf: Vec<u8> = []
+    while true {
+        buf.clear()
+        let more: bool = next_chunk(mut buf)?
+        if !more { break }
+        let wr: Result<(), Error> = try {
+            conn_send_copy_data(mut c, buf.view_of())?
+            .Ok(())
+        } catch { err => .Err(err) }
+        if wr is .Err(err) {
+            io_failed = true
+            fail err
+        }
+    }
+    done = true
+    conn_send_copy_done(mut c)?
+    copy_finish_to_ready(mut c)?
+}
+
+/// Runs a `COPY ... FROM STDIN` statement by sending each slice in `chunks` as `CopyData`,
+/// then `CopyDone`, returning the row count from `CommandComplete`.
+pub fn Conn.copy_in_chunks(mut c: Conn, sql: str, chunks: [Vec<u8>]) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    copy_expect_start(mut c, true, sql)?
+    for i in 0u64..chunks.len() {
+        conn_send_copy_data(mut c, chunks[i].view_of())?
+    }
+    conn_send_copy_done(mut c)?
+    copy_finish_to_ready(mut c)?
+}

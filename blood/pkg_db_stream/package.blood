@@ -1,0 +1,13 @@
+Package {
+    name: "pkg_db_stream"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "abi", source: .Path { path: "../abi" } }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "pg", source: .Path { path: "../pg" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pkg_types", source: .Path { path: "../pkg_types" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

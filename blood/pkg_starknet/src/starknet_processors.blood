@@ -1,0 +1,696 @@
+/// All 29 Starknet event processors in exact `createEventProcessors` array order
+/// (`filter id = 1..29`), including stateful `pending_position_fees_collected` +
+/// `SavedBalance` (`PROTOCOL_FEES_SALT`) withholding correlation within `(block_number, transaction_index)`.
+/// Mirrors `src/starknet/eventProcessors.ts`.
+namespace pkg_starknet
+
+pub const ORDINARY_PROCESSOR_COUNT: u32 = 29u32
+
+pub const SEL_EXT_CALL_POINTS: uint.U256 = uint.U256.from_limbs([0xcca5b8a4874fd104u64, 0xf718fcaf84ec8f5bu64, 0x7771d34d45fd58a5u64, 0x038a9213201ed0d6u64])
+pub const SEL_TRANSFER: uint.U256 = uint.U256.from_limbs([0xebf108d12e6196e9u64, 0x3a539b8c9f14bf31u64, 0x842a3121e8ddfd43u64, 0x0099cd8bde557814u64])
+pub const SEL_POSITION_UPDATED: uint.U256 = uint.U256.from_limbs([0x0fb343a4a395946eu64, 0xc163e419c808c983u64, 0xce791fabf3b04090u64, 0x03a7adca3546c213u64])
+pub const SEL_POSITION_FEES_COLLECTED: uint.U256 = uint.U256.from_limbs([0x50e7ba1e6c291100u64, 0xbfcc7206aa12d61cu64, 0xbdaa4a60612f87fau64, 0x0096982abd597114u64])
+pub const SEL_SWAPPED: uint.U256 = uint.U256.from_limbs([0xbbeb950cdbd9a870u64, 0xd0151823d573537fu64, 0xa4ac4279765f09f4u64, 0x0157717768aca88du64])
+pub const SEL_POOL_INITIALIZED: uint.U256 = uint.U256.from_limbs([0x56da21d7bb9da5f1u64, 0xf450fd6efb6ed6eau64, 0x9b97c76ccea317c7u64, 0x025ccf80ee62b2cau64])
+pub const SEL_PROTOCOL_FEES_WITHDRAWN: uint.U256 = uint.U256.from_limbs([0x0ee0f7bfbb7b824au64, 0x6a7da6b0735605fbu64, 0xd5c3cc8dc3944335u64, 0x00291697c8230383u64])
+pub const SEL_PROTOCOL_FEES_PAID: uint.U256 = uint.U256.from_limbs([0xae0d22721c96c4e5u64, 0xfa81e57e5c19bb6bu64, 0xd1555bb3c9b2346au64, 0x005dacf59794364au64])
+pub const SEL_SAVED_BALANCE: uint.U256 = uint.U256.from_limbs([0x28e22f09c64ad2eeu64, 0x516b51e5d994a49du64, 0x9caf95a4618ebfd1u64, 0x0048796a25e5ceacu64])
+pub const SEL_FEES_ACCUMULATED: uint.U256 = uint.U256.from_limbs([0xd73f9025d56957aau64, 0x0b2c6b539a2359e8u64, 0xfc9117ed0f7ba481u64, 0x0237e5e0677822acu64])
+pub const SEL_TOKEN_REGISTRATION: uint.U256 = uint.U256.from_limbs([0x5f0c6764cb805d74u64, 0x81d77aeee47d9a84u64, 0x85c5ac763fa25733u64, 0x003ea44da5af08f9u64])
+pub const SEL_ORDER_UPDATED: uint.U256 = uint.U256.from_limbs([0xa0e4ac2d652d359eu64, 0x3daff6e7a43ab021u64, 0xb350963a7dea3949u64, 0x00b670ed7b7ee8ccu64])
+pub const SEL_ORDER_PROCEEDS_WITHDRAWN: uint.U256 = uint.U256.from_limbs([0xcf19c6801dff89b5u64, 0xf3639fcae5dc1fe4u64, 0xe323cea942b41f67u64, 0x03e074150c5906b2u64])
+pub const SEL_VIRTUAL_ORDERS_EXECUTED: uint.U256 = uint.U256.from_limbs([0x1f86c5b7b2e6840fu64, 0x57dc0dbf96f423dbu64, 0x70dd3c2b3e6d05f4u64, 0x029416aa69fb4a52u64])
+pub const SEL_STAKED: uint.U256 = uint.U256.from_limbs([0xc40fec46745a9ebeu64, 0x331e58193489e54au64, 0x8e59febfb2e8a399u64, 0x024fdaadc324c3bbu64])
+pub const SEL_WITHDRAWN: uint.U256 = uint.U256.from_limbs([0xba100392b5a70248u64, 0x17c4ded24551c781u64, 0xaab90d4abc1c0cadu64, 0x036a4d15ab9e146fu64])
+pub const SEL_GOV_PROPOSED: uint.U256 = uint.U256.from_limbs([0x1489ed74951cba3fu64, 0x9ebbedc6cf74ed8du64, 0x4803e72b284c81beu64, 0x02a98c37f5b13fe1u64])
+pub const SEL_GOV_CANCELED: uint.U256 = uint.U256.from_limbs([0xf85fcb721f689192u64, 0x17aef2368cd22a19u64, 0x42f6ce99670de848u64, 0x00ad1f80a0e6ac2du64])
+pub const SEL_GOV_THRESHOLD_BREACHED: uint.U256 = uint.U256.from_limbs([0xb359a20144a99bafu64, 0x14f7eb6207978c7eu64, 0xac21648d8b870247u64, 0x00da0eb1cb71bdbfu64])
+pub const SEL_GOV_VOTED: uint.U256 = uint.U256.from_limbs([0x25d08f88410fb162u64, 0xe190864f1543dd80u64, 0x0d3e0004024ba7b8u64, 0x005c9afac1c510b5u64])
+pub const SEL_GOV_EXECUTED: uint.U256 = uint.U256.from_limbs([0xca5d60d4787aab78u64, 0xa0a28cee0476cd52u64, 0x4b2b85c6d8b21d5fu64, 0x01f4317aae43f6c2u64])
+pub const SEL_GOV_DESCRIBED: uint.U256 = uint.U256.from_limbs([0xf02816d13768e7a9u64, 0xa9148c9127101228u64, 0x9d5b77de7576b06au64, 0x008643a1c8a46118u64])
+pub const SEL_GOV_RECONFIGURED: uint.U256 = uint.U256.from_limbs([0x016982a59f1ac9fbu64, 0x76eca4e885bad73du64, 0x169e139e241db745u64, 0x02b9973fd701ab68u64])
+pub const SEL_ORACLE_SNAPSHOT: uint.U256 = uint.U256.from_limbs([0xdd65b65d0582238bu64, 0x5cef7b24ec07a60cu64, 0xee9212a69cdb7241u64, 0x0385e1b60fdfb8aeu64])
+pub const SEL_LIMIT_ORDER_PLACED: uint.U256 = uint.U256.from_limbs([0xf1d7cf9e1ce6f7cbu64, 0x30edebbc3bd5617bu64, 0xa394fc8729e7e26eu64, 0x03b935dbbdb7f463u64])
+pub const SEL_LIMIT_ORDER_CLOSED: uint.U256 = uint.U256.from_limbs([0xbf636eab7517c4aeu64, 0x23c0c7d93b4de1d8u64, 0x3e3fc303198bb0a5u64, 0x0196e77c6eab9228u64])
+pub const SEL_SPLINE_LIQUIDITY_UPDATED: uint.U256 = uint.U256.from_limbs([0x508001db3c822b5du64, 0x0e3ed06fb6545850u64, 0x5e271dd20fc0651fu64, 0x0203c047cc01ab42u64])
+
+@derive(Eq, Show)
+pub struct StarknetStreamFilter {
+    pub id: u32
+    pub from_block: Option<i64> = .None
+    pub from_address: Option<uint.U256> = .None
+    pub keys: Vec<uint.U256>
+}
+
+pub fn StarknetStreamFilter.with_address_and_key(id: u32, addr: uint.U256, key: uint.U256) -> StarknetStreamFilter {
+    StarknetStreamFilter {
+        id,
+        from_block: .None,
+        from_address: .Some(addr),
+        keys: [key],
+    }
+}
+
+pub fn StarknetStreamFilter.with_key_only(id: u32, key: uint.U256) -> StarknetStreamFilter {
+    StarknetStreamFilter {
+        id,
+        from_block: .None,
+        from_address: .None,
+        keys: [key],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StarknetEventProcessorConfig {
+    pub nft_address: uint.U256
+    pub core_address: uint.U256
+    pub positions_address: uint.U256
+    pub token_registry_address: uint.U256
+    pub token_registry_v2_address: uint.U256
+    pub token_registry_v3_address: uint.U256
+    pub twamm_address: uint.U256
+    pub staker_address: uint.U256
+    pub governor_address: uint.U256
+    pub oracle_address: uint.U256
+    pub limit_orders_address: uint.U256
+    pub spline_liquidity_provider_address: uint.U256
+}
+
+priv fn load_required_felt(env: pkg_types.EnvMap, name: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    match pkg_types.load_optional_felt_u256(env, name)? {
+        .Some(v) => v,
+        .None => fail pkg_types.IndexerError.Config("Missing or invalid Starknet contract address ${name}"),
+    }
+}
+
+/// Loads all 12 required Starknet contract addresses matching `createStarknetProcessors` in `src/starknet.ts`.
+pub fn load_starknet_processor_config(env: pkg_types.EnvMap) -> StarknetEventProcessorConfig fails { pkg_types.IndexerError } {
+    StarknetEventProcessorConfig {
+        nft_address: load_required_felt(env, "NFT_ADDRESS")?,
+        core_address: load_required_felt(env, "CORE_ADDRESS")?,
+        positions_address: load_required_felt(env, "POSITIONS_ADDRESS")?,
+        token_registry_address: load_required_felt(env, "TOKEN_REGISTRY_ADDRESS")?,
+        token_registry_v2_address: load_required_felt(env, "TOKEN_REGISTRY_V2_ADDRESS")?,
+        token_registry_v3_address: load_required_felt(env, "TOKEN_REGISTRY_V3_ADDRESS")?,
+        twamm_address: load_required_felt(env, "TWAMM_ADDRESS")?,
+        staker_address: load_required_felt(env, "STAKER_ADDRESS")?,
+        governor_address: load_required_felt(env, "GOVERNOR_ADDRESS")?,
+        oracle_address: load_required_felt(env, "ORACLE_ADDRESS")?,
+        limit_orders_address: load_required_felt(env, "LIMIT_ORDERS_ADDRESS")?,
+        spline_liquidity_provider_address: load_required_felt(env, "SPLINE_LIQUIDITY_PROVIDER_ADDRESS")?,
+    }
+}
+
+/// Builds the 29 ordinary Starknet stream filters in the exact `id = 1..29` order
+/// of `createEventProcessors` in `src/starknet/eventProcessors.ts`.
+pub fn build_ordinary_filters(cfg: StarknetEventProcessorConfig) -> Vec<StarknetStreamFilter> {
+    [
+        StarknetStreamFilter.with_address_and_key(1u32, cfg.core_address, SEL_EXT_CALL_POINTS),
+        StarknetStreamFilter.with_address_and_key(2u32, cfg.nft_address, SEL_TRANSFER),
+        StarknetStreamFilter.with_address_and_key(3u32, cfg.core_address, SEL_POSITION_UPDATED),
+        StarknetStreamFilter.with_address_and_key(4u32, cfg.core_address, SEL_POSITION_FEES_COLLECTED),
+        StarknetStreamFilter.with_address_and_key(5u32, cfg.core_address, SEL_SWAPPED),
+        StarknetStreamFilter.with_address_and_key(6u32, cfg.core_address, SEL_POOL_INITIALIZED),
+        StarknetStreamFilter.with_address_and_key(7u32, cfg.core_address, SEL_PROTOCOL_FEES_WITHDRAWN),
+        StarknetStreamFilter.with_address_and_key(8u32, cfg.core_address, SEL_PROTOCOL_FEES_PAID),
+        StarknetStreamFilter.with_address_and_key(9u32, cfg.core_address, SEL_SAVED_BALANCE),
+        StarknetStreamFilter.with_address_and_key(10u32, cfg.core_address, SEL_FEES_ACCUMULATED),
+        StarknetStreamFilter.with_address_and_key(11u32, cfg.token_registry_address, SEL_TOKEN_REGISTRATION),
+        StarknetStreamFilter.with_address_and_key(12u32, cfg.token_registry_v2_address, SEL_TOKEN_REGISTRATION),
+        StarknetStreamFilter.with_address_and_key(13u32, cfg.token_registry_v3_address, SEL_TOKEN_REGISTRATION),
+        StarknetStreamFilter.with_address_and_key(14u32, cfg.twamm_address, SEL_ORDER_UPDATED),
+        StarknetStreamFilter.with_address_and_key(15u32, cfg.twamm_address, SEL_ORDER_PROCEEDS_WITHDRAWN),
+        StarknetStreamFilter.with_address_and_key(16u32, cfg.twamm_address, SEL_VIRTUAL_ORDERS_EXECUTED),
+        StarknetStreamFilter.with_address_and_key(17u32, cfg.staker_address, SEL_STAKED),
+        StarknetStreamFilter.with_address_and_key(18u32, cfg.staker_address, SEL_WITHDRAWN),
+        StarknetStreamFilter.with_address_and_key(19u32, cfg.governor_address, SEL_GOV_PROPOSED),
+        StarknetStreamFilter.with_address_and_key(20u32, cfg.governor_address, SEL_GOV_CANCELED),
+        StarknetStreamFilter.with_address_and_key(21u32, cfg.governor_address, SEL_GOV_THRESHOLD_BREACHED),
+        StarknetStreamFilter.with_address_and_key(22u32, cfg.governor_address, SEL_GOV_VOTED),
+        StarknetStreamFilter.with_address_and_key(23u32, cfg.governor_address, SEL_GOV_EXECUTED),
+        StarknetStreamFilter.with_address_and_key(24u32, cfg.governor_address, SEL_GOV_DESCRIBED),
+        StarknetStreamFilter.with_address_and_key(25u32, cfg.governor_address, SEL_GOV_RECONFIGURED),
+        StarknetStreamFilter.with_address_and_key(26u32, cfg.oracle_address, SEL_ORACLE_SNAPSHOT),
+        StarknetStreamFilter.with_address_and_key(27u32, cfg.limit_orders_address, SEL_LIMIT_ORDER_PLACED),
+        StarknetStreamFilter.with_address_and_key(28u32, cfg.limit_orders_address, SEL_LIMIT_ORDER_CLOSED),
+        StarknetStreamFilter.with_address_and_key(29u32, cfg.spline_liquidity_provider_address, SEL_SPLINE_LIQUIDITY_UPDATED),
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub struct PendingPositionFeesCollected {
+    pub block_number: i64
+    pub transaction_index: i32
+    pub transaction_hash: uint.U256
+    pub event: PositionFeesCollectedEvent
+}
+
+@derive(Copy, Eq, Show)
+pub struct StarknetEventProcessorState {
+    pub config: StarknetEventProcessorConfig
+    pub pending_position_fees_collected: Option<PendingPositionFeesCollected> = .None
+}
+
+pub fn StarknetEventProcessorState.new(config: StarknetEventProcessorConfig) -> StarknetEventProcessorState {
+    StarknetEventProcessorState {
+        config,
+        pending_position_fees_collected: .None,
+    }
+}
+
+priv fn is_protocol_fee_withholding(
+    pending_opt: Option<PendingPositionFeesCollected>,
+    parsed: SavedBalanceEvent,
+    key: pkg_types.EventKey,
+    positions_address: uint.U256,
+) -> Option<PendingPositionFeesCollected> {
+    let .Some(pending) = pending_opt else { return .None }
+    if pending.block_number == key.block_number &&
+       pending.transaction_index == key.transaction_index &&
+       pending.transaction_hash == key.transaction_hash &&
+       parsed.key.owner == positions_address &&
+       parsed.key.owner == pending.event.position_key.owner &&
+       parsed.key.salt == PROTOCOL_FEES_SALT {
+        .Some(pending)
+    } else {
+        .None
+    }
+}
+
+priv fn bounds_to_descriptor(b: Bounds) -> pkg_types.BoundsDescriptor fails { pkg_types.IndexerError } {
+    pkg_types.BoundsDescriptor {
+        lower: i256_to_i32(b.lower, "bounds.lower")?,
+        upper: i256_to_i32(b.upper, "bounds.upper")?,
+    }
+}
+
+priv fn twamm_order_key_insert(ok: TwammOrderKey) -> pkg_types.TwammOrderKeyInsert fails { pkg_types.IndexerError } {
+    pkg_types.TwammOrderKeyInsert {
+        sell_token: ok.sell_token,
+        buy_token: ok.buy_token,
+        fee: ok.fee,
+        start_time_sec: u256_to_u64(ok.start_time, "order_key.start_time")?,
+        end_time_sec: u256_to_u64(ok.end_time, "order_key.end_time")?,
+    }
+}
+
+priv fn ordered_pair(a: uint.U256, b: uint.U256) -> (uint.U256, uint.U256) {
+    if a.lt(b) { (a, b) } else { (b, a) }
+}
+
+/// Processes a single matched `(filter_id, data)` pair, updating stateful correlation
+/// and returning any emitted `pkg_types.DaoOp` records. Filter IDs `> 29` (Launchy) are no-ops.
+pub fn process_starknet_event(
+    mut state: StarknetEventProcessorState,
+    key: pkg_types.EventKey,
+    matching_filter_id: u32,
+    data: [uint.U256],
+) -> Vec<pkg_types.DaoOp> fails { pkg_types.IndexerError } {
+    if matching_filter_id == 0u32 || matching_filter_id > ORDINARY_PROCESSOR_COUNT {
+        return []
+    }
+    let ops: Vec<pkg_types.DaoOp> = []
+    match matching_filter_id {
+        1u32 => {
+            let (parsed, _nxt) = parse_extension_call_points_set(data, 0u64)?
+            ops.push(pkg_types.DaoOp.StarknetExtensionCallPoints {
+                key,
+                data: pkg_types.StarknetExtensionCallPointsInsert {
+                    extension: parsed.extension,
+                    call_points: encode_call_points(parsed.call_points),
+                },
+            })
+        }
+        2u32 => {
+            let (parsed, _nxt) = parse_transfer_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.NonfungibleTokenTransfer {
+                key,
+                data: pkg_types.NonfungibleTokenTransfer {
+                    id: parsed.id,
+                    from_addr: parsed.from_addr,
+                    to_addr: parsed.to_addr,
+                },
+            })
+        }
+        3u32 => {
+            let (parsed, _nxt) = parse_position_updated_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.PositionUpdated {
+                key,
+                data: pkg_types.PositionUpdatedInsert {
+                    locker: parsed.locker,
+                    pool_id: compute_key_hash(parsed.pool_key),
+                    params: pkg_types.PositionUpdateParams {
+                        salt: parsed.params.salt,
+                        bounds: bounds_to_descriptor(parsed.params.bounds)?,
+                        liquidity_delta: parsed.params.liquidity_delta,
+                    },
+                    delta0: parsed.delta.amount0,
+                    delta1: parsed.delta.amount1,
+                },
+            })
+        }
+        4u32 => {
+            let (parsed, _nxt) = parse_position_fees_collected_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.PositionFeesCollected {
+                key,
+                data: pkg_types.PositionFeesCollectedInsert {
+                    pool_id: compute_key_hash(parsed.pool_key),
+                    position_key: pkg_types.PositionKeyDescriptor {
+                        owner: parsed.position_key.owner,
+                        salt: parsed.position_key.salt,
+                        bounds: bounds_to_descriptor(parsed.position_key.bounds)?,
+                    },
+                    amount0: parsed.delta.amount0.wrapping_neg(),
+                    amount1: parsed.delta.amount1.wrapping_neg(),
+                },
+            })
+            state.pending_position_fees_collected = .Some(PendingPositionFeesCollected {
+                block_number: key.block_number,
+                transaction_index: key.transaction_index,
+                transaction_hash: key.transaction_hash,
+                event: parsed,
+            })
+        }
+        5u32 => {
+            let (parsed, _nxt) = parse_swapped_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.Swapped {
+                key,
+                data: pkg_types.SwapEventInsert {
+                    locker: parsed.locker,
+                    pool_id: compute_key_hash(parsed.pool_key),
+                    delta0: parsed.delta.amount0,
+                    delta1: parsed.delta.amount1,
+                    sqrt_ratio_after: parsed.sqrt_ratio_after,
+                    tick_after: i256_to_i32(parsed.tick_after, "tick_after")?,
+                    liquidity_after: parsed.liquidity_after,
+                },
+            })
+        }
+        6u32 => {
+            let (parsed, _nxt) = parse_pool_initialized_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.PoolInitialized {
+                key,
+                data: pkg_types.PoolInitializedInsert {
+                    pool_id: compute_key_hash(parsed.pool_key),
+                    pool_key: pkg_types.PoolKeyInsert {
+                        token0: parsed.pool_key.token0,
+                        token1: parsed.pool_key.token1,
+                        fee: parsed.pool_key.fee,
+                        tick_spacing: .Some(u256_to_i32(parsed.pool_key.tick_spacing, "pool_key.tick_spacing")?),
+                        extension: parsed.pool_key.extension,
+                        pool_config: .None,
+                        pool_config_type: .Concentrated,
+                        stableswap_center_tick: .None,
+                        stableswap_amplification: .None,
+                    },
+                    tick: i256_to_i32(parsed.tick, "tick")?,
+                    sqrt_ratio: parsed.sqrt_ratio,
+                    fee_denominator: STARKNET_FEE_DENOMINATOR,
+                },
+            })
+        }
+        7u32 => {
+            let (parsed, _nxt) = parse_protocol_fees_withdrawn_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.ProtocolFeesWithdrawn {
+                key,
+                data: pkg_types.ProtocolFeesWithdrawnInsert {
+                    recipient: parsed.recipient,
+                    token: parsed.token,
+                    amount: parsed.amount,
+                },
+            })
+        }
+        8u32 => {
+            let (parsed, _nxt) = parse_protocol_fees_paid_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.ProtocolFeesPaid {
+                key,
+                data: pkg_types.ProtocolFeesPaidInsert {
+                    pool_id: compute_key_hash(parsed.pool_key),
+                    locker: parsed.position_key.owner,
+                    salt: parsed.position_key.salt,
+                    bounds: bounds_to_descriptor(parsed.position_key.bounds)?,
+                    delta0: parsed.delta.amount0,
+                    delta1: parsed.delta.amount1,
+                },
+            })
+        }
+        9u32 => {
+            let (parsed, _nxt) = parse_saved_balance_event(data, 0u64)?
+            if is_protocol_fee_withholding(
+                state.pending_position_fees_collected,
+                parsed,
+                key,
+                state.config.positions_address,
+            ) is .Some(pending) {
+                let is_token0 = parsed.key.token == pending.event.pool_key.token0
+                let is_token1 = parsed.key.token == pending.event.pool_key.token1
+                if is_token0 || is_token1 {
+                    let amt0 = if is_token0 { abi.I256.from_twos(parsed.amount) } else { abi.I256.ZERO }
+                    let amt1 = if is_token1 { abi.I256.from_twos(parsed.amount) } else { abi.I256.ZERO }
+                    ops.push(pkg_types.DaoOp.PositionFeesWithheld {
+                        key,
+                        data: pkg_types.PositionFeesWithheldInsert {
+                            pool_id: compute_key_hash(pending.event.pool_key),
+                            locker: pending.event.position_key.owner,
+                            salt: pending.event.position_key.salt,
+                            bounds: bounds_to_descriptor(pending.event.position_key.bounds)?,
+                            amount0: amt0,
+                            amount1: amt1,
+                        },
+                    })
+                }
+            }
+        }
+        10u32 => {
+            let (parsed, _nxt) = parse_fees_accumulated_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.FeesAccumulated {
+                key,
+                data: pkg_types.FeesAccumulatedInsert {
+                    pool_id: compute_key_hash(parsed.pool_key),
+                    amount0: parsed.amount0,
+                    amount1: parsed.amount1,
+                },
+            })
+        }
+        11u32 | 12u32 => {
+            let (parsed, _nxt) = parse_registration_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.TokenRegistration {
+                key,
+                data: pkg_types.TokenRegistrationInsert {
+                    address: parsed.address,
+                    name: parsed.name,
+                    symbol: parsed.symbol,
+                    decimals: parsed.decimals,
+                    total_supply: parsed.total_supply,
+                },
+            })
+        }
+        13u32 => {
+            let (parsed, _nxt) = parse_registration_event_v3(data, 0u64)?
+            ops.push(pkg_types.DaoOp.TokenRegistrationV3 {
+                key,
+                data: pkg_types.TokenRegistrationV3Insert {
+                    address: parsed.address,
+                    name: parsed.name,
+                    symbol: parsed.symbol,
+                    decimals: parsed.decimals,
+                    total_supply: parsed.total_supply,
+                },
+            })
+        }
+        14u32 => {
+            let (parsed, _nxt) = parse_order_updated(data, 0u64)?
+            let (token0, token1) = ordered_pair(parsed.order_key.sell_token, parsed.order_key.buy_token)
+            let pool_id = compute_key_hash(PoolKey {
+                token0,
+                token1,
+                fee: parsed.order_key.fee,
+                tick_spacing: MAX_TICK_SPACING,
+                extension: key.emitter,
+            })
+            ops.push(pkg_types.DaoOp.TwammOrderUpdated {
+                key,
+                data: pkg_types.TwammOrderUpdatedInsert {
+                    core_address: state.config.core_address,
+                    pool_id,
+                    order_key: twamm_order_key_insert(parsed.order_key)?,
+                    sale_rate_delta: parsed.sale_rate_delta,
+                    owner: parsed.owner,
+                    salt: parsed.salt,
+                    is_selling_token1: parsed.order_key.sell_token.gt(parsed.order_key.buy_token),
+                },
+            })
+        }
+        15u32 => {
+            let (parsed, _nxt) = parse_order_proceeds_withdrawn(data, 0u64)?
+            let (token0, token1) = ordered_pair(parsed.order_key.sell_token, parsed.order_key.buy_token)
+            let pool_id = compute_key_hash(PoolKey {
+                token0,
+                token1,
+                fee: parsed.order_key.fee,
+                tick_spacing: MAX_TICK_SPACING,
+                extension: key.emitter,
+            })
+            ops.push(pkg_types.DaoOp.TwammOrderProceedsWithdrawn {
+                key,
+                data: pkg_types.TwammOrderProceedsWithdrawnInsert {
+                    core_address: state.config.core_address,
+                    pool_id,
+                    order_key: twamm_order_key_insert(parsed.order_key)?,
+                    amount: parsed.amount,
+                    owner: parsed.owner,
+                    salt: parsed.salt,
+                    is_selling_token1: parsed.order_key.sell_token.gt(parsed.order_key.buy_token),
+                },
+            })
+        }
+        16u32 => {
+            let (parsed, _nxt) = parse_virtual_orders_executed(data, 0u64)?
+            let pool_id = compute_key_hash(PoolKey {
+                token0: parsed.key.token0,
+                token1: parsed.key.token1,
+                fee: parsed.key.fee,
+                tick_spacing: MAX_TICK_SPACING,
+                extension: key.emitter,
+            })
+            ops.push(pkg_types.DaoOp.TwammVirtualOrdersExecuted {
+                key,
+                data: pkg_types.TwammVirtualOrdersExecutedInsert {
+                    core_address: state.config.core_address,
+                    pool_id,
+                    sale_rate_token0: parsed.token0_sale_rate,
+                    sale_rate_token1: parsed.token1_sale_rate,
+                },
+            })
+        }
+        17u32 => {
+            let (parsed, _nxt) = parse_staked_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.StakerStaked {
+                key,
+                data: pkg_types.StakerStakedInsert {
+                    from_addr: parsed.from_addr,
+                    amount: parsed.amount,
+                    delegate: parsed.delegate,
+                },
+            })
+        }
+        18u32 => {
+            let (parsed, _nxt) = parse_withdrawn_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.StakerWithdrawn {
+                key,
+                data: pkg_types.StakerWithdrawnInsert {
+                    from_addr: parsed.from_addr,
+                    amount: parsed.amount,
+                    recipient: parsed.to_addr,
+                    delegate: parsed.delegate,
+                },
+            })
+        }
+        19u32 => {
+            let (parsed, _nxt) = parse_governor_proposed_event(data, 0u64)?
+            let calls: Vec<pkg_types.GovernorCallInsert> = Vec.with_capacity(parsed.calls.len())
+            for i in 0u64..parsed.calls.len() {
+                calls.push(pkg_types.GovernorCallInsert {
+                    to_addr: parsed.calls[i].to_addr,
+                    selector: parsed.calls[i].selector,
+                    calldata: parsed.calls[i].calldata.clone(),
+                })
+            }
+            ops.push(pkg_types.DaoOp.GovernorProposed {
+                key,
+                data: pkg_types.GovernorProposedInsert {
+                    proposal_id: parsed.id,
+                    proposer: parsed.proposer,
+                    config_version: parsed.config_version,
+                    calls,
+                },
+            })
+        }
+        20u32 => {
+            let (parsed, _nxt) = parse_governor_canceled_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.GovernorCanceled {
+                key,
+                data: pkg_types.GovernorCanceledInsert {
+                    proposal_id: parsed.id,
+                },
+            })
+        }
+        21u32 => {
+            let (parsed, _nxt) = parse_governor_creation_threshold_breached(data, 0u64)?
+            ops.push(pkg_types.DaoOp.GovernorCanceled {
+                key,
+                data: pkg_types.GovernorCanceledInsert {
+                    proposal_id: parsed.id,
+                },
+            })
+        }
+        22u32 => {
+            let (parsed, _nxt) = parse_governor_voted_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.GovernorVoted {
+                key,
+                data: pkg_types.GovernorVotedInsert {
+                    proposal_id: parsed.id,
+                    voter: parsed.voter,
+                    weight: parsed.weight,
+                    yea: parsed.yea,
+                },
+            })
+        }
+        23u32 => {
+            let (parsed, _nxt) = parse_governor_executed_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.GovernorExecuted {
+                key,
+                data: pkg_types.GovernorExecutedInsert {
+                    proposal_id: parsed.id,
+                    results: parsed.result_data,
+                },
+            })
+        }
+        24u32 => {
+            let (parsed, _nxt) = parse_described_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.GovernorProposalDescribed {
+                key,
+                data: pkg_types.GovernorProposalDescribedInsert {
+                    proposal_id: parsed.id,
+                    description: parsed.description,
+                },
+            })
+        }
+        25u32 => {
+            let (parsed, _nxt) = parse_governor_reconfigured(data, 0u64)?
+            ops.push(pkg_types.DaoOp.GovernorReconfigured {
+                key,
+                data: pkg_types.GovernorReconfiguredInsert {
+                    version: parsed.version,
+                    voting_start_delay: parsed.new_config.voting_start_delay,
+                    voting_period: parsed.new_config.voting_period,
+                    voting_weight_smoothing_duration: parsed.new_config.voting_weight_smoothing_duration,
+                    quorum: parsed.new_config.quorum,
+                    proposal_creation_threshold: parsed.new_config.proposal_creation_threshold,
+                    execution_delay: parsed.new_config.execution_delay,
+                    execution_window: parsed.new_config.execution_window,
+                },
+            })
+        }
+        26u32 => {
+            let (parsed, _nxt) = parse_snapshot_event(data, 0u64)?
+            ops.push(pkg_types.DaoOp.OracleSnapshot {
+                key,
+                data: pkg_types.OracleSnapshotInsert {
+                    token0: parsed.token0,
+                    token1: parsed.token1,
+                    timestamp: parsed.snapshot.block_timestamp,
+                    seconds_per_liquidity_cumulative: .None,
+                    tick_cumulative: parsed.snapshot.tick_cumulative,
+                },
+            })
+        }
+        27u32 => {
+            let (parsed, _nxt) = parse_order_placed(data, 0u64)?
+            let pool_id = compute_key_hash(PoolKey {
+                token0: parsed.order_key.token0,
+                token1: parsed.order_key.token1,
+                fee: uint.U256.ZERO,
+                tick_spacing: LIMIT_ORDER_TICK_SPACING,
+                extension: key.emitter,
+            })
+            ops.push(pkg_types.DaoOp.LimitOrderPlaced {
+                key,
+                data: pkg_types.LimitOrderPlacedInsert {
+                    pool_id,
+                    locker: parsed.owner,
+                    salt: parsed.salt,
+                    token0: parsed.order_key.token0,
+                    token1: parsed.order_key.token1,
+                    tick: i256_to_i32(parsed.order_key.tick, "limit_order.tick")?,
+                    liquidity: parsed.liquidity,
+                    amount: parsed.amount,
+                },
+            })
+        }
+        28u32 => {
+            let (parsed, _nxt) = parse_order_closed(data, 0u64)?
+            let pool_id = compute_key_hash(PoolKey {
+                token0: parsed.order_key.token0,
+                token1: parsed.order_key.token1,
+                fee: uint.U256.ZERO,
+                tick_spacing: LIMIT_ORDER_TICK_SPACING,
+                extension: key.emitter,
+            })
+            ops.push(pkg_types.DaoOp.LimitOrderClosed {
+                key,
+                data: pkg_types.LimitOrderClosedInsert {
+                    pool_id,
+                    locker: parsed.owner,
+                    salt: parsed.salt,
+                    token0: parsed.order_key.token0,
+                    token1: parsed.order_key.token1,
+                    tick: i256_to_i32(parsed.order_key.tick, "limit_order.tick")?,
+                    amount0: parsed.amount0,
+                    amount1: parsed.amount1,
+                },
+            })
+        }
+        29u32 => {
+            let (parsed, _nxt) = parse_liquidity_updated(data, 0u64)?
+            if !parsed.liquidity_factor.is_zero() {
+                ops.push(pkg_types.DaoOp.SplineLiquidityUpdated {
+                    key,
+                    data: pkg_types.LiquidityUpdatedInsert {
+                        pool_id: compute_key_hash(parsed.pool_key),
+                        sender: parsed.sender,
+                        liquidity_factor: parsed.liquidity_factor,
+                        shares: parsed.shares,
+                        amount0: parsed.amount0,
+                        amount1: parsed.amount1,
+                        protocol_fees0: parsed.protocol_fees0,
+                        protocol_fees1: parsed.protocol_fees1,
+                    },
+                })
+            }
+        }
+        _ => {}
+    }
+    ops
+}
+
+/// Processes all ordinary events in a `StreamStarknetBlock` in intra-block order,
+/// returning `(dao_ops, events_processed_including_launchy_filter_hits)`.
+pub fn process_block_events(
+    mut state: StarknetEventProcessorState,
+    block: pkg_types.StreamStarknetBlock,
+) -> (Vec<pkg_types.DaoOp>, u64) fails { pkg_types.IndexerError } {
+    // Always reset pending intra-tx correlation at block start so a reorg or subsequent
+    // block reusing `(block_number, transaction_index)` can never correlate with orphaned state.
+    state.pending_position_fees_collected = .None
+    let ops: Vec<pkg_types.DaoOp> = []
+    let events_processed: u64 = 0u64
+    let block_number = block.header.number
+    let active_tx_index: i32 = -1i32
+    for i in 0u64..block.logs.len() {
+        let ev = block.logs[i].clone()
+        if ev.transaction_index != active_tx_index {
+            state.pending_position_fees_collected = .None
+            active_tx_index = ev.transaction_index
+        }
+        let key = pkg_types.EventKey {
+            block_number,
+            transaction_index: ev.transaction_index,
+            event_index: ev.event_index,
+            emitter: ev.address,
+            transaction_hash: ev.transaction_hash,
+        }
+        for j in 0u64..ev.filter_ids.len() {
+            let fid = ev.filter_ids[j]
+            events_processed += 1u64
+            if fid <= ORDINARY_PROCESSOR_COUNT {
+                let emitted = process_starknet_event(mut state, key, fid, ev.data)?
+                for k in 0u64..emitted.len() {
+                    ops.push(emitted[k].clone())
+                }
+            }
+        }
+    }
+    state.pending_position_fees_collected = .None
+    (ops, events_processed)
+}

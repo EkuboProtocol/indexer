@@ -1,0 +1,175 @@
+/// Scoped PostgreSQL transaction and savepoint helpers with automatic rollback on failure.
+namespace pg
+
+/// PostgreSQL transaction isolation level.
+@derive(Copy, Eq, Show)
+pub enum Isolation {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+/// Options controlling `Conn.tx_with` (`BEGIN ISOLATION LEVEL ...`).
+@derive(Copy, Eq, Show)
+pub struct TxOptions {
+    pub isolation: Isolation = .ReadCommitted,
+    pub read_only: bool = false,
+    pub deferrable: bool = false,
+}
+
+/// Formats the PostgreSQL `BEGIN` statement for `options`.
+pub fn format_begin_sql(options: TxOptions) -> str {
+    let out: str = match options.isolation {
+        .ReadUncommitted => "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
+        .ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
+        .RepeatableRead => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        .Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+    }
+    if options.read_only {
+        out.push(" READ ONLY")
+    }
+    if options.deferrable {
+        out.push(" DEFERRABLE")
+    }
+    out
+}
+
+priv fn tx_require_idle(c: Conn) fails { Error } {
+    if c.is_closed() { fail .Closed }
+    if !(c.tx_status() is .Idle) {
+        fail Error.Protocol("cannot start transaction while connection is not idle")
+    }
+}
+
+priv fn tx_rollback_or_close(mut c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    if c.is_closed() || (c.tx_status() is .Idle) { return }
+    let res: Result<Vec<QueryResult>, Error> = try c.simple_query("ROLLBACK")
+    match res {
+        .Ok(_) => {
+            if !(c.tx_status() is .Idle) {
+                conn_mark_closed(mut c)
+            }
+        }
+        .Err(_) => conn_mark_closed(mut c),
+    }
+}
+
+priv fn tx_commit_checked(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.is_closed() { fail .Closed }
+    if c.tx_status() is .Failed {
+        tx_rollback_or_close(mut c)
+        fail Error.Protocol("transaction is in failed state before COMMIT")
+    }
+    if !(c.tx_status() is .InTx) {
+        fail Error.Protocol("transaction ended before COMMIT")
+    }
+    let results: Vec<QueryResult> = c.simple_query("COMMIT")?
+    let tag_ok: bool = results.len() == 1u64 && results[0u64].command_tag == "COMMIT"
+    if !tag_ok {
+        if !(c.tx_status() is .Idle) {
+            tx_rollback_or_close(mut c)
+        }
+        let got: str = if results.len() > 0u64 { results[0u64].command_tag.clone() } else { "" }
+        fail Error.Protocol("COMMIT did not commit (command tag: ${got})")
+    }
+    if !(c.tx_status() is .Idle) { fail conn_protocol_err(mut c, "COMMIT left connection outside idle state") }
+}
+
+priv fn savepoint_rollback_or_close(mut c: Conn, qname: str) needs { std.sys.Net, std.sys.Poll } {
+    if c.is_closed() { return }
+    let rb: Result<Vec<QueryResult>, Error> = try c.simple_query("ROLLBACK TO SAVEPOINT ${qname}")
+    if rb is .Err(_) {
+        conn_mark_closed(mut c)
+        return
+    }
+    if c.tx_status() is .Failed {
+        conn_mark_closed(mut c)
+        return
+    }
+    let rel: Result<Vec<QueryResult>, Error> = try c.simple_query("RELEASE SAVEPOINT ${qname}")
+    if rel is .Err(_) || (c.tx_status() is .Failed) {
+        conn_mark_closed(mut c)
+    }
+}
+
+priv fn savepoint_release_checked(mut c: Conn, qname: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let _ = c.simple_query("RELEASE SAVEPOINT ${qname}")?
+    if c.tx_status() is .Failed { fail conn_protocol_err(mut c, "RELEASE SAVEPOINT left transaction in failed state") }
+}
+
+/// Runs `body` inside `BEGIN` ... `COMMIT`. Requires `Conn.tx_status()` to be `Idle` on entry.
+/// Rejects false-success commits (such as a failed transaction block or a `COMMIT` whose
+/// `CommandComplete` tag is not `"COMMIT"`). Automatically issues `ROLLBACK` on error or failed
+/// commit, marking `c` closed if rollback fails or fails to restore `Idle`, while preserving the
+/// original error `E`.
+///
+/// Inlines the guard directly rather than forwarding `body` to `tx_with`, because block-taking
+/// `@inline` callees cannot forward closure parameters as values during CFG expansion.
+@inline
+pub fn Conn.tx<T>(
+    mut c: Conn,
+    body: |mut Conn| -> T from { body } fails E,
+) -> T needs { std.sys.Net, std.sys.Poll } fails { Error, E } {
+    tx_require_idle(c)?
+    let _ = c.simple_query("BEGIN")?
+    let committed: bool = false
+    defer {
+        if !committed {
+            tx_rollback_or_close(mut c)
+        }
+    }
+    let out: T = body(mut c)?
+    tx_commit_checked(mut c)?
+    committed = true
+    out
+}
+
+/// Runs `body` inside a transaction started with `format_begin_sql(options)`. Requires
+/// `Conn.tx_status()` to be `Idle` on entry. Verifies `COMMIT` actually committed; rolls back on
+/// error (marking `c` closed if rollback fails or leaves the connection non-`Idle`) while
+/// preserving the original error `E`.
+@inline
+pub fn Conn.tx_with<T>(
+    mut c: Conn,
+    options: TxOptions,
+    body: |mut Conn| -> T from { body } fails E,
+) -> T needs { std.sys.Net, std.sys.Poll } fails { Error, E } {
+    tx_require_idle(c)?
+    let sql: str = format_begin_sql(options)
+    let _ = c.simple_query(sql)?
+    let committed: bool = false
+    defer {
+        if !committed {
+            tx_rollback_or_close(mut c)
+        }
+    }
+    let out: T = body(mut c)?
+    tx_commit_checked(mut c)?
+    committed = true
+    out
+}
+
+/// Runs `body` inside a named `SAVEPOINT` (validated and quoted via `quote_ident`).
+/// Releases the savepoint on normal return; on error issues `ROLLBACK TO SAVEPOINT` and (only if
+/// that succeeds without leaving `Failed`) `RELEASE SAVEPOINT`, marking `c` closed if either
+/// fails while preserving the original error `E`.
+@inline
+pub fn Conn.savepoint<T>(
+    mut c: Conn,
+    name: str,
+    body: |mut Conn| -> T from { body } fails E,
+) -> T needs { std.sys.Net, std.sys.Poll } fails { Error, E } {
+    let qname: str = quote_ident(name)?
+    let _ = c.simple_query("SAVEPOINT ${qname}")?
+    let released: bool = false
+    defer {
+        if !released {
+            savepoint_rollback_or_close(mut c, qname)
+        }
+    }
+    let out: T = body(mut c)?
+    savepoint_release_checked(mut c, qname)?
+    released = true
+    out
+}

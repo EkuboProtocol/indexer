@@ -1,0 +1,641 @@
+/// Shared ABI word codecs, pool-key helpers, event topic/selector derivation,
+/// filter descriptors, and JSON-RPC HTTP helpers for `pkg_evm_addons`.
+namespace pkg_evm_addons
+
+/// Declarative EVM log filter descriptor matching `LogStreamFilter` / `EvmLogProcessor`.
+@derive(Eq, Show)
+pub struct EvmFilterDescriptor {
+    pub address: abi.Address20
+    pub topics: Vec<Option<uint.U256>>
+    pub strict: bool
+    pub discovered_by: Option<pkg_types.DiscoveredAddressSource> = .None
+}
+
+/// Decoded V2/V3 pool key configuration matching `parseV2PoolKeyConfig` in `src/evm/poolKey.ts`.
+@derive(Copy, Eq, Show)
+pub enum V2PoolKeyConfig {
+    Concentrated {
+        fee: u64
+        tick_spacing: i32
+        extension: abi.Address20
+    }
+    Stableswap {
+        fee: u64
+        center_tick: i32
+        amplification_factor: i32
+        extension: abi.Address20
+    }
+}
+
+pub fn V2PoolKeyConfig.extension(c: V2PoolKeyConfig) -> abi.Address20 {
+    match c {
+        .Concentrated { extension, .. } => extension,
+        .Stableswap { extension, .. } => extension,
+    }
+}
+
+pub fn V2PoolKeyConfig.fee(c: V2PoolKeyConfig) -> u64 {
+    match c {
+        .Concentrated { fee, .. } => fee,
+        .Stableswap { fee, .. } => fee,
+    }
+}
+
+/// Decoded EVM position ID (`salt`, `lower`, `upper`) matching `parsePositionId`.
+@derive(Copy, Eq, Show)
+pub struct ParsedPositionId {
+    pub salt: uint.U256
+    pub lower: i32
+    pub upper: i32
+}
+
+/// Raw JSON-RPC log object as returned by `eth_getLogs`.
+@derive(Eq, Show)
+pub struct RawEvmLog {
+    pub address: abi.Address20
+    pub topics: Vec<uint.U256>
+    pub data: Vec<u8>
+    pub block_hash: uint.U256
+    pub block_hash_hex: str
+    pub block_number: i64
+    pub block_timestamp_sec: Option<u64> = .None
+    pub transaction_hash: uint.U256
+    pub transaction_index: i32
+    pub log_index: i32
+    pub removed: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Keccak256 event topics & function selectors
+// ---------------------------------------------------------------------------
+
+pub fn event_topic0(signature: str) -> uint.U256 {
+    let bs: [u8] = signature
+    let digest = std.crypto.keccak256(bs)
+    uint.U256.from_be_bytes(digest)
+}
+
+pub fn function_selector(signature: str) -> [u8; 4] {
+    let bs: [u8] = signature
+    let digest = std.crypto.keccak256(bs)
+    [digest[0u64], digest[1u64], digest[2u64], digest[3u64]]
+}
+
+// ---------------------------------------------------------------------------
+// Byte / hex / word helpers
+// ---------------------------------------------------------------------------
+
+pub fn hex_word_64(v: uint.U256) -> str {
+    abi.format_fixed_hex_32(v.to_be_bytes())
+}
+
+pub fn hex_u64_minimal(v: u64) -> str {
+    abi.format_hex_u64(v)
+}
+
+pub fn same_address(a: abi.Address20, b: abi.Address20) -> bool {
+    a == b
+}
+
+pub fn address_from_topic_u256(topic: uint.U256) -> abi.Address20 {
+    let be = topic.to_be_bytes()
+    let arr: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        arr[i] = be[12u64 + i]
+    }
+    abi.Address20 { bytes: arr }
+}
+
+pub fn address_from_topic_u256_strict(topic: uint.U256, label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
+    let be = topic.to_be_bytes()
+    for i in 0u64..12u64 {
+        if be[i] != 0u8 {
+            fail pkg_types.IndexerError.Decode("${label}: address has non-zero upper bytes")
+        }
+    }
+    let arr: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        arr[i] = be[12u64 + i]
+    }
+    abi.Address20 { bytes: arr }
+}
+
+pub fn parse_hex_u256_exact_32(s: str, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    if s.len() != 66u64 || s.byte(0u64) != '0' || (s.byte(1u64) != 'x' && s.byte(1u64) != 'X') {
+        fail pkg_types.IndexerError.Decode("${label} is not a 32-byte hex value: ${s}")
+    }
+    let bs = try { abi.decode_hex_bytes(s)? } catch {
+        std.Malformed { .. } => fail pkg_types.IndexerError.Decode("Invalid hex for ${label}: ${s}"),
+    }
+    if bs.len() != 32u64 {
+        fail pkg_types.IndexerError.Decode("${label} must be 32 bytes: ${s}")
+    }
+    read_u256_be(bs, 0u64, label)?
+}
+
+pub fn parse_hex_u256_any(s: str, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    try { uint.U256.parse_hex(s)? } catch {
+        std.Malformed { .. } => fail pkg_types.IndexerError.Decode("Invalid hex uint256 for ${label}: ${s}"),
+        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("Hex uint256 overflow for ${label}: ${s}"),
+    }
+}
+
+pub fn parse_hex_u64_any(s: str, label: str) -> u64 fails { pkg_types.IndexerError } {
+    let v = parse_hex_u256_any(s, label)?
+    try { v.to_u64_checked()? } catch {
+        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("Hex u64 overflow for ${label}: ${s}"),
+    }
+}
+
+pub fn parse_hex_bytes_strict(s: str, label: str) -> Vec<u8> fails { pkg_types.IndexerError } {
+    if s.len() < 2u64 || s.byte(0u64) != '0' || (s.byte(1u64) != 'x' && s.byte(1u64) != 'X') {
+        fail pkg_types.IndexerError.Decode("${label}: missing 0x prefix")
+    }
+    if (s.len() & 1u64) != 0u64 {
+        fail pkg_types.IndexerError.Decode("${label}: odd hex length")
+    }
+    try { abi.decode_hex_bytes(s)? } catch {
+        std.Malformed { .. } => fail pkg_types.IndexerError.Decode("${label}: invalid hex bytes"),
+    }
+}
+
+pub fn read_u256_be(data: [u8], offset: u64, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    if offset > data.len() || data.len() - offset < 32u64 {
+        fail pkg_types.IndexerError.Decode("${label}: truncated 32-byte word at offset ${offset}")
+    }
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        arr[i] = data[offset + i]
+    }
+    uint.U256.from_be_bytes(arr)
+}
+
+pub fn read_address_20(data: [u8], offset: u64, label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
+    if offset > data.len() || data.len() - offset < 20u64 {
+        fail pkg_types.IndexerError.Decode("${label}: truncated 20-byte address at offset ${offset}")
+    }
+    let arr: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        arr[i] = data[offset + i]
+    }
+    abi.Address20 { bytes: arr }
+}
+
+pub fn read_address_word_strict(data: [u8], offset: u64, label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
+    let w = read_u256_be(data, offset, label)?
+    address_from_topic_u256_strict(w, label)?
+}
+
+pub fn read_u8_word_strict(data: [u8], offset: u64, label: str) -> u8 fails { pkg_types.IndexerError } {
+    let w = read_u256_be(data, offset, label)?
+    let be = w.to_be_bytes()
+    for i in 0u64..31u64 {
+        if be[i] != 0u8 {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical uint8 word (dirty upper bits)")
+        }
+    }
+    be[31u64]
+}
+
+pub fn read_u32_word_strict(data: [u8], offset: u64, label: str) -> u32 fails { pkg_types.IndexerError } {
+    let w = read_u256_be(data, offset, label)?
+    let be = w.to_be_bytes()
+    for i in 0u64..28u64 {
+        if be[i] != 0u8 {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical uint32 word (dirty upper bits)")
+        }
+    }
+    let v: u32 = (be[28u64].to_u32() << 24u32)
+        | (be[29u64].to_u32() << 16u32)
+        | (be[30u64].to_u32() << 8u32)
+        | be[31u64].to_u32()
+    v
+}
+
+pub fn read_u64_word_strict(data: [u8], offset: u64, label: str) -> u64 fails { pkg_types.IndexerError } {
+    let w = read_u256_be(data, offset, label)?
+    let be = w.to_be_bytes()
+    for i in 0u64..24u64 {
+        if be[i] != 0u8 {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical uint64 word (dirty upper bits)")
+        }
+    }
+    try { w.to_u64_checked()? } catch {
+        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("${label}: uint64 overflow"),
+    }
+}
+
+pub fn read_u128_word_strict(data: [u8], offset: u64, label: str) -> uint.U128 fails { pkg_types.IndexerError } {
+    let w = read_u256_be(data, offset, label)?
+    let be = w.to_be_bytes()
+    for i in 0u64..16u64 {
+        if be[i] != 0u8 {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical uint128 word (dirty upper bits)")
+        }
+    }
+    w.low_u128()
+}
+
+pub fn read_bool_word_strict(data: [u8], offset: u64, label: str) -> bool fails { pkg_types.IndexerError } {
+    let b = read_u8_word_strict(data, offset, label)?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail pkg_types.IndexerError.Decode("${label}: non-canonical bool word (${b})")
+    }
+}
+
+pub fn read_i32_word_strict(data: [u8], offset: u64, label: str) -> i32 fails { pkg_types.IndexerError } {
+    let w = read_u256_be(data, offset, label)?
+    let be = w.to_be_bytes()
+    let neg = (be[28u64] & 0x80u8) != 0u8
+    let pad: u8 = if neg { 0xffu8 } else { 0u8 }
+    for i in 0u64..28u64 {
+        if be[i] != pad {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical int32 word (bad sign extension)")
+        }
+    }
+    let raw_u32: u64 = (be[28u64].to_u64() << 24u64)
+        | (be[29u64].to_u64() << 16u64)
+        | (be[30u64].to_u64() << 8u64)
+        | be[31u64].to_u64()
+    abi.to_signed_i64(raw_u32, 32u32).to_i32()
+}
+
+pub fn read_i64_word_strict(data: [u8], offset: u64, label: str) -> i64 fails { pkg_types.IndexerError } {
+    let w = read_u256_be(data, offset, label)?
+    let be = w.to_be_bytes()
+    let neg = (be[24u64] & 0x80u8) != 0u8
+    let pad: u8 = if neg { 0xffu8 } else { 0u8 }
+    for i in 0u64..24u64 {
+        if be[i] != pad {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical int64 word (bad sign extension)")
+        }
+    }
+    abi.to_signed_i64(w.limbs[0u64], 64u32)
+}
+
+pub fn read_i128_word_strict(data: [u8], offset: u64, label: str) -> abi.I256 fails { pkg_types.IndexerError } {
+    let w = read_u256_be(data, offset, label)?
+    let be = w.to_be_bytes()
+    let neg = (be[16u64] & 0x80u8) != 0u8
+    let pad: u8 = if neg { 0xffu8 } else { 0u8 }
+    for i in 0u64..16u64 {
+        if be[i] != pad {
+            fail pkg_types.IndexerError.Decode("${label}: non-canonical int128 word (bad sign extension)")
+        }
+    }
+    abi.to_signed_i256(w, 128u32)
+}
+
+pub fn push_u256_word(mut out: Vec<u8>, v: uint.U256) {
+    let be = v.to_be_bytes()
+    for i in 0u64..32u64 {
+        out.push(be[i])
+    }
+}
+
+pub fn push_u64_word(mut out: Vec<u8>, v: u64) {
+    push_u256_word(mut out, uint.U256.from_u64(v))
+}
+
+@overflow(wrap)
+pub fn push_i64_word(mut out: Vec<u8>, v: i64) {
+    let pad: u8 = if v < 0i64 { 0xffu8 } else { 0u8 }
+    for _ in 0u64..24u64 {
+        out.push(pad)
+    }
+    let u: u64 = v.to_u64()
+    out.push(((u >> 56u64) & 0xffu64).to_u8())
+    out.push(((u >> 48u64) & 0xffu64).to_u8())
+    out.push(((u >> 40u64) & 0xffu64).to_u8())
+    out.push(((u >> 32u64) & 0xffu64).to_u8())
+    out.push(((u >> 24u64) & 0xffu64).to_u8())
+    out.push(((u >> 16u64) & 0xffu64).to_u8())
+    out.push(((u >> 8u64) & 0xffu64).to_u8())
+    out.push((u & 0xffu64).to_u8())
+}
+
+pub fn push_address_20(mut out: Vec<u8>, addr: abi.Address20) {
+    for i in 0u64..20u64 {
+        out.push(addr.bytes[i])
+    }
+}
+
+pub fn push_address_word(mut out: Vec<u8>, addr: abi.Address20) {
+    for _ in 0u64..12u64 {
+        out.push(0u8)
+    }
+    for i in 0u64..20u64 {
+        out.push(addr.bytes[i])
+    }
+}
+
+pub fn push_bool_word(mut out: Vec<u8>, v: bool) {
+    push_u64_word(mut out, if v { 1u64 } else { 0u64 })
+}
+
+// ---------------------------------------------------------------------------
+// Pool key / balance update / position id helpers (parity with `src/evm/poolKey.ts`)
+// ---------------------------------------------------------------------------
+
+pub fn parse_pool_balance_update_word(word: uint.U256) -> (abi.I256, abi.I256) {
+    let delta1_raw = uint.U256.from_u128(word.low_u128())
+    let delta0_raw = word.shr(128u64)
+    (abi.to_signed_i256(delta0_raw, 128u32), abi.to_signed_i256(delta1_raw, 128u32))
+}
+
+pub fn parse_position_id_word(word: uint.U256) -> ParsedPositionId {
+    let upper_raw = word.limbs[0u64] & 0xffffffffu64
+    let lower_raw = (word.limbs[0u64] >> 32u64) & 0xffffffffu64
+    let salt = word.shr(64u64)
+    ParsedPositionId {
+        salt,
+        lower: abi.to_signed_i64(lower_raw, 32u32).to_i32(),
+        upper: abi.to_signed_i64(upper_raw, 32u32).to_i32(),
+    }
+}
+
+pub fn parse_v2_pool_key_config(config: uint.U256) -> V2PoolKeyConfig {
+    let ext_u256 = config.shr(96u64)
+    let extension = address_from_topic_u256(ext_u256)
+    let fee = (config.shr(32u64)).limbs[0u64]
+    let type_config = config.limbs[0u64] & 0xffffffffu64
+    let is_concentrated = (type_config & 0x80000000u64) != 0u64
+    if is_concentrated {
+        let tick_spacing = (type_config & 0x7fffffffu64).to_i32()
+        V2PoolKeyConfig.Concentrated { fee, tick_spacing, extension }
+    } else {
+        let amplification_factor = ((type_config >> 24u64) & 0x7fu64).to_i32()
+        let center_tick_24 = abi.to_signed_i64(type_config & 0xffffffu64, 24u32).to_i32()
+        V2PoolKeyConfig.Stableswap {
+            fee,
+            center_tick: center_tick_24 * 16i32,
+            amplification_factor,
+            extension,
+        }
+    }
+}
+
+pub fn to_pool_id(token0: abi.Address20, token1: abi.Address20, config: uint.U256) -> uint.U256 {
+    let buf: Vec<u8> = Vec.with_capacity(96u64)
+    push_address_word(mut buf, token0)
+    push_address_word(mut buf, token1)
+    push_u256_word(mut buf, config)
+    let digest = std.crypto.keccak256(buf.view_of())
+    uint.U256.from_be_bytes(digest)
+}
+
+// ---------------------------------------------------------------------------
+// JSON & JSON-RPC HTTP helpers over `http.Client`
+// ---------------------------------------------------------------------------
+
+pub fn json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte('"')
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 {
+            out.push_str("\\u00")
+            let hex: [u8; 16] = [
+                '0', '1', '2', '3', '4', '5', '6', '7',
+                '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+            ]
+            out.push_byte(hex[((b >> 4u8) & 0x0fu8).to_u64()])
+            out.push_byte(hex[(b & 0x0fu8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+pub fn json_get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { _e => .None }
+}
+
+pub fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn json_as_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number(n) => try { .Some(pg.decode_i64(n.text)?) } catch { _e => .None },
+        _ => .None,
+    }
+}
+
+/// Structured outcome of a JSON-RPC HTTP call so callers like `ui_multiplier` can
+/// distinguish node execution errors (non-rate-limit JSON-RPC errors) from HTTP/network outages.
+pub enum RpcPostOutcome {
+    OkResult(std.json.Value)
+    RpcError { code: i64, message: str }
+    TransportError(str)
+}
+
+pub const ADDON_RPC_MAX_RETRIES: u64 = 2u64
+pub const ADDON_RPC_MAX_RESPONSE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+priv fn is_retryable_addon_http_status(status: u16) -> bool {
+    status == 403u16
+        || status == 408u16
+        || status == 413u16
+        || status == 429u16
+        || status == 500u16
+        || status == 502u16
+        || status == 503u16
+        || status == 504u16
+}
+
+priv fn is_retryable_addon_rpc_code(code: i64) -> bool {
+    code == -1i64 || code == -32005i64 || code == -32603i64 || code == 429i64
+}
+
+priv fn addon_retry_delay_ms(attempt: u64, retry_after_secs: Option<u64>) -> u64 {
+    let shift: u64 = if attempt > 4u64 { 4u64 } else { attempt }
+    let base_ms: u64 = 250u64 << shift
+    match retry_after_secs {
+        .Some(secs) => {
+            let hdr_ms: u64 = std.num.min<u64>(5_000u64, std.u64.saturating_mul(secs, 1_000u64))
+            std.num.max<u64>(base_ms, hdr_ms)
+        }
+        .None => base_ms,
+    }
+}
+
+priv fn json_rpc_id_matches_one(parsed: std.json.Value) -> bool {
+    let .Some(id_val) = json_get_field(parsed, "id") else {
+        return false
+    }
+    match id_val {
+        .Number(n) => n.text == "1",
+        .Str(s) => s == "1",
+        _ => false,
+    }
+}
+
+/// Performs a JSON-RPC 2.0 POST via `http.Client` with per-request timeout, `id == 1` validation,
+/// `64 MiB` response cap, and bounded exponential-backoff retry on transient HTTP / JSON-RPC errors.
+pub fn json_rpc_post_outcome(
+    rpc_url: str,
+    method: str,
+    params_json: str,
+) -> RpcPostOutcome needs { http.Client, std.sys.Clock } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${json_escape_str(method)},\"params\":${params_json}}"
+    let timeout = http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 30_000u64,
+        total_ms: 60_000u64,
+        idle_ms: 30_000u64,
+    }
+    let attempt: u64 = 0u64
+    while true {
+        let req = http.ClientRequest.post(rpc_url)
+            .with_json_body(body)
+            .with_timeout(timeout)
+            .with_max_response_bytes(ADDON_RPC_MAX_RESPONSE_BYTES)
+        let resp = match (try http.Client.execute(req)) {
+            .Ok(r) => r,
+            .Err(e) => {
+                if attempt < ADDON_RPC_MAX_RETRIES {
+                    let delay_ms = addon_retry_delay_ms(attempt, .None)
+                    std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
+                    attempt += 1u64
+                    continue
+                }
+                return .TransportError("HTTP request failed for ${method}: ${e}")
+            }
+        }
+        let retry_after = resp.retry_after_secs()
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            if is_retryable_addon_http_status(resp.status) && attempt < ADDON_RPC_MAX_RETRIES {
+                let delay_ms = addon_retry_delay_ms(attempt, retry_after)
+                std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
+                attempt += 1u64
+                continue
+            }
+            return .TransportError("HTTP ${resp.status} calling ${method}")
+        }
+        let text = match (try resp.text()) {
+            .Ok(t) => t,
+            .Err(e) => return .TransportError("Failed reading response body for ${method}: ${e}"),
+        }
+        let b = std.bytes.of_str(text)
+        let parsed = match (try std.json.decode_value_bytes(b.view_of(), 64u64)) {
+            .Ok(v) => v,
+            .Err(e) => return .TransportError("Invalid JSON response for ${method}: ${e}"),
+        }
+        if !json_rpc_id_matches_one(parsed) {
+            return .TransportError("JSON-RPC response missing or mismatched id for ${method}")
+        }
+        if json_get_field(parsed, "error") is .Some(err_val) {
+            if !(err_val is .Null) {
+                let code = match json_get_field(err_val, "code") {
+                    .Some(cv) => json_as_i64(cv) ?? -32000i64,
+                    .None => -32000i64,
+                }
+                let message = match json_get_field(err_val, "message") {
+                    .Some(mv) => json_as_str(mv) ?? "RPC error",
+                    .None => "RPC error",
+                }
+                if is_retryable_addon_rpc_code(code) && attempt < ADDON_RPC_MAX_RETRIES {
+                    let delay_ms = addon_retry_delay_ms(attempt, retry_after)
+                    std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
+                    attempt += 1u64
+                    continue
+                }
+                return .RpcError { code, message }
+            }
+        }
+        return match json_get_field(parsed, "result") {
+            .Some(res_val) => .OkResult(move res_val),
+            .None => .TransportError("JSON-RPC response missing result field for ${method}"),
+        }
+    }
+    .TransportError("unreachable")
+}
+
+/// Performs a JSON-RPC 2.0 POST and returns the decoded `result` as `std.json.Value`.
+pub fn json_rpc_post(
+    rpc_url: str,
+    method: str,
+    params_json: str,
+) -> std.json.Value needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    match json_rpc_post_outcome(rpc_url, method, params_json) {
+        .OkResult(val) => val,
+        .RpcError { code, message } => {
+            fail pkg_types.IndexerError.Rpc("[${code}] ${message}")
+        }
+        .TransportError(msg) => {
+            fail pkg_types.IndexerError.Rpc(msg)
+        }
+    }
+}
+
+/// Executes `eth_call` at `"latest"` and returns raw return bytes.
+pub fn rpc_eth_call_latest(
+    rpc_url: str,
+    to: abi.Address20,
+    calldata: [u8],
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let to_hex = to.to_hex_lower()
+    let data_hex = abi.encode_hex_prefixed(calldata)
+    let params = "[{\"to\":\"${to_hex}\",\"data\":\"${data_hex}\"},\"latest\"]"
+    let val = json_rpc_post(rpc_url, "eth_call", params)?
+    match json_as_str(val) {
+        .Some(hex_str) => parse_hex_bytes_strict(hex_str, "eth_call result")?,
+        .None => fail pkg_types.IndexerError.Rpc("eth_call returned non-string result"),
+    }
+}
+
+/// Executes `eth_call` pinned to `{ "blockHash": block_hash_hex, "requireCanonical": true }`.
+pub fn rpc_eth_call_at_block_hash(
+    rpc_url: str,
+    to: abi.Address20,
+    calldata: [u8],
+    block_hash_hex: str,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let to_hex = to.to_hex_lower()
+    let data_hex = abi.encode_hex_prefixed(calldata)
+    let params = "[{\"to\":\"${to_hex}\",\"data\":\"${data_hex}\"},{\"blockHash\":${json_escape_str(block_hash_hex)},\"requireCanonical\":true}]"
+    let val = json_rpc_post(rpc_url, "eth_call", params)?
+    match json_as_str(val) {
+        .Some(hex_str) => parse_hex_bytes_strict(hex_str, "eth_call result")?,
+        .None => fail pkg_types.IndexerError.Rpc("eth_call returned non-string result"),
+    }
+}
+
+/// Executes `eth_getCode` at a specific block number and returns raw runtime bytecode.
+pub fn rpc_eth_get_code(
+    rpc_url: str,
+    address: abi.Address20,
+    block_number: i64,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    if block_number < 0i64 {
+        fail pkg_types.IndexerError.Validation("block_number must be non-negative, got ${block_number}")
+    }
+    let addr_hex = address.to_hex_lower()
+    let block_hex = hex_u64_minimal(block_number.to_u64())
+    let params = "[\"${addr_hex}\",\"${block_hex}\"]"
+    let val = json_rpc_post(rpc_url, "eth_getCode", params)?
+    match json_as_str(val) {
+        .Some(hex_str) => parse_hex_bytes_strict(hex_str, "eth_getCode result")?,
+        .None => fail pkg_types.IndexerError.Rpc("eth_getCode returned non-string result"),
+    }
+}

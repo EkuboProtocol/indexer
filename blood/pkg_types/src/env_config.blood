@@ -1,0 +1,795 @@
+/// Per-chain immutable/isolated `.env` cascade configuration (`src/config.ts`),
+/// secret redaction (`src/_shared/redactSecrets.ts`), hex address loading (`src/_shared/loadHexAddresses.ts`),
+/// duration formatting (`src/_shared/msToHumanShort.ts`), and multi-chain supervisor config parsing.
+namespace pkg_types
+
+/// Isolated environment variable map so 15 chains + `token-price-sync` can run concurrently
+/// inside a single process without mutating global `process.env`.
+pub struct EnvMap {
+    pub vars: Map<str, str>
+}
+
+pub fn EnvMap.empty() -> EnvMap {
+    EnvMap { vars: Map.new<str, str>() }
+}
+
+pub fn EnvMap.clone_map(e: EnvMap) -> EnvMap {
+    let out = Map.new<str, str>()
+    let ks = e.vars.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i].clone()
+        if e.vars.get_view(k) is .Some(v) {
+            let owned_v: str = "$v"
+            out.insert(move k, move owned_v)
+        }
+    }
+    EnvMap { vars: move out }
+}
+
+pub fn EnvMap.get(e: EnvMap, key: str) -> Option<str> {
+    match e.vars.get_view(key) {
+        .Some(v) => {
+            let owned_v: str = "$v"
+            .Some(move owned_v)
+        }
+        .None => .None,
+    }
+}
+
+pub fn EnvMap.get_non_empty(e: EnvMap, key: str) -> Option<str> {
+    match e.vars.get_view(key) {
+        .Some(v) => {
+            let t = trim_ws(v)
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+pub fn EnvMap.set(mut e: EnvMap, key: str, val: str) {
+    e.vars.insert(key.clone(), val.clone())
+}
+
+/// Inserts `(key, val)` only if `key` is not already present (matches `dotenv` default non-overriding behavior).
+pub fn EnvMap.set_if_absent(mut e: EnvMap, key: str, val: str) {
+    if !e.vars.contains(key) {
+        e.vars.insert(key.clone(), val.clone())
+    }
+}
+
+priv fn known_host_env_keys_a() -> [str; 74] {
+    [
+        "NODE_ENV",
+        "PG_CONNECTION_STRING",
+        "PG_SSL_ROOT_CERT",
+        "MONITOR_PG_CONNECTION_STRING",
+        "MONITOR_REPORT_URL",
+        "MONITOR_REPORT_TOKEN",
+        "HEAD_LAG_CHAINS",
+        "HEAD_LAG_THRESHOLD_SECONDS",
+        "HEAD_LAG_SUSTAIN_CHECKS",
+        "HEAD_LAG_INTERVAL_SECONDS",
+        "GAP_MONITOR_CHAINS",
+        "GAP_MONITOR_WINDOW_SECONDS",
+        "GAP_MONITOR_RETRY_SECONDS",
+        "GAP_MONITOR_INTERVAL_MINUTES",
+        "AUDIT_NETWORK_TYPE",
+        "AUDIT_RPC_URL",
+        "AUDIT_MAX_RANGE",
+        "NETWORK",
+        "NETWORK_TYPE",
+        "CHAIN_ID",
+        "STARTING_CURSOR_BLOCK_NUMBER",
+        "EVM_RPC_URL",
+        "STARKNET_RPC_URL",
+        "GET_LOGS_RANGE_SIZE",
+        "SUSPECT_LOG_COUNT",
+        "MAX_REORG_DEPTH",
+        "NO_BLOCKS_TIMEOUT_MS",
+        "POLL_INTERVAL_MS",
+        "MAX_POLL_INTERVAL_MS",
+        "QUIET_POLLS_BEFORE_BACKOFF",
+        "REORG_WINDOW_SECONDS",
+        "RPC_STALE_HEAD_SECONDS",
+        "RPC_FAILBACK_MINUTES",
+        "RPC_PROBE_INTERVAL_SECONDS",
+        "MEV_CAPTURE_ADDRESS",
+        "CORE_ADDRESS",
+        "POSITIONS_ADDRESS",
+        "ORACLE_ADDRESS",
+        "TWAMM_ADDRESS",
+        "ORDERS_ADDRESS",
+        "INCENTIVES_ADDRESS",
+        "TOKEN_WRAPPER_FACTORY_ADDRESS",
+        "MEV_CAPTURE_V3_ADDRESS",
+        "MEV_CAPTURE_V21_V3_ADDRESS",
+        "BOOSTED_FEES_CONCENTRATED_V3_ADDRESS",
+        "BOOSTED_FEES_STABLESWAP_V3_ADDRESS",
+        "CORE_V3_ADDRESS",
+        "ORACLE_V3_ADDRESS",
+        "INCENTIVES_V3_ADDRESS",
+        "TOKEN_WRAPPER_FACTORY_V3_ADDRESS",
+        "AUCTIONS_V3_ADDRESS",
+        "TWAMM_V3_ADDRESS",
+        "LEGACY_TWAMM_V3_ADDRESS",
+        "ORDERS_V3_ADDRESS",
+        "LEGACY_ORDERS_V3_ADDRESS",
+        "RECOMPILED_ORDERS_V3_ADDRESS",
+        "POSITIONS_V3_PROTOCOL_FEE_CONFIGS",
+        "VE33_V3_ADDRESS",
+        "VE_TOKEN_V3_ADDRESS",
+        "VE33_POSITIONS_V3_ADDRESS",
+        "ZERO_SEED_LAUNCH_ADDRESS",
+        "ZERO_SEED_LAUNCH_RUNTIME_CODEHASH",
+        "LIMIT_ORDERS_V3_ADDRESS",
+        "LIMIT_ORDERS_MANAGER_V3_ADDRESS",
+        "LIMIT_ORDERS_DEPLOY_BLOCK",
+        "NFT_ADDRESS",
+        "TOKEN_REGISTRY_ADDRESS",
+        "TOKEN_REGISTRY_V2_ADDRESS",
+        "TOKEN_REGISTRY_V3_ADDRESS",
+        "LIMIT_ORDERS_ADDRESS",
+        "SPLINE_LIQUIDITY_PROVIDER_ADDRESS",
+        "STAKER_ADDRESS",
+        "GOVERNOR_ADDRESS",
+        "INDEXER_CHAINS_CONFIG",
+    ]
+}
+
+priv fn known_host_env_keys_b() -> [str; 36] {
+    [
+        "TOKEN_PRICE_SYNC_INTERVAL_MS",
+        "MAX_QUOTER_REQUESTS_PER_MINUTE",
+        "COINGECKO_API_KEY",
+        "COINGECKO_BASE_URL",
+        "COINGECKO_TOKEN_PRICE_SYNC_INTERVAL_SECONDS",
+        "COINGECKO_NATIVE_PRICE_SYNC_INTERVAL_SECONDS",
+        "CHAINLINK_TOKEN_PRICE_SYNC_INTERVAL_SECONDS",
+        "CHAINLINK_FEED_CATALOG_REFRESH_INTERVAL_SECONDS",
+        "CHAINLINK_TOKEN_PRICE_CONFIG",
+        "EKUBO_QUOTER_URL",
+        "SUSHISWAP_API_BASE_URL",
+        "MIGRATIONS_DIR",
+        "UI_MULTIPLIER_REFRESH_INTERVAL_SECONDS",
+        "UI_MULTIPLIER_ABSENT_REPROBE_SECONDS",
+        "MULTICALL3_ADDRESS",
+        "INDEXER_MAX_BLOCKS",
+        "INDEXER_BASE_DIR",
+        "RESTART_DELAY_SECONDS",
+        "LAUNCHY_STARTUP_PLAN",
+        "LAUNCHY_STARTUP_SHA256",
+        "LOG_LEVEL",
+        "NO_RESTART",
+        "BLOOD_THREADS",
+        "MALLOC_ARENA_MAX",
+        "CHILD_BLOOD_THREADS",
+        "CHILD_MALLOC_ARENA_MAX",
+        "SUPERVISOR_MAX_RESTART_DELAY_SECONDS",
+        "SUPERVISOR_SHUTDOWN_TIMEOUT_MS",
+        "SUPERVISOR_SPAWN_STAGGER_MS",
+        "INDEXER_WORKER_NAME",
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "TZ",
+    ]
+}
+
+/// True when `key` is recognized by `EnvMap.from_host_known` in spawned worker processes.
+pub fn is_known_worker_env_key(key: str) -> bool {
+    let ka = known_host_env_keys_a()
+    for i in 0u64..ka.len() {
+        if ka[i] == key {
+            return true
+        }
+    }
+    let kb = known_host_env_keys_b()
+    for i in 0u64..kb.len() {
+        if kb[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Seeds an `EnvMap` from a list of known OS environment variable names via `std.sys.Env.var`,
+/// plus any explicit `(key, value)` overrides.
+pub fn EnvMap.from_host_known(extra_keys: [str]) -> EnvMap needs { std.sys.Env } {
+    let known = known_host_env_keys_a()
+    let price_keys = known_host_env_keys_b()
+    let m = EnvMap.empty()
+    for i in 0u64..known.len() {
+        let k = known[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            m.set(k, v)
+        }
+    }
+    for i in 0u64..price_keys.len() {
+        let k = price_keys[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            m.set(k, v)
+        }
+    }
+    for i in 0u64..extra_keys.len() {
+        let k = extra_keys[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            m.set(k, v)
+        }
+    }
+    m
+}
+
+priv fn strip_nul_bytes(s: view str) -> str {
+    let has_nul = false
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            has_nul = true
+            break
+        }
+    }
+    if !has_nul {
+        return "$s"
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats an `EnvMap` into clean `KEY=VALUE` strings suitable for `std.sys.Command.env`,
+/// rejecting empty keys or keys containing `'='` or NUL bytes and stripping NUL bytes from values.
+pub fn EnvMap.to_spawn_env_entries(e: EnvMap) -> Vec<str> {
+    let ks = e.vars.keys_view()
+    let out: Vec<str> = Vec.with_capacity(ks.len())
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if k.is_empty() {
+            continue
+        }
+        let valid_key = true
+        for j in 0u64..k.len() {
+            let b = k.byte(j)
+            if b == '=' || b == 0u8 {
+                valid_key = false
+                break
+            }
+        }
+        if !valid_key {
+            continue
+        }
+        if e.vars.get_view(k) is .Some(v) {
+            let clean_v = strip_nul_bytes(v)
+            out.push("${k}=${clean_v}")
+        }
+    }
+    out
+}
+
+pub fn trim_ws(s: str) -> str {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b {
+        let ch = s.byte(a)
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+            a += 1u64
+        } else {
+            break
+        }
+    }
+    while b > a {
+        let ch = s.byte(b - 1u64)
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+            b -= 1u64
+        } else {
+            break
+        }
+    }
+    let sub: view str = s[a..b]
+    "$sub"
+}
+
+/// Parses `.env` file contents and merges any absent keys into `env` (matching `dotenv.config`).
+pub fn merge_dotenv_text(mut env: EnvMap, content: str) {
+    let lines = content.lines()
+    for i in 0u64..lines.len() {
+        let raw_line = trim_ws(lines[i])
+        if raw_line.is_empty() || raw_line.byte(0u64) == '#' {
+            continue
+        }
+        let line: str = if raw_line.starts_with("export ") {
+            let rest: view str = raw_line[7u64..raw_line.len()]
+            trim_ws("$rest")
+        } else {
+            raw_line
+        }
+        let eq = std.text.find_byte_in(line, 0u64, line.len(), '=')
+        if eq == 0u64 || eq >= line.len() {
+            continue
+        }
+        let key_view: view str = line[0u64..eq]
+        let key = trim_ws("$key_view")
+        if key.is_empty() {
+            continue
+        }
+        let val_view: view str = line[(eq + 1u64)..line.len()]
+        let val_raw = trim_ws("$val_view")
+        let val = parse_dotenv_value(val_raw)
+        env.set_if_absent(key, val)
+    }
+}
+
+priv fn parse_dotenv_value(val_raw: str) -> str {
+    if val_raw.len() >= 2u64 {
+        let first = val_raw.byte(0u64)
+        let last = val_raw.byte(val_raw.len() - 1u64)
+        if first == '"' && last == '"' {
+            let inner: view str = val_raw[1u64..(val_raw.len() - 1u64)]
+            let out = std.bytes.Bytes.with_capacity(inner.len())
+            let j: u64 = 0u64
+            while j < inner.len() {
+                let b = inner.byte(j)
+                if b == '\\' && j + 1u64 < inner.len() {
+                    let nxt = inner.byte(j + 1u64)
+                    if nxt == 'n' {
+                        out.push_byte('\n')
+                    } else if nxt == 'r' {
+                        out.push_byte('\r')
+                    } else if nxt == 't' {
+                        out.push_byte('\t')
+                    } else {
+                        out.push_byte(nxt)
+                    }
+                    j += 2u64
+                } else {
+                    out.push_byte(b)
+                    j += 1u64
+                }
+            }
+            return out.to_str() ?? ""
+        }
+        if first == '\'' && last == '\'' {
+            let inner: view str = val_raw[1u64..(val_raw.len() - 1u64)]
+            return "$inner"
+        }
+    }
+    // Strip inline unquoted `#` comment preceded by whitespace
+    let pos: u64 = 0u64
+    while pos < val_raw.len() {
+        if val_raw.byte(pos) == '#' && pos > 0u64 {
+            let prev = val_raw.byte(pos - 1u64)
+            if prev == ' ' || prev == '\t' {
+                let prefix: view str = val_raw[0u64..pos]
+                return trim_ws("$prefix")
+            }
+        }
+        pos += 1u64
+    }
+    val_raw.clone()
+}
+
+priv fn merge_dotenv_file_if_exists(mut env: EnvMap, path: str) needs { std.sys.Fs } {
+    let exists: bool = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return
+    }
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if text_opt is .Some(txt) {
+        merge_dotenv_text(mut env, txt)
+    }
+}
+
+/// Exact parity with `src/config.ts::isProduction`.
+pub fn is_production(env: EnvMap) -> bool {
+    match env.get("NODE_ENV") {
+        .Some(v) => std.text.eq_ignore_ascii_case(trim_ws(v), "production"),
+        .None => false,
+    }
+}
+
+/// Exact parity with `src/config.ts::requireDeployedRpcUrl` — must be checked BEFORE `load_config`!
+pub fn require_deployed_rpc_url(network_type: NetworkType, env: EnvMap) fails { IndexerError } {
+    if !is_production(env) {
+        return
+    }
+    let var_name = match network_type {
+        .Evm => "EVM_RPC_URL",
+        .Starknet => "STARKNET_RPC_URL",
+    }
+    if env.get_non_empty(var_name) is .None {
+        fail IndexerError.Config(
+            "Missing ${var_name}: in production it must be set in the worker's environment, not taken from a committed .env file"
+        )
+    }
+}
+
+/// Exact parity with `src/config.ts::loadConfig(networkType)` cascading `.env` files in `base_dir`.
+pub fn load_config(mut env: EnvMap, base_dir: str, network_type: Option<NetworkType>) needs { std.sys.Fs } {
+    if network_type is .Some(nt) {
+        let nt_str = nt.as_str()
+        let net_name = env.get("NETWORK") ?? "undefined"
+        merge_dotenv_file_if_exists(mut env, "${base_dir}/.env.${nt_str}.${net_name}.local")
+        merge_dotenv_file_if_exists(mut env, "${base_dir}/.env.${nt_str}.${net_name}")
+        merge_dotenv_file_if_exists(mut env, "${base_dir}/.env.${nt_str}.local")
+        merge_dotenv_file_if_exists(mut env, "${base_dir}/.env.${nt_str}")
+    }
+    merge_dotenv_file_if_exists(mut env, "${base_dir}/.env.local")
+    merge_dotenv_file_if_exists(mut env, "${base_dir}/.env")
+}
+
+/// Parses `CHAIN_ID` (decimal or `0x` hex like `"0x534e5f4d41494e"` -> `23448594291968334`) into `i64`.
+pub fn parse_chain_id(raw: str) -> i64 fails { IndexerError } {
+    let trimmed = trim_ws(raw)
+    if trimmed.is_empty() {
+        fail IndexerError.Config("Missing CHAIN_ID")
+    }
+    let u = try { uint.U256.parse(trimmed)? } catch {
+        _e => fail IndexerError.Config("Invalid CHAIN_ID: ${trimmed}"),
+    }
+    if u.is_zero() || u.limbs[1u64] != 0u64 || u.limbs[2u64] != 0u64 || u.limbs[3u64] != 0u64 || u.limbs[0u64] > 0x7fffffffffffffffu64 {
+        fail IndexerError.Config("CHAIN_ID out of positive int64 range: ${trimmed}")
+    }
+    u.limbs[0u64].to_i64()
+}
+
+/// Parses a strictly positive integer setting (`> 0`), returning `fallback` when unset or `""`.
+pub fn env_positive_i64(env: EnvMap, name: str, fallback: i64) -> i64 fails { IndexerError } {
+    match env.get(name) {
+        .None => fallback,
+        .Some(raw) => {
+            if raw.is_empty() { return fallback }
+            let v = try { std.num.parse_i64(raw)? } catch {
+                _e => fail IndexerError.Config("${name} must be a positive integer, got ${raw}"),
+            }
+            if v <= 0i64 {
+                fail IndexerError.Config("${name} must be a positive integer, got ${raw}")
+            }
+            v
+        }
+    }
+}
+
+/// Parses a non-negative integer setting (`>= 0`), returning `fallback` when unset or `""`.
+pub fn env_non_negative_i64(env: EnvMap, name: str, fallback: i64) -> i64 fails { IndexerError } {
+    match env.get(name) {
+        .None => fallback,
+        .Some(raw) => {
+            if raw.is_empty() { return fallback }
+            let v = try { std.num.parse_i64(raw)? } catch {
+                _e => fail IndexerError.Config("${name} must be a non-negative integer, got ${raw}"),
+            }
+            if v < 0i64 {
+                fail IndexerError.Config("${name} must be a non-negative integer, got ${raw}")
+            }
+            v
+        }
+    }
+}
+
+/// Exact parity with `src/_shared/loadHexAddresses.ts`: validates `^0x[0-9a-fA-F]+$` and parses into `uint.U256`.
+pub fn parse_hex_u256_strict(raw: str) -> Option<uint.U256> {
+    let t = trim_ws(raw)
+    if t.len() < 3u64 || t.byte(0u64) != '0' || t.byte(1u64) != 'x' {
+        return .None
+    }
+    for i in 2u64..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return .None }
+    }
+    try { .Some(uint.U256.parse_hex(t)?) } catch {
+        _e => .None,
+    }
+}
+
+/// Exact parity with `loadOptionalHexAddress(envName, env)` for 20-byte EVM addresses.
+pub fn load_optional_evm_address(env: EnvMap, env_name: str) -> Option<abi.Address20> fails { IndexerError } {
+    match env.get(env_name) {
+        .None => .None,
+        .Some(raw) => {
+            let .Some(u) = parse_hex_u256_strict(raw) else {
+                fail IndexerError.Config("Invalid hex address for ${env_name}: \"${raw}\"")
+            }
+            let addr = try { abi.Address20.from_u256(u)? } catch {
+                std.Overflow { .. } => fail IndexerError.Config("Address overflows 160 bits for ${env_name}: \"${raw}\""),
+            }
+            .Some(addr)
+        }
+    }
+}
+
+/// Exact parity with `loadOptionalHexAddress(envName, env)` for 252-bit Starknet felts (`U256`).
+pub fn load_optional_felt_u256(env: EnvMap, env_name: str) -> Option<uint.U256> fails { IndexerError } {
+    match env.get(env_name) {
+        .None => .None,
+        .Some(raw) => {
+            let .Some(u) = parse_hex_u256_strict(raw) else {
+                fail IndexerError.Config("Invalid hex address for ${env_name}: \"${raw}\"")
+            }
+            .Some(u)
+        }
+    }
+}
+
+/// Exact parity with `src/_shared/msToHumanShort.ts`.
+pub fn ms_to_human_short(ms_in: i64, num_parts: u64) -> str {
+    if ms_in <= 0i64 || num_parts == 0u64 {
+        return "0ms"
+    }
+    let unit_ms: [i64; 5] = [86_400_000i64, 3_600_000i64, 60_000i64, 1_000i64, 1i64]
+    let unit_lbl: [str; 5] = ["d", "h", "min", "s", "ms"]
+    let rem: i64 = ms_in
+    let parts: Vec<str> = []
+    for i in 0u64..5u64 {
+        let u = unit_ms[i]
+        if rem >= u {
+            let cnt: i64 = rem / u
+            rem = rem % u
+            let lbl = unit_lbl[i]
+            parts.push("${cnt}${lbl}")
+            if parts.len() == num_parts {
+                break
+            }
+        }
+    }
+    if parts.is_empty() {
+        "0ms"
+    } else {
+        std.text.join(parts, ", ")
+    }
+}
+
+/// Extracts `scheme://host[:port]` from an HTTP(S) URL, or returns `None`.
+pub fn url_origin(url: str) -> Option<str> {
+    let scheme_end: u64 = if url.starts_with("https://") {
+        8u64
+    } else if url.starts_with("http://") {
+        7u64
+    } else {
+        return .None
+    }
+    if scheme_end >= url.len() {
+        return .None
+    }
+    let slash = std.text.find_byte_in(url, scheme_end, url.len(), '/')
+    let qmark = std.text.find_byte_in(url, scheme_end, url.len(), '?')
+    let hash = std.text.find_byte_in(url, scheme_end, url.len(), '#')
+    let end1 = std.num.min<u64>(slash, qmark)
+    let end = std.num.min<u64>(end1, hash)
+    if end <= scheme_end {
+        return .None
+    }
+    let orig: view str = url[0u64..end]
+    .Some("$orig")
+}
+
+priv fn redacted_url_form(url: str) -> str {
+    match url_origin(url) {
+        .Some(origin) => "${origin}/<redacted>",
+        .None => "<redacted rpc url>",
+    }
+}
+
+priv fn is_key_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn redact_alchemy_paths(text: str) -> str {
+    // Pattern 1 & 2: `(/v\d+/)[A-Za-z0-9_-]{20,}` and `(/rpc/v\d+_\d+/)[A-Za-z0-9_-]{20,}`
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        // Check `/v\d+/`
+        if i + 4u64 < n && text.byte(i) == '/' && text.byte(i + 1u64) == 'v' && is_digit(text.byte(i + 2u64)) {
+            let p: u64 = i + 2u64
+            while p < n && is_digit(text.byte(p)) { p += 1u64 }
+            if p < n && text.byte(p) == '/' {
+                let key_start = p + 1u64
+                let k = key_start
+                while k < n && is_key_char(text.byte(k)) { k += 1u64 }
+                if k - key_start >= 20u64 {
+                    out.push_bytes(text[i..key_start])
+                    out.push_str("<redacted>")
+                    i = k
+                    continue
+                }
+            }
+        }
+        // Check `/rpc/v\d+_\d+/`
+        if i + 9u64 < n && text[i..(i + 6u64)] == "/rpc/v" && is_digit(text.byte(i + 6u64)) {
+            let p: u64 = i + 6u64
+            while p < n && is_digit(text.byte(p)) { p += 1u64 }
+            if p + 2u64 < n && text.byte(p) == '_' && is_digit(text.byte(p + 1u64)) {
+                p += 1u64
+                while p < n && is_digit(text.byte(p)) { p += 1u64 }
+                if p < n && text.byte(p) == '/' {
+                    let key_start = p + 1u64
+                    let k = key_start
+                    while k < n && is_key_char(text.byte(k)) { k += 1u64 }
+                    if k - key_start >= 20u64 {
+                        out.push_bytes(text[i..key_start])
+                        out.push_str("<redacted>")
+                        i = k
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? text
+}
+
+priv fn redact_query_keys(text: str) -> str {
+    let param_names: [str; 9] = [
+        "dkey=", "key=", "apikey=", "api_key=", "api-key=",
+        "token=", "access_token=", "secret=", "password=",
+    ]
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch = text.byte(i)
+        if ch == '?' || ch == '&' {
+            out.push_byte(ch)
+            i += 1u64
+            let matched_len: u64 = 0u64
+            for p_idx in 0u64..param_names.len() {
+                let pname = param_names[p_idx]
+                if i + pname.len() <= n && std.text.eq_ignore_ascii_case(text[i..(i + pname.len())], pname) {
+                    matched_len = pname.len()
+                    break
+                }
+            }
+            if matched_len > 0u64 {
+                out.push_bytes(text[i..(i + matched_len)])
+                i += matched_len
+                let val_start = i
+                while i < n {
+                    let vb = text.byte(i)
+                    if vb == '&' || vb == ' ' || vb == '\t' || vb == '\r' || vb == '\n' || vb == '"' || vb == '\'' || vb == '\\' {
+                        break
+                    }
+                    i += 1u64
+                }
+                if i > val_start {
+                    out.push_str("<redacted>")
+                }
+                continue
+            }
+            continue
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+    out.to_str() ?? text
+}
+
+/// Exact parity with `src/_shared/redactSecrets.ts::redactSecrets(text, env)` (plus optional extra URLs).
+pub fn redact_secrets_with_urls(text: str, env: EnvMap, extra_urls: [str]) -> str {
+    let urls: Vec<str> = []
+    let vars: [str; 3] = ["EVM_RPC_URL", "STARKNET_RPC_URL", "AUDIT_RPC_URL"]
+    for v_idx in 0u64..vars.len() {
+        if env.get(vars[v_idx]) is .Some(raw) {
+            let parts = raw.split(",")
+            for p_idx in 0u64..parts.len() {
+                let u = trim_ws(parts[p_idx])
+                if !u.is_empty() {
+                    urls.push(move u)
+                }
+            }
+        }
+    }
+    for e_idx in 0u64..extra_urls.len() {
+        let u = trim_ws(extra_urls[e_idx])
+        if !u.is_empty() {
+            urls.push(move u)
+        }
+    }
+    // Sort longest first (insertion sort over small URL list)
+    for a in 1u64..urls.len() {
+        let b = a
+        while b > 0u64 && urls[b - 1u64].len() < urls[b].len() {
+            let prev = urls[b - 1u64].clone()
+            let curr = urls[b].clone()
+            let _ = std.Vec.replace(mut urls, b - 1u64, move curr) ?? ""
+            let _ = std.Vec.replace(mut urls, b, move prev) ?? ""
+            b -= 1u64
+        }
+    }
+    let out = text.clone()
+    for u_idx in 0u64..urls.len() {
+        let u = urls[u_idx]
+        if out.contains(u) {
+            out = out.replace(u, redacted_url_form(u))
+        }
+    }
+    out = redact_alchemy_paths(out)
+    out = redact_query_keys(out)
+    out
+}
+
+pub fn redact_secrets(text: str, env: EnvMap) -> str {
+    redact_secrets_with_urls(text, env, [])
+}
+
+/// Configuration for one chain worker inside the consolidated multi-chain supervisor (`Container 1`).
+@derive(Eq, Show)
+pub struct ChainSupervisorEntry {
+    pub name: str
+    pub network_type: NetworkType
+    pub network: str
+    pub rpc_url: str
+    pub extra_envs: Vec<LaunchyField>
+}
+
+/// Parses `INDEXER_CHAINS_CONFIG` JSON array:
+/// `[{"name":"eth-mainnet","type":"evm","network":"mainnet","rpcUrl":"https://...","envs":{"KEY":"VAL"}}]`
+pub fn parse_chains_supervisor_json(json_str: str) -> Vec<ChainSupervisorEntry> fails { IndexerError } {
+    let cur = std.json.Cursor.new(json_str)
+    let out: Vec<ChainSupervisorEntry> = []
+    let idx: u64 = 0u64
+    while true {
+        let elem_opt = try { cur.next_elem()? } catch {
+            e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG must be a JSON array: ${e}"),
+        }
+        let .Some(elem) = elem_opt else { break }
+        let name = try { elem.field("name")?.as_str()? } catch {
+            e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].name invalid: ${e}"),
+        }
+        let type_str = try { elem.field("type")?.as_str()? } catch {
+            e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].type invalid: ${e}"),
+        }
+        let .Some(network_type) = NetworkType.parse(type_str) else {
+            fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].type must be 'evm' or 'starknet', got ${type_str}")
+        }
+        let network = try { elem.field("network")?.as_str()? } catch {
+            e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].network invalid: ${e}"),
+        }
+        let rpc_url = try { elem.field("rpcUrl")?.as_str()? } catch {
+            e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].rpcUrl invalid: ${e}"),
+        }
+        let extra_envs: Vec<LaunchyField> = []
+        let envs_opt = try { elem.opt_field("envs")? } catch {
+            e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].envs invalid: ${e}"),
+        }
+        if envs_opt is .Some(envs_cur) {
+            while true {
+                let f_opt = try { envs_cur.next_field()? } catch {
+                    e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].envs must be an object: ${e}"),
+                }
+                let .Some(f) = f_opt else { break }
+                let k = try { f.key_str()? } catch {
+                    e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].envs key invalid: ${e}"),
+                }
+                let v = try { f.value.as_str()? } catch {
+                    e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].envs.${k} must be a string: ${e}"),
+                }
+                extra_envs.push(LaunchyField { key: k, val: v })
+            }
+        }
+        out.push(ChainSupervisorEntry {
+            name,
+            network_type,
+            network,
+            rpc_url,
+            extra_envs,
+        })
+        idx += 1u64
+    }
+    out
+}

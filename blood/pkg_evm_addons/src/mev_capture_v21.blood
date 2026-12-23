@@ -1,0 +1,263 @@
+/// MEVCapture v2.1 (`main` variant) event decoder, strict ABI config/anchor codecs,
+/// collision validation, and block-hash-pinned `eth_call` helpers.
+/// Exact port of `src/evm/mevCaptureV21.ts`.
+namespace pkg_evm_addons
+
+pub const MEV_CAPTURE_V21_MAX_TICK: i32 = 88722835i32
+pub const MEV_CAPTURE_V21_HALF_LIFE_MAX: i32 = 1048576i32 // 1 << 20
+pub const MEV_CAPTURE_V21_MAX_FEE_LIMIT: u64 = 0x8000000000000000u64 // 1 << 63
+
+/// `keccak256("AnchorGateFailed(bytes32,uint8,uint8)")`
+pub fn anchor_gate_failed_topic() -> uint.U256 {
+    event_topic0("AnchorGateFailed(bytes32,uint8,uint8)")
+}
+
+/// Validates and returns the configured v2.1 extension address, refusing collisions
+/// with any configured v1 MEVCapture address.
+pub fn load_mev_capture_v21_address(
+    v21: Option<abi.Address20>,
+    v1_addresses: [Option<abi.Address20>],
+) -> Option<abi.Address20> fails { pkg_types.IndexerError } {
+    let .Some(addr) = v21 else {
+        return .None
+    }
+    for i in 0u64..v1_addresses.len() {
+        if v1_addresses[i] is .Some(v1) {
+            if v1 == addr {
+                fail pkg_types.IndexerError.Config(
+                    "MEV_CAPTURE_V21_V3_ADDRESS ${addr.to_checksum()} is also configured as MEVCapture v1"
+                )
+            }
+        }
+    }
+    .Some(addr)
+}
+
+pub fn mev_capture_v21_filters(extension: Option<abi.Address20>) -> Vec<EvmFilterDescriptor> {
+    let .Some(ext) = extension else {
+        return []
+    }
+    [
+        EvmFilterDescriptor {
+            address: ext,
+            topics: [.Some(anchor_gate_failed_topic())],
+            strict: false,
+            discovered_by: .None,
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Strict ABI config & anchor validation / codecs
+// ---------------------------------------------------------------------------
+
+pub fn validate_mev_capture_v21_config(
+    config: pkg_types.MevCaptureV21ConfigData,
+) fails { pkg_types.IndexerError } {
+    let max_clamp: i32 = 2i32 * MEV_CAPTURE_V21_MAX_TICK
+    let max_fee_limit_u256 = uint.U256.from_u64(MEV_CAPTURE_V21_MAX_FEE_LIMIT)
+    let expected_width: i32 = if config.segment_exp >= 0i32 && config.segment_exp <= 8i32 {
+        (1u64 << config.segment_exp.to_u64()).to_i32()
+    } else {
+        -1i32
+    }
+    let ok = config.half_life >= 1i32
+        && config.half_life <= MEV_CAPTURE_V21_HALF_LIFE_MAX
+        && config.slope_k >= 1i32
+        && config.slope_k <= 16i32
+        && config.segment_exp >= 0i32
+        && config.segment_exp <= 8i32
+        && config.j_lin >= 1i32
+        && config.j_lin <= 64i32
+        && config.clamp_ticks >= 1i32
+        && config.clamp_ticks <= max_clamp
+        && config.m_gate >= 0i32
+        && config.m_gate <= 16i32
+        && !config.max_fee.is_zero()
+        && config.max_fee.le(max_fee_limit_u256)
+        && config.segment_width_multiplier == expected_width
+    if !ok {
+        fail pkg_types.IndexerError.Decode(
+            "getConfig returned a configuration MEVCaptureV21 cannot have"
+        )
+    }
+}
+
+pub fn encode_get_config_call() -> Vec<u8> {
+    let sel = function_selector("getConfig()")
+    [sel[0u64], sel[1u64], sel[2u64], sel[3u64]]
+}
+
+pub fn encode_get_anchor_call(pool_id: uint.U256) -> Vec<u8> {
+    let sel = function_selector("getAnchor(bytes32)")
+    let out: Vec<u8> = Vec.with_capacity(36u64)
+    out.push(sel[0u64])
+    out.push(sel[1u64])
+    out.push(sel[2u64])
+    out.push(sel[3u64])
+    push_u256_word(mut out, pool_id)
+    out
+}
+
+pub fn encode_mev_capture_v21_config(config: pkg_types.MevCaptureV21ConfigData) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8u64 * 32u64)
+    push_u64_word(mut out, config.half_life.to_u64())
+    push_u64_word(mut out, config.slope_k.to_u64())
+    push_u64_word(mut out, config.segment_exp.to_u64())
+    push_u64_word(mut out, config.segment_width_multiplier.to_u64())
+    push_u64_word(mut out, config.j_lin.to_u64())
+    push_u256_word(mut out, config.max_fee)
+    push_u64_word(mut out, config.clamp_ticks.to_u64())
+    push_u64_word(mut out, config.m_gate.to_u64())
+    out
+}
+
+/// Strictly decodes the 8-word static tuple returned by `MEVCaptureV21.getConfig()`.
+pub fn decode_mev_capture_v21_config(
+    data: [u8],
+) -> pkg_types.MevCaptureV21ConfigData fails { pkg_types.IndexerError } {
+    if data.len() != 8u64 * 32u64 {
+        fail pkg_types.IndexerError.Decode(
+            "getConfig: expected 256 bytes (8 words), got ${data.len()}"
+        )
+    }
+    let half_life = read_u32_word_strict(data, 0u64 * 32u64, "getConfig.halfLife")?.to_i32()
+    let slope_k = read_u8_word_strict(data, 1u64 * 32u64, "getConfig.slopeK")?.to_i32()
+    let segment_exp = read_u8_word_strict(data, 2u64 * 32u64, "getConfig.segmentExp")?.to_i32()
+    let segment_width_multiplier = read_u32_word_strict(data, 3u64 * 32u64, "getConfig.segmentWidthMultiplier")?.to_i32()
+    let j_lin = read_u8_word_strict(data, 4u64 * 32u64, "getConfig.jLin")?.to_i32()
+    let max_fee = uint.U256.from_u64(read_u64_word_strict(data, 5u64 * 32u64, "getConfig.maxFee")?)
+    let clamp_ticks = read_u32_word_strict(data, 6u64 * 32u64, "getConfig.clampTicks")?.to_i32()
+    let m_gate = read_u8_word_strict(data, 7u64 * 32u64, "getConfig.mGate")?.to_i32()
+
+    let cfg = pkg_types.MevCaptureV21ConfigData {
+        half_life,
+        slope_k,
+        segment_exp,
+        segment_width_multiplier,
+        j_lin,
+        max_fee,
+        clamp_ticks,
+        m_gate,
+    }
+    let reencoded = encode_mev_capture_v21_config(cfg)
+    if reencoded.len() != data.len() {
+        fail pkg_types.IndexerError.Decode("getConfig: non-canonical ABI encoding")
+    }
+    for i in 0u64..data.len() {
+        if reencoded[i] != data[i] {
+            fail pkg_types.IndexerError.Decode("getConfig: non-canonical ABI encoding")
+        }
+    }
+    validate_mev_capture_v21_config(cfg)?
+    cfg
+}
+
+pub fn encode_mev_capture_v21_anchor(anchor: pkg_types.MevCaptureV21AnchorData) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(7u64 * 32u64)
+    push_u64_word(mut out, anchor.last_update_time.to_u64())
+    push_u64_word(mut out, anchor.l_ref_time.to_u64())
+    push_u64_word(mut out, anchor.last_pos_time.to_u64())
+    push_u64_word(mut out, anchor.l_ref_bits.to_u64())
+    push_u64_word(mut out, anchor.snap_bits.to_u64())
+    push_u64_word(mut out, anchor.l_ref_raise_time.to_u64())
+    push_i64_word(mut out, anchor.anchor_x16)
+    out
+}
+
+/// Strictly decodes the 7-word return value of `MEVCaptureV21.getAnchor(bytes32)`.
+pub fn decode_mev_capture_v21_anchor(
+    data: [u8],
+) -> pkg_types.MevCaptureV21AnchorData fails { pkg_types.IndexerError } {
+    if data.len() != 7u64 * 32u64 {
+        fail pkg_types.IndexerError.Decode(
+            "getAnchor: expected 224 bytes (7 words), got ${data.len()}"
+        )
+    }
+    let last_update_time = read_u32_word_strict(data, 0u64 * 32u64, "getAnchor.lastUpdateTime")?.to_i64()
+    let l_ref_time = read_u32_word_strict(data, 1u64 * 32u64, "getAnchor.lRefTime")?.to_i64()
+    let last_pos_time = read_u32_word_strict(data, 2u64 * 32u64, "getAnchor.lastPosTime")?.to_i64()
+    let l_ref_bits = read_u8_word_strict(data, 3u64 * 32u64, "getAnchor.lRefBits")?.to_i32()
+    let snap_bits = read_u8_word_strict(data, 4u64 * 32u64, "getAnchor.snapBits")?.to_i32()
+    let l_ref_raise_time = read_u32_word_strict(data, 5u64 * 32u64, "getAnchor.lRefRaiseTime")?.to_i64()
+    let anchor_x16 = read_i64_word_strict(data, 6u64 * 32u64, "getAnchor.anchorX16")?
+
+    let anchor = pkg_types.MevCaptureV21AnchorData {
+        last_update_time,
+        l_ref_time,
+        last_pos_time,
+        l_ref_bits,
+        snap_bits,
+        l_ref_raise_time,
+        anchor_x16,
+    }
+    let reencoded = encode_mev_capture_v21_anchor(anchor)
+    for i in 0u64..data.len() {
+        if reencoded[i] != data[i] {
+            fail pkg_types.IndexerError.Decode("getAnchor: non-canonical ABI encoding")
+        }
+    }
+    anchor
+}
+
+/// Strictly decodes `AnchorGateFailed(bytes32 indexed poolId, uint8 lObs, uint8 eRef)`
+/// from the configured `extension` only.
+pub fn decode_anchor_gate_failed_log(
+    extension: abi.Address20,
+    core_address: abi.Address20,
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+) -> pkg_types.DaoOp fails { pkg_types.IndexerError } {
+    if log.address != extension {
+        fail pkg_types.IndexerError.Decode(
+            "AnchorGateFailed from ${log.address.to_checksum()}, not the v2.1 extension ${extension.to_checksum()}"
+        )
+    }
+    let expected_topic0 = anchor_gate_failed_topic()
+    if log.topics.len() != 2u64 || log.topics[0u64] != expected_topic0 {
+        fail pkg_types.IndexerError.Decode(
+            "Not an AnchorGateFailed(bytes32 indexed,uint8,uint8) log"
+        )
+    }
+    let data = log.data.view_of()
+    if data.len() != 64u64 {
+        fail pkg_types.IndexerError.Decode(
+            "AnchorGateFailed data must be two words (64 bytes), got ${data.len()}"
+        )
+    }
+    let l_obs = read_u8_word_strict(data, 0u64, "AnchorGateFailed.lObs")?
+    let e_ref = read_u8_word_strict(data, 32u64, "AnchorGateFailed.eRef")?
+    let pool_id = log.topics[1u64]
+    .MEVCaptureV21GateFailed {
+        key,
+        data: pkg_types.MevCaptureV21GateFailedInsert {
+            core_address: core_address.to_u256(),
+            pool_id,
+            l_obs: l_obs.to_i32(),
+            e_ref: e_ref.to_i32(),
+        },
+    }
+}
+
+/// Reads `getConfig()` pinned to a canonical `blockHash`.
+pub fn rpc_fetch_mev_capture_v21_config(
+    rpc_url: str,
+    extension: abi.Address20,
+    block_hash_hex: str,
+) -> pkg_types.MevCaptureV21ConfigData needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let calldata = encode_get_config_call()
+    let raw = rpc_eth_call_at_block_hash(rpc_url, extension, calldata.view_of(), block_hash_hex)?
+    decode_mev_capture_v21_config(raw.view_of())?
+}
+
+/// Reads `getAnchor(poolId)` pinned to a canonical `blockHash`.
+pub fn rpc_fetch_mev_capture_v21_anchor(
+    rpc_url: str,
+    extension: abi.Address20,
+    pool_id: uint.U256,
+    block_hash_hex: str,
+) -> pkg_types.MevCaptureV21AnchorData needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let calldata = encode_get_anchor_call(pool_id)
+    let raw = rpc_eth_call_at_block_hash(rpc_url, extension, calldata.view_of(), block_hash_hex)?
+    decode_mev_capture_v21_anchor(raw.view_of())?
+}

@@ -1,0 +1,123 @@
+/// Canonical `DaoOp` algebraic command union decoupling all EVM (V2, V3, extensions) and
+/// Starknet event processors from `pg.Conn`, plus shared stream event/block records and
+/// HTTP JSON helpers over `http.Client`.
+namespace pkg_types
+
+@derive(Eq, Show)
+pub struct StreamEvmLog {
+    pub address: abi.Address20
+    pub topics: Vec<uint.U256>
+    pub data: Vec<u8>
+    pub transaction_hash: uint.U256
+    pub transaction_index: i32
+    pub log_index: i32
+    pub filter_ids: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct StreamEvmBlock {
+    pub header: ChainHead
+    pub logs: Vec<StreamEvmLog>
+}
+
+@derive(Eq, Show)
+pub struct StreamStarknetEvent {
+    pub address: uint.U256
+    pub keys: Vec<uint.U256>
+    pub data: Vec<uint.U256>
+    pub transaction_hash: uint.U256
+    pub transaction_index: i32
+    pub event_index: i32
+    pub filter_ids: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct StreamStarknetBlock {
+    pub header: ChainHead
+    pub logs: Vec<StreamStarknetEvent>
+}
+
+/// Every DAO event-write mutation from `src/_shared/dao.ts`.
+/// Event processors return `Vec<DaoOp>` in exact intra-block execution order, and
+/// `pkg_db_stream.dao_apply_op(mut conn, chain_id, op)` executes the exact SQL inside the block tx.
+@derive(Eq, Show)
+pub enum DaoOp {
+    NonfungibleTokenTransfer { key: EventKey, data: NonfungibleTokenTransfer }
+    PositionMintedWithReferrer { key: EventKey, data: PositionMintedWithReferrerInsert }
+    PositionUpdated { key: EventKey, data: PositionUpdatedInsert }
+    PositionUpdatedWithSyntheticProtocolFeesPaid { key: EventKey, data: PositionUpdatedInsert }
+    PositionFeesCollected { key: EventKey, data: PositionFeesCollectedInsert }
+    PositionFeesWithheld { key: EventKey, data: PositionFeesWithheldInsert }
+    PositionWithdrawalFeesWithheld { key: EventKey, data: PositionWithdrawalFeesWithheldInsert }
+    PoolInitialized { key: EventKey, data: PoolInitializedInsert }
+    MEVCapturePoolKey { core_address: uint.U256, pool_id: uint.U256 }
+    ZeroSeedLaunchPoolKey { core_address: uint.U256, pool_id: uint.U256 }
+    MEVCaptureV21Pool { key: EventKey, extension: uint.U256, pool_id: uint.U256 }
+    MEVCaptureV21GateFailed { key: EventKey, data: MevCaptureV21GateFailedInsert }
+    ProtocolFeesWithdrawn { key: EventKey, data: ProtocolFeesWithdrawnInsert }
+    ProtocolFeesPaid { key: EventKey, data: ProtocolFeesPaidInsert }
+    ExtensionRegistered { key: EventKey, data: ExtensionRegisteredInsert }
+    StarknetExtensionCallPoints { key: EventKey, data: StarknetExtensionCallPointsInsert }
+    FeesAccumulated { key: EventKey, data: FeesAccumulatedInsert }
+    Swapped { key: EventKey, data: SwapEventInsert }
+    TwammOrderUpdated { key: EventKey, data: TwammOrderUpdatedInsert }
+    TwammOrderProceedsWithdrawn { key: EventKey, data: TwammOrderProceedsWithdrawnInsert }
+    TwammVirtualOrdersExecuted { key: EventKey, data: TwammVirtualOrdersExecutedInsert }
+    BoostedFeesDonated { key: EventKey, data: BoostedFeesDonatedInsert }
+    BoostedFeesPoolBoosted { key: EventKey, data: BoostedFeesPoolBoostedInsert }
+    AuctionCompleted { key: EventKey, data: AuctionCompletedInsert }
+    AuctionFundsAdded { key: EventKey, data: AuctionFundsAddedInsert }
+    AuctionBoostStarted { key: EventKey, data: AuctionBoostStartedInsert }
+    CreatorProceedsCollected { key: EventKey, data: CreatorProceedsCollectedInsert }
+    OracleSnapshot { key: EventKey, data: OracleSnapshotInsert }
+    IncentivesRefunded { key: EventKey, data: IncentivesRefundedInsert }
+    IncentivesFunded { key: EventKey, data: IncentivesFundedInsert }
+    TokenWrapperDeployed { key: EventKey, data: TokenWrapperDeployedInsert }
+    Ve33StakeChanged { key: EventKey, data: Ve33StakeChangedInsert }
+    Ve33VoteWeightApplied { key: EventKey, data: Ve33VoteWeightAppliedInsert }
+    Ve33PoolFeesAccounted { key: EventKey, data: Ve33PoolFeesAccountedInsert }
+    Ve33PoolFeesClaimed { key: EventKey, data: Ve33PoolFeesClaimedInsert }
+    Ve33EmissionsScheduled { key: EventKey, data: Ve33EmissionsScheduledInsert }
+    Ve33PoolEmissionsAccrued { key: EventKey, data: Ve33PoolEmissionsAccruedInsert }
+    Ve33RewardsClaimed { key: EventKey, data: Ve33RewardsClaimedInsert }
+    ZeroSeedLaunchTokenEvent { key: EventKey, data: ZeroSeedLaunchTokenEventInsert }
+    ZeroSeedLaunchCreated { key: EventKey, data: ZeroSeedLaunchCreatedInsert }
+    ZeroSeedLaunchSwapped { key: EventKey, data: ZeroSeedLaunchSwappedInsert }
+    ZeroSeedLaunchFeesClaimed { key: EventKey, data: ZeroSeedLaunchFeesClaimedInsert }
+    ZeroSeedLaunchOwnerChanged { key: EventKey, data: ZeroSeedLaunchOwnerChangedInsert }
+    ZeroSeedLaunchFeesPaid { key: EventKey, data: ZeroSeedLaunchFeesPaidInsert }
+    TokenRegistration { key: EventKey, data: TokenRegistrationInsert }
+    TokenRegistrationV3 { key: EventKey, data: TokenRegistrationV3Insert }
+    StakerStaked { key: EventKey, data: StakerStakedInsert }
+    StakerWithdrawn { key: EventKey, data: StakerWithdrawnInsert }
+    GovernorReconfigured { key: EventKey, data: GovernorReconfiguredInsert }
+    GovernorProposed { key: EventKey, data: GovernorProposedInsert }
+    GovernorCanceled { key: EventKey, data: GovernorCanceledInsert }
+    GovernorVoted { key: EventKey, data: GovernorVotedInsert }
+    GovernorExecuted { key: EventKey, data: GovernorExecutedInsert }
+    GovernorProposalDescribed { key: EventKey, data: GovernorProposalDescribedInsert }
+    LimitOrderPlaced { key: EventKey, data: LimitOrderPlacedInsert }
+    LimitOrderClosed { key: EventKey, data: LimitOrderClosedInsert }
+    EvmLimitOrderTake { key: EventKey, data: EvmLimitOrderTakeInsert }
+    EvmLimitOrderSetBatch { key: EventKey, data: EvmLimitOrderSetBatchInsert }
+    SplineLiquidityUpdated { key: EventKey, data: LiquidityUpdatedInsert }
+    LaunchyEvent { key: EventKey, data: LaunchyEventInsert, pin: LaunchyPin }
+}
+
+/// Builds a production + local-replay-friendly `http.ClientReactorConfig` allowing HTTP/HTTPS
+/// and private/loopback IPs (required for DigitalOcean VPC endpoints and localhost parity replay!).
+pub fn default_http_reactor_config() -> http.ClientReactorConfig {
+    let cfg = http.ClientReactorConfig.default()
+    cfg.allow_http = true
+    cfg.allow_private_ips = true
+    cfg.max_conns_per_host = 16u64
+    cfg
+}
+
+/// Builds a `ClientFetchConfig` allowing HTTP/HTTPS and private/loopback IPs.
+pub fn default_http_fetch_config() -> http.ClientFetchConfig {
+    let cfg = http.ClientFetchConfig.default()
+    cfg.allow_http = true
+    cfg.allow_private_ips = true
+    cfg
+}

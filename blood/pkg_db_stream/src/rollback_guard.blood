@@ -1,0 +1,497 @@
+/// Rollback guard (`src/_shared/rollbackGuard.ts`), stream endpoint validation
+/// (`src/_shared/streamEndpoints.ts`), RPC record checks (`src/_shared/rpcRecords.ts`),
+/// and runtime cursor transaction helpers (`src/runtime.ts`).
+namespace pkg_db_stream
+
+// ---------------------------------------------------------------------------
+// Rollback guard (`src/_shared/rollbackGuard.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RollbackRefusalReason {
+    FinalizedHistoryNotCanonical
+    ExceedsMaxReorgDepth
+}
+
+pub fn RollbackRefusalReason.as_str(r: RollbackRefusalReason) -> str {
+    match r {
+        .FinalizedHistoryNotCanonical => "finalized_history_not_canonical",
+        .ExceedsMaxReorgDepth => "exceeds_max_reorg_depth",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RollbackRefusal {
+    pub reason: RollbackRefusalReason
+    pub from_block: i64
+    pub to_block: Option<i64>
+    pub depth: i64
+    pub finalized_block: Option<i64>
+    pub failed_finalized_block: Option<i64>
+    pub max_reorg_depth: Option<i64>
+}
+
+pub fn format_rollback_refusal(r: RollbackRefusal) -> str {
+    let to_part = match r.to_block {
+        .None => "",
+        .Some(t) => " to block ${t}",
+    }
+    let fin_part = match r.finalized_block {
+        .None => "unknown",
+        .Some(f) => std.text.show(f),
+    }
+    let max_part = match r.max_reorg_depth {
+        .None => "unset",
+        .Some(m) => std.text.show(m),
+    }
+    "Refusing rollback (${r.reason.as_str()}) from block ${r.from_block}${to_part}, depth at least ${r.depth}; finalized block ${fin_part}, MAX_REORG_DEPTH ${max_part}. Nothing was deleted. Check the RPC endpoint before any manual recovery."
+}
+
+/// Strictly parses `MAX_REORG_DEPTH` (positive integer, or `None` when unset / blank).
+pub fn parse_max_reorg_depth(raw: Option<str>) -> Option<i64> fails { pkg_types.IndexerError } {
+    let .Some(s) = raw else { return .None }
+    let trimmed = pkg_types.trim_ws(s)
+    if trimmed.is_empty() {
+        return .None
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' {
+            fail pkg_types.IndexerError.Config("MAX_REORG_DEPTH must be a positive integer, got ${s}")
+        }
+    }
+    let parsed = try { std.num.parse_i64(trimmed)? } catch {
+        _e => fail pkg_types.IndexerError.Config("MAX_REORG_DEPTH must be a positive integer, got ${s}"),
+    }
+    if parsed <= 0i64 {
+        fail pkg_types.IndexerError.Config("MAX_REORG_DEPTH must be a positive integer, got ${s}")
+    }
+    .Some(parsed)
+}
+
+/// Fails with `IndexerError.RollbackRefused` when deleting every stored block above `to`
+/// exceeds `max_reorg_depth` below `from`.
+pub fn assert_rollback_depth_allowed(
+    _chain_id: i64,
+    from: pkg_types.IndexerCursor,
+    to: i64,
+    max_reorg_depth: Option<i64>,
+) fails { pkg_types.IndexerError } {
+    let .Some(limit) = max_reorg_depth else { return }
+    let from_block = from.order_key
+    let depth = from_block - to
+    if depth <= limit {
+        return
+    }
+    let refusal = RollbackRefusal {
+        reason: .ExceedsMaxReorgDepth,
+        from_block,
+        to_block: .Some(to),
+        depth,
+        finalized_block: .None,
+        failed_finalized_block: .None,
+        max_reorg_depth: .Some(limit),
+    }
+    fail pkg_types.IndexerError.RollbackRefused(format_rollback_refusal(refusal))
+}
+
+/// Pure check behind `assert_recovery_walk_allowed` (used directly in unit tests).
+pub fn check_recovery_walk_allowed(
+    _chain_id: i64,
+    from: pkg_types.IndexerCursor,
+    before: i64,
+    finalized_block: Option<i64>,
+    max_reorg_depth: Option<i64>,
+) fails { pkg_types.IndexerError } {
+    let from_block = from.order_key
+    if before > from_block {
+        return
+    }
+    let depth = from_block - before + 1i64
+    if finalized_block is .Some(fin) {
+        if before <= fin {
+            let refusal = RollbackRefusal {
+                reason: .FinalizedHistoryNotCanonical,
+                from_block,
+                to_block: .None,
+                depth,
+                finalized_block: .Some(fin),
+                failed_finalized_block: .Some(before),
+                max_reorg_depth,
+            }
+            fail pkg_types.IndexerError.RollbackRefused(format_rollback_refusal(refusal))
+        }
+    }
+    if max_reorg_depth is .Some(limit) {
+        if depth > limit {
+            let refusal = RollbackRefusal {
+                reason: .ExceedsMaxReorgDepth,
+                from_block,
+                to_block: .None,
+                depth,
+                finalized_block,
+                failed_finalized_block: .None,
+                max_reorg_depth: .Some(limit),
+            }
+            fail pkg_types.IndexerError.RollbackRefused(format_rollback_refusal(refusal))
+        }
+    }
+}
+
+/// Stops the stored-history recovery walk once the failed block is at or below persisted
+/// finality or deeper than `MAX_REORG_DEPTH`. Never queries DB when `before > from.order_key`.
+pub fn assert_recovery_walk_allowed(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    from: pkg_types.IndexerCursor,
+    before: i64,
+    max_reorg_depth: Option<i64>,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    if before > from.order_key {
+        return
+    }
+    let finalized = dao_load_finalized_cursor(mut conn, chain_id)?
+    let finalized_block: Option<i64> = match finalized {
+        .Some(c) => .Some(c.order_key),
+        .None => .None,
+    }
+    check_recovery_walk_allowed(chain_id, from, before, finalized_block, max_reorg_depth)?
+}
+
+// ---------------------------------------------------------------------------
+// Stream endpoint validation (`src/_shared/streamEndpoints.ts`)
+// ---------------------------------------------------------------------------
+
+pub const ALCHEMY_PAYG_MAX_LOG_RANGE: i64 = 10_000i64
+
+priv fn has_whitespace(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0bu8 || b == 0x0cu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a single HTTP(S) RPC URL without exposing credentials in error messages.
+pub fn require_rpc_url(value: Option<str>, name: str) -> str fails { pkg_types.IndexerError } {
+    let .Some(raw) = value else {
+        fail pkg_types.IndexerError.Config("Missing ${name}")
+    }
+    let url = pkg_types.trim_ws(raw)
+    if url.is_empty() {
+        fail pkg_types.IndexerError.Config("Missing ${name}")
+    }
+    if url.contains(",") || has_whitespace(url) {
+        fail pkg_types.IndexerError.Config("${name} must contain a single HTTP(S) RPC URL, not an endpoint list")
+    }
+    let parsed = try { std.url.parse_view(url)? } catch {
+        std.Malformed { .. } => fail pkg_types.IndexerError.Config("${name} must contain a valid HTTP(S) RPC URL"),
+    }
+    let is_http = std.text.eq_ignore_ascii_case("${parsed.scheme}", "http")
+    let is_https = std.text.eq_ignore_ascii_case("${parsed.scheme}", "https")
+    if !is_http && !is_https {
+        fail pkg_types.IndexerError.Config("${name} must contain an HTTP(S) RPC URL")
+    }
+    if parsed.host.len() == 0u64 {
+        fail pkg_types.IndexerError.Config("${name} must contain a valid HTTP(S) RPC URL")
+    }
+    url
+}
+
+/// Parses `EVM_RPC_URL` as an ordered, non-empty, duplicate-free list of HTTP(S) URLs.
+pub fn require_evm_rpc_urls(value: Option<str>) -> Vec<str> fails { pkg_types.IndexerError } {
+    let raw = value ?? ""
+    let parts = raw.split(",")
+    let entries: Vec<str> = []
+    for i in 0u64..parts.len() {
+        entries.push(pkg_types.trim_ws(parts[i]))
+    }
+    if entries.len() == 1u64 && entries[0u64].is_empty() {
+        fail pkg_types.IndexerError.Config("Missing EVM_RPC_URL")
+    }
+    for i in 0u64..entries.len() {
+        if entries[i].is_empty() {
+            fail pkg_types.IndexerError.Config("EVM_RPC_URL must not contain an empty entry")
+        }
+    }
+    let urls: Vec<str> = []
+    let seen = Set.new<str>()
+    for i in 0u64..entries.len() {
+        let u = require_rpc_url(.Some(entries[i].clone()), "EVM_RPC_URL")?
+        if !seen.insert(u.clone()) {
+            fail pkg_types.IndexerError.Config("EVM_RPC_URL lists an endpoint twice")
+        }
+        urls.push(move u)
+    }
+    urls
+}
+
+/// Validates `STARKNET_RPC_URL` as a single HTTP(S) RPC URL.
+pub fn require_starknet_rpc_url(value: Option<str>) -> str fails { pkg_types.IndexerError } {
+    require_rpc_url(value, "STARKNET_RPC_URL")?
+}
+
+/// True when `url` points at an Alchemy hostname (`alchemy.com` / `alchemyapi.io` or subdomains).
+pub fn is_alchemy_rpc_url(url: str) -> bool {
+    let parsed_opt: Option<std.url.UrlView> = try { .Some(std.url.parse_view(url)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else { return false }
+    let host = std.text.lower("${parsed.host}")
+    host == "alchemy.com"
+        || host.ends_with(".alchemy.com")
+        || host == "alchemyapi.io"
+        || host.ends_with(".alchemyapi.io")
+}
+
+/// Refuses log range sizes exceeding Alchemy PAYG's 10,000-block `eth_getLogs` cap.
+pub fn assert_alchemy_log_range(
+    urls: [str],
+    range_blocks: i64,
+    setting_name: str,
+) fails { pkg_types.IndexerError } {
+    if range_blocks <= ALCHEMY_PAYG_MAX_LOG_RANGE {
+        return
+    }
+    for i in 0u64..urls.len() {
+        if is_alchemy_rpc_url(urls[i]) {
+            fail pkg_types.IndexerError.Config(
+                "${setting_name} (${range_blocks}) exceeds Alchemy's ${ALCHEMY_PAYG_MAX_LOG_RANGE}-block eth_getLogs limit"
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RPC record checks (`src/_shared/rpcRecords.ts` + `requireRepresentableIndex`)
+// ---------------------------------------------------------------------------
+
+pub const MAX_EVENT_INDEX: i64 = 65_536i64
+
+/// Checks `0 <= event_index < 65_536` matching `compute_event_id` 16-bit packing limit.
+pub fn require_representable_index(
+    event_index: i64,
+    block_number: i64,
+    numbering: str,
+) -> i64 fails { pkg_types.IndexerError } {
+    if event_index < 0i64 || event_index >= MAX_EVENT_INDEX {
+        fail pkg_types.IndexerError.Validation(
+            "Block ${block_number} contains an event at index ${event_index}, which compute_event_id cannot represent (the limit is ${MAX_EVENT_INDEX}). event_index is ${numbering}, so a block reaching that many cannot be indexed without re-basing event_id."
+        )
+    }
+    event_index
+}
+
+/// Checks `from <= number <= to` and `number >= 0`.
+pub fn require_block_in_range(number: i64, from: i64, to: i64) fails { pkg_types.IndexerError } {
+    if number < from || number > to {
+        fail pkg_types.IndexerError.Rpc("RPC returned block ${number} outside requested range ${from}..${to}")
+    }
+}
+
+/// Rejects empty or repeated Starknet continuation tokens.
+pub fn check_continuation_token(token: Option<str>, mut seen: Set<str>) fails { pkg_types.IndexerError } {
+    let .Some(tok) = token else { return }
+    if tok.is_empty() || seen.contains(tok) {
+        fail pkg_types.IndexerError.Rpc("starknet_getEvents returned an invalid or repeated continuation token")
+    }
+    let _ = seen.insert(tok.clone())
+}
+
+/// Records `(block_number, block_hash, event_position)` and rejects mixed hashes for the same
+/// block or duplicate event positions.
+pub fn record_event_identity(
+    mut seen: Map<str, str>,
+    block_number: i64,
+    block_hash: uint.U256,
+    event_position: str,
+) fails { pkg_types.IndexerError } {
+    if block_number < 0i64 {
+        fail pkg_types.IndexerError.Rpc("Invalid event block number ${block_number}")
+    }
+    let hash_dec = std.text.show(block_hash)
+    let block_key = "block:${block_number}"
+    if seen.get_view(block_key) is .Some(held) {
+        if "$held" != hash_dec {
+            fail pkg_types.IndexerError.Rpc("Mixed block hashes for block ${block_number}")
+        }
+    } else {
+        seen.insert(move block_key, hash_dec.clone())
+    }
+    let event_key = "${block_number}:${event_position}"
+    if seen.contains(event_key) {
+        fail pkg_types.IndexerError.Rpc("Duplicate event position ${event_key}")
+    }
+    seen.insert(move event_key, move hash_dec)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime cursor controller (`src/runtime.ts`)
+// ---------------------------------------------------------------------------
+
+pub const MAX_REORG_RETRIES: u32 = 3u32
+
+/// Initializes or loads the persisted cursor inside a transaction.
+/// Returns `(cursor, initialized_fresh_cursor)`.
+pub fn runtime_init_cursor(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    starting_cursor_block: i64,
+) -> (pkg_types.IndexerCursor, bool) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let expected = pkg_types.IndexerCursor { order_key: 0i64, unique_key: .None }
+    pkg_types.pg_begin(mut conn)?
+    let existing = try { dao_load_cursor(mut conn, chain_id)? } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+    if existing is .Some(cur) {
+        pkg_types.pg_commit(mut conn)?
+        return (cur, false)
+    }
+    let initial = pkg_types.IndexerCursor { order_key: starting_cursor_block, unique_key: .None }
+    let written = try { dao_write_cursor(mut conn, chain_id, initial, expected, .None)? } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+    pkg_types.pg_commit(mut conn)?
+    (written, true)
+}
+
+/// Applies a `finalize` stream message (`dao.updateFinalizedCursor`).
+pub fn runtime_apply_finalize(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    expected_cursor: pkg_types.IndexerCursor,
+    finalized_cursor: pkg_types.IndexerCursor,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    dao_update_finalized_cursor(mut conn, chain_id, expected_cursor, finalized_cursor)?
+}
+
+/// Applies an `invalidate` stream message:
+/// assert rollback depth -> `BEGIN` -> `deleteOldBlockNumbers(order_key + 1)` -> `writeCursor` -> `COMMIT`.
+pub fn runtime_apply_invalidate(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    expected_cursor: pkg_types.IndexerCursor,
+    invalidated_cursor: pkg_types.IndexerCursor,
+    max_reorg_depth: Option<i64>,
+) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    assert_rollback_depth_allowed(chain_id, expected_cursor, invalidated_cursor.order_key, max_reorg_depth)?
+    pkg_types.pg_begin(mut conn)?
+    try {
+        dao_delete_old_block_numbers(mut conn, chain_id, invalidated_cursor.order_key + 1i64)?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+    let written = try {
+        dao_write_cursor(mut conn, chain_id, invalidated_cursor, expected_cursor, .None)?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+    pkg_types.pg_commit(mut conn)?
+    written
+}
+
+/// Begins a block transaction:
+/// assert rollback depth -> `BEGIN` -> `deleteOldBlockNumbers(block_number)` -> `insertBlock(...)`.
+pub fn runtime_begin_block_tx(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    expected_cursor: pkg_types.IndexerCursor,
+    head: pkg_types.BlockHead,
+    num_events: i32,
+    max_reorg_depth: Option<i64>,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    assert_rollback_depth_allowed(chain_id, expected_cursor, head.number - 1i64, max_reorg_depth)?
+    pkg_types.pg_begin(mut conn)?
+    try {
+        dao_delete_old_block_numbers(mut conn, chain_id, head.number)?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+    try {
+        dao_insert_block(mut conn, chain_id, head.number, head.hash, head.time_ms, num_events)?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+}
+
+/// Commits a block transaction: `writeCursor(end_cursor, expected_cursor, Some(head))` -> `COMMIT`.
+pub fn runtime_commit_block_tx(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    expected_cursor: pkg_types.IndexerCursor,
+    end_cursor: pkg_types.IndexerCursor,
+    head: pkg_types.BlockHead,
+) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let written = try {
+        dao_write_cursor(mut conn, chain_id, end_cursor, expected_cursor, .Some(head))?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+    pkg_types.pg_commit(mut conn)?
+    written
+}
+
+/// Handles `"Starting cursor is not canonical"` recovery (up to `MAX_REORG_RETRIES = 3`),
+/// resetting cursor to `loadFinalizedCursor` + `deleteOldBlockNumbers(finalized + 1)` + `writeCursor`.
+/// Returns `(new_cursor, next_reorg_retries)`.
+pub fn runtime_recover_non_canonical_cursor(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    current_cursor: pkg_types.IndexerCursor,
+    reorg_retries: u32,
+    original_err: str,
+) -> (pkg_types.IndexerCursor, u32) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    if reorg_retries >= MAX_REORG_RETRIES {
+        fail pkg_types.IndexerError.NonCanonicalCursor(
+            "Cursor is not canonical and max retries (${MAX_REORG_RETRIES}) exceeded: ${original_err}"
+        )
+    }
+    let finalized_opt = dao_load_finalized_cursor(mut conn, chain_id)?
+    let .Some(finalized_cursor) = finalized_opt else {
+        fail pkg_types.IndexerError.NonCanonicalCursor(
+            "Cursor is not canonical and no finalized cursor is available to recover to. Manual intervention may be required. Original error: ${original_err}"
+        )
+    }
+    pkg_types.pg_begin(mut conn)?
+    try {
+        dao_delete_old_block_numbers(mut conn, chain_id, finalized_cursor.order_key + 1i64)?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+    let written = try {
+        dao_write_cursor(mut conn, chain_id, finalized_cursor, current_cursor, .None)?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
+        }
+    }
+    pkg_types.pg_commit(mut conn)?
+    (written, reorg_retries + 1u32)
+}

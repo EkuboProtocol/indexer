@@ -1,0 +1,2436 @@
+/// All price fetchers and job orchestration mirroring `src/price-sync/jobs.ts`,
+/// `src/price-sync/worker.ts`, and `src/price-sync/fetchers/{chainlink.ts,chainlinkFeeds.ts,chainlinkCatalog.ts,ekuboQuoter.ts,sushiswap.ts,coingecko.ts,nativeMirror.ts,bridgeMirror.ts}`.
+namespace pkg_price_monitor
+
+pub const DEFAULT_MULTICALL3_HEX: str = "0xcA11bde05977b3631167028862bE2a173976CA11"
+pub const MAX_CHAINLINK_HEARTBEAT_SECONDS: i64 = 7i64 * 24i64 * 60i64 * 60i64
+pub const CONTINUOUS_FEED_MAX_HEARTBEAT_SECONDS: i64 = 24i64 * 60i64 * 60i64
+pub const MARKET_CLOSURE_MAX_AGE_SECONDS: i64 = 5i64 * 24i64 * 60i64 * 60i64
+pub const MAX_PRICE_VALIDITY_MS: i64 = 30i64 * 24i64 * 60i64 * 60i64 * 1_000i64
+pub const MAX_REFERENCE_RATIO: f64 = 1.25
+pub const REFERENCE_LOOKBACK_MS: i64 = 60i64 * 60i64 * 1_000i64
+pub const COINGECKO_MAX_CONTRACT_ADDRESSES: u64 = 100u64
+pub const UNPRICED_REPROBE_INTERVAL_MS: i64 = 24i64 * 60i64 * 60i64 * 1_000i64
+pub const MAX_TOKEN_PRICE_AGE_MS: i64 = 24i64 * 60i64 * 60i64 * 1_000i64
+pub const PRICE_EXPIRATION_POLL_INTERVAL_MS: u64 = 1_000u64
+
+pub fn pow10_f64(exp: u32) -> f64 {
+    let acc: f64 = 1.0
+    for _i in 0u32..exp {
+        acc = acc * 10.0
+    }
+    acc
+}
+
+pub fn u256_to_f64(v: uint.U256) -> f64 {
+    let two64: f64 = 18446744073709551616.0
+    let acc = v.limbs[3u64].to_f64()
+    acc = acc * two64 + v.limbs[2u64].to_f64()
+    acc = acc * two64 + v.limbs[1u64].to_f64()
+    acc = acc * two64 + v.limbs[0u64].to_f64()
+    acc
+}
+
+pub fn i256_to_f64(v: abi.I256) -> f64 {
+    let mag = u256_to_f64(v.unsigned_abs())
+    if v.is_negative() { -mag } else { mag }
+}
+
+pub fn pow10_u256(exp: u32) -> uint.U256 {
+    let acc = uint.U256.ONE
+    let ten = uint.U256.from_u64(10u64)
+    for _i in 0u32..exp {
+        acc = acc.wrapping_mul(ten)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// ABI helpers for Chainlink Multicall3 (`aggregate3`, `decimals`, `latestRoundData`)
+// ---------------------------------------------------------------------------
+
+pub const MULTICALL3_AGGREGATE3_SELECTOR: [u8; 4] = [0x82u8, 0xadu8, 0x56u8, 0xcbu8]
+pub const CHAINLINK_DECIMALS_SELECTOR: [u8; 4] = [0x31u8, 0x3cu8, 0xe5u8, 0x67u8]
+pub const CHAINLINK_LATEST_ROUND_DATA_SELECTOR: [u8; 4] = [0xfeu8, 0xafu8, 0x96u8, 0x8cu8]
+
+priv fn push_u64_be_word(mut out: std.bytes.Bytes, v: u64) {
+    for _i in 0u64..24u64 { out.push_byte(0u8) }
+    out.push_byte(((v >> 56) & 0xffu64).to_u8())
+    out.push_byte(((v >> 48) & 0xffu64).to_u8())
+    out.push_byte(((v >> 40) & 0xffu64).to_u8())
+    out.push_byte(((v >> 32) & 0xffu64).to_u8())
+    out.push_byte(((v >> 24) & 0xffu64).to_u8())
+    out.push_byte(((v >> 16) & 0xffu64).to_u8())
+    out.push_byte(((v >> 8) & 0xffu64).to_u8())
+    out.push_byte((v & 0xffu64).to_u8())
+}
+
+priv fn push_addr_word(mut out: std.bytes.Bytes, addr: abi.Address20) {
+    for _i in 0u64..12u64 { out.push_byte(0u8) }
+    for i in 0u64..20u64 { out.push_byte(addr.bytes[i]) }
+}
+
+priv fn read_u64_be_word(bs: [u8], off: u64) -> Option<u64> {
+    if off + 32u64 > bs.len() { return .None }
+    for i in 0u64..24u64 {
+        if bs[off + i] != 0u8 { return .None }
+    }
+    let acc: u64 = 0u64
+    for i in 24u64..32u64 {
+        acc = (acc << 8) | bs[off + i].to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn read_u256_be_word(bs: [u8], off: u64) -> Option<uint.U256> {
+    if off + 32u64 > bs.len() { return .None }
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { arr[i] = bs[off + i] }
+    .Some(uint.U256.from_be_bytes(arr))
+}
+
+priv fn bytes_to_hex_0x(bs: [u8]) -> str {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let out = std.bytes.Bytes.with_capacity(2u64 + bs.len() * 2u64)
+    out.push_str("0x")
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 0x0fu8).to_u64()])
+    }
+    out.to_str() ?? "0x"
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+pub fn decode_hex_bytes(raw: str) -> Option<Vec<u8>> {
+    let s = if raw.starts_with("0x") || raw.starts_with("0X") {
+        let sub: view str = raw[2u64..raw.len()]
+        "$sub"
+    } else {
+        raw.clone()
+    }
+    if (s.len() & 1u64) != 0u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let hi = hex_nibble(s.byte(i))?
+        let lo = hex_nibble(s.byte(i + 1u64))?
+        out.push((hi << 4) | lo)
+        i += 2u64
+    }
+    .Some(move out)
+}
+
+@derive(Eq, Show)
+pub struct Multicall3Call {
+    pub target: abi.Address20
+    pub allow_failure: bool
+    pub call_data: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct Multicall3Result {
+    pub success: bool
+    pub return_data: Vec<u8>
+}
+
+/// Encodes `Multicall3.aggregate3((address target, bool allowFailure, bytes callData)[])`.
+pub fn encode_multicall3_aggregate3(calls: [Multicall3Call]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4u64 + 64u64 + calls.len() * 192u64)
+    for i in 0u64..4u64 { out.push_byte(MULTICALL3_AGGREGATE3_SELECTOR[i]) }
+    // offset to array = 0x20
+    push_u64_be_word(mut out, 32u64)
+    // array length
+    push_u64_be_word(mut out, calls.len())
+    // compute head offsets for each tuple relative to start of tuple offset table
+    let n = calls.len()
+    let rel_off: u64 = n * 32u64
+    for i in 0u64..n {
+        push_u64_be_word(mut out, rel_off)
+        let dlen = calls[i].call_data.len()
+        let padded = ((dlen + 31u64) / 32u64) * 32u64
+        rel_off += 128u64 + padded
+    }
+    // encode each tuple: (address, bool, bytes offset=96, bytes len, bytes data padded)
+    for i in 0u64..n {
+        push_addr_word(mut out, calls[i].target)
+        push_u64_be_word(mut out, if calls[i].allow_failure { 1u64 } else { 0u64 })
+        push_u64_be_word(mut out, 96u64)
+        let dlen = calls[i].call_data.len()
+        push_u64_be_word(mut out, dlen)
+        for j in 0u64..dlen {
+            out.push_byte(calls[i].call_data[j])
+        }
+        let rem = dlen % 32u64
+        if rem > 0u64 {
+            for _p in 0u64..(32u64 - rem) { out.push_byte(0u8) }
+        }
+    }
+    out.into_vec()
+}
+
+/// Decodes `Multicall3.aggregate3` return payload `(bool success, bytes returnData)[]`.
+pub fn decode_multicall3_aggregate3(data: [u8]) -> Option<Vec<Multicall3Result>> {
+    let arr_off = read_u64_be_word(data, 0u64)?
+    let count = read_u64_be_word(data, arr_off)?
+    let table_base = arr_off + 32u64
+    let out: Vec<Multicall3Result> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let rel = read_u64_be_word(data, table_base + i * 32u64)?
+        let tup = table_base + rel
+        let succ_word = read_u64_be_word(data, tup)?
+        let bytes_rel = read_u64_be_word(data, tup + 32u64)?
+        let bytes_off = tup + bytes_rel
+        let blen = read_u64_be_word(data, bytes_off)?
+        if bytes_off + 32u64 + blen > data.len() { return .None }
+        let ret: Vec<u8> = Vec.with_capacity(blen)
+        for j in 0u64..blen { ret.push(data[bytes_off + 32u64 + j]) }
+        out.push(Multicall3Result { success: succ_word != 0u64, return_data: move ret })
+    }
+    .Some(move out)
+}
+
+pub fn decode_chainlink_decimals(data: [u8]) -> Option<u32> {
+    let w = read_u64_be_word(data, 0u64)?
+    if w > 255u64 { return .None }
+    .Some(w.to_u32())
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChainlinkRoundData {
+    pub round_id: uint.U256
+    pub answer: abi.I256
+    pub started_at: uint.U256
+    pub updated_at: uint.U256
+    pub answered_in_round: uint.U256
+}
+
+pub fn decode_chainlink_round_data(data: [u8]) -> Option<ChainlinkRoundData> {
+    if data.len() < 160u64 { return .None }
+    let round_id = read_u256_be_word(data, 0u64)?
+    let answer_u = read_u256_be_word(data, 32u64)?
+    let started_at = read_u256_be_word(data, 64u64)?
+    let updated_at = read_u256_be_word(data, 96u64)?
+    let answered_in_round = read_u256_be_word(data, 128u64)?
+    .Some(ChainlinkRoundData {
+        round_id,
+        answer: abi.I256 { raw: answer_u },
+        started_at,
+        updated_at,
+        answered_in_round,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Chainlink catalog discovery & validation (`chainlinkFeeds.ts`, `chainlink.ts`)
+// ---------------------------------------------------------------------------
+
+pub fn chainlink_feed_max_age_seconds(heartbeat_seconds: i64) -> i64 {
+    let doubled = heartbeat_seconds * 2i64
+    if heartbeat_seconds >= CONTINUOUS_FEED_MAX_HEARTBEAT_SECONDS {
+        if doubled > MARKET_CLOSURE_MAX_AGE_SECONDS { doubled } else { MARKET_CLOSURE_MAX_AGE_SECONDS }
+    } else {
+        doubled
+    }
+}
+
+@derive(Eq, Show)
+pub struct ChainlinkToken {
+    pub address: abi.Address20
+    pub symbol: str
+}
+
+@derive(Eq, Show)
+pub struct ChainlinkSkipEntry {
+    pub reason: str
+    pub count: u64
+}
+
+@derive(Eq, Show)
+pub struct ChainlinkFeedDiscovery {
+    pub feeds: Vec<ChainlinkFeedConfig>
+    pub skipped: Vec<ChainlinkSkipEntry>
+}
+
+priv fn skip_inc(mut skipped: Vec<ChainlinkSkipEntry>, reason: str) {
+    for i in 0u64..skipped.len() {
+        if skipped[i].reason == reason {
+            let old = skipped[i].count
+            let _ = std.Vec.replace(mut skipped, i, ChainlinkSkipEntry { reason: reason.clone(), count: old + 1u64 }) ?? ChainlinkSkipEntry { reason: "", count: 0u64 }
+            return
+        }
+    }
+    skipped.push(ChainlinkSkipEntry { reason: reason.clone(), count: 1u64 })
+}
+
+priv fn normalize_symbol(symbol: str) -> str {
+    let t = pkg_types.trim_ws(symbol)
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? t
+}
+
+pub fn json_is_null(cur: std.json.Cursor) -> bool {
+    try { c_as_null_ok(cur)?; true } catch { _e => false }
+}
+
+priv fn c_as_null_ok(cur: std.json.Cursor) fails { std.json.Bad } {
+    cur.as_null()?
+}
+
+priv fn is_json_non_null_non_empty(cur: std.json.Cursor) -> bool {
+    if json_is_null(cur) { return false }
+    match try { cur.as_str()? } catch { _e => return true } {
+        s => !s.is_empty(),
+    }
+}
+
+priv struct RankedFeed {
+    pub feed: ChainlinkFeedConfig
+    pub rank: i64
+}
+
+/// Exact parity with `discoverChainlinkFeedsDetailed(catalog, tokens)`.
+pub fn discover_chainlink_feeds_detailed(
+    catalog_json: str,
+    tokens: [ChainlinkToken],
+) -> ChainlinkFeedDiscovery fails { PriceSyncError } {
+    let trimmed = pkg_types.trim_ws(catalog_json)
+    if trimmed.is_empty() || trimmed.byte(0u64) != '[' {
+        fail PriceSyncError.new("cl1", "discover feeds", "Chainlink feed catalog must be an array")
+    }
+
+    // Group indexed tokens by uppercased symbol
+    let sym_counts = Map.new<str, u64>()
+    let sym_first_addr = Map.new<str, abi.Address20>()
+    for i in 0u64..tokens.len() {
+        let sym = normalize_symbol(tokens[i].symbol)
+        let prev = sym_counts.get(sym) ?? 0u64
+        if prev == 0u64 {
+            sym_first_addr.insert(sym.clone(), tokens[i].address)
+        }
+        sym_counts.insert(move sym, prev + 1u64)
+    }
+
+    let skipped: Vec<ChainlinkSkipEntry> = []
+    let cand_symbols: Vec<str> = []
+    let cand_by_symbol = Map.new<str, Vec<RankedFeed>>()
+
+    let cur = std.json.Cursor.new(trimmed)
+    while true {
+        let elem_opt = try { cur.next_elem()? } catch {
+            _e => fail PriceSyncError.new("cl1", "discover feeds", "Chainlink feed catalog must be an array"),
+        }
+        let .Some(entry) = elem_opt else { break }
+
+        // proxyAddress
+        let proxy_opt = try { entry.opt_field("proxyAddress")? } catch { _e => .None }
+        let .Some(proxy_cur) = proxy_opt else {
+            skip_inc(mut skipped, "has a proxy address")
+            continue
+        }
+        let proxy_raw = try { proxy_cur.as_str()? } catch { _e => "" }
+        let proxy_addr_opt: Option<abi.Address20> = try {
+            .Some(parse_strict_evm_addr(proxy_raw, "proxyAddress")?)
+        } catch { _e => .None }
+        let .Some(proxy_addr) = proxy_addr_opt else {
+            skip_inc(mut skipped, "has a proxy address")
+            continue
+        }
+
+        // heartbeat in [1, MAX_CHAINLINK_HEARTBEAT_SECONDS]
+        let hb_opt = try { entry.opt_field("heartbeat")? } catch { _e => .None }
+        let hb_val: Option<i64> = match hb_opt {
+            .Some(hc) => try { .Some(hc.as_i64()?) } catch { _e => .None },
+            .None => .None,
+        }
+        let .Some(heartbeat) = hb_val else {
+            skip_inc(mut skipped, "has a usable heartbeat")
+            continue
+        }
+        if heartbeat < 1i64 || heartbeat > MAX_CHAINLINK_HEARTBEAT_SECONDS {
+            skip_inc(mut skipped, "has a usable heartbeat")
+            continue
+        }
+
+        // path
+        let path_opt = try { entry.opt_field("path")? } catch { _e => .None }
+        let .Some(path_cur) = path_opt else {
+            skip_inc(mut skipped, "has path")
+            continue
+        }
+        let path = try { path_cur.as_str()? } catch { _e => {
+            skip_inc(mut skipped, "has path")
+            continue
+        } }
+
+        // feedCategory != "deprecating"
+        let cat_opt = try { entry.opt_field("feedCategory")? } catch { _e => .None }
+        if cat_opt is .Some(cc) {
+            let fc_res: Option<str> = try { .Some(cc.as_str()?) } catch { _e => .None }
+            if fc_res is .Some(fc) {
+                if fc == "deprecating" {
+                    skip_inc(mut skipped, "is not deprecating")
+                    continue
+                }
+            }
+        }
+
+        // docs object
+        let docs_opt = try { entry.opt_field("docs")? } catch { _e => .None }
+        let .Some(docs) = docs_opt else {
+            skip_inc(mut skipped, "has docs")
+            continue
+        }
+        let base_opt = try { docs.opt_field("baseAsset")? } catch { _e => .None }
+        let base_str = match base_opt {
+            .Some(bc) => try { bc.as_str()? } catch { _e => "" },
+            .None => "",
+        }
+        if base_str.is_empty() {
+            skip_inc(mut skipped, "has docs.baseAsset")
+            continue
+        }
+        let quote_opt = try { docs.opt_field("quoteAsset")? } catch { _e => .None }
+        let quote_str = match quote_opt {
+            .Some(qc) => try { qc.as_str()? } catch { _e => "" },
+            .None => "",
+        }
+        if quote_str != "USD" {
+            skip_inc(mut skipped, "docs.quoteAsset expected \"USD\"")
+            continue
+        }
+        let dcc_opt = try { docs.opt_field("deliveryChannelCode")? } catch { _e => .None }
+        let dcc_str = match dcc_opt {
+            .Some(dc) => try { dc.as_str()? } catch { _e => "" },
+            .None => "",
+        }
+        if dcc_str != "DF" {
+            skip_inc(mut skipped, "docs.deliveryChannelCode expected \"DF\"")
+            continue
+        }
+        let pt_opt = try { docs.opt_field("productType")? } catch { _e => .None }
+        let pt_str = match pt_opt {
+            .Some(pc) => try { pc.as_str()? } catch { _e => "" },
+            .None => "",
+        }
+        if pt_str != "Price" {
+            skip_inc(mut skipped, "docs.productType expected \"Price\"")
+            continue
+        }
+        let ptc_opt = try { docs.opt_field("productTypeCode")? } catch { _e => .None }
+        let ptc_str = match ptc_opt {
+            .Some(pcc) => try { pcc.as_str()? } catch { _e => "" },
+            .None => "",
+        }
+        if ptc_str != "RefPrice" && ptc_str != "primaryTokenizedPrice" {
+            skip_inc(mut skipped, "docs.productTypeCode expected RefPrice or primaryTokenizedPrice")
+            continue
+        }
+
+        // assetClass not Fiat or Commodity
+        let ac_opt = try { docs.opt_field("assetClass")? } catch { _e => .None }
+        if ac_opt is .Some(acc) {
+            let ac_s = try { acc.as_str()? } catch { _e => "" }
+            if ac_s == "Fiat" || ac_s == "Commodity" {
+                skip_inc(mut skipped, "is not a fiat or commodity price")
+                continue
+            }
+        }
+
+        // hidden != true
+        let hid_opt = try { docs.opt_field("hidden")? } catch { _e => .None }
+        if hid_opt is .Some(hc) {
+            let is_hid = try { hc.as_bool()? } catch { _e => false }
+            if is_hid {
+                skip_inc(mut skipped, "is not hidden")
+                continue
+            }
+        }
+
+        // shutdownDate falsy
+        let sd_opt = try { docs.opt_field("shutdownDate")? } catch { _e => .None }
+        if sd_opt is .Some(sdc) {
+            if is_json_non_null_non_empty(sdc) {
+                skip_inc(mut skipped, "is not shut down")
+                continue
+            }
+        }
+
+        // -ExRate- underlyingAsset must be absent/null/"USD"
+        let clic_opt = try { docs.opt_field("clicProductName")? } catch { _e => .None }
+        let clic_str = match clic_opt {
+            .Some(cc) => try { cc.as_str()? } catch { _e => "" },
+            .None => "",
+        }
+        if clic_str.contains("-ExRate-") {
+            let ua_opt = try { docs.opt_field("underlyingAsset")? } catch { _e => .None }
+            if ua_opt is .Some(uac) {
+                if !json_is_null(uac) {
+                    let ua_s = try { uac.as_str()? } catch { _e => "" }
+                    if ua_s != "USD" {
+                        skip_inc(mut skipped, "is not an exchange rate into a non-USD asset")
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Match unique indexed token by normalized symbol
+        let sym = normalize_symbol(base_str)
+        let match_count = sym_counts.get(sym) ?? 0u64
+        if match_count != 1u64 {
+            skip_inc(mut skipped, "matches exactly one indexed token")
+            continue
+        }
+        let .Some(tok_addr) = sym_first_addr.get_view(sym) else {
+            skip_inc(mut skipped, "matches exactly one indexed token")
+            continue
+        }
+        let tok_addr_owned: abi.Address20 = tok_addr.to_owned()
+
+        // Rank: 0 = no secondaryProxyAddress, 1 = shared-svr, 2 = other SVR
+        let sec_opt = try { entry.opt_field("secondaryProxyAddress")? } catch { _e => .None }
+        let has_secondary = match sec_opt {
+            .Some(sc) => is_json_non_null_non_empty(sc),
+            .None => false,
+        }
+        let rank: i64 = if !has_secondary {
+            0i64
+        } else if path.contains("shared-svr") {
+            1i64
+        } else {
+            2i64
+        }
+
+        let feed = ChainlinkFeedConfig {
+            token_address: tok_addr_owned,
+            feed_address: proxy_addr,
+            max_age_seconds: chainlink_feed_max_age_seconds(heartbeat),
+        }
+        let existing_opt: Option<Vec<RankedFeed>> = try { .Some(cand_by_symbol.get(sym)?) } catch { _e => .None }
+        match existing_opt {
+            .Some(lst) => {
+                lst.push(RankedFeed { feed, rank })
+                cand_by_symbol.insert(move sym, move lst)
+            }
+            .None => {
+                cand_symbols.push(sym.clone())
+                let lst: Vec<RankedFeed> = [RankedFeed { feed, rank }]
+                cand_by_symbol.insert(move sym, move lst)
+            }
+        }
+    }
+
+    let feeds: Vec<ChainlinkFeedConfig> = []
+    for i in 0u64..cand_symbols.len() {
+        let sym = cand_symbols[i]
+        let .Some(cands) = cand_by_symbol.get_view(sym) else { continue }
+        let best_rank: i64 = 999i64
+        for j in 0u64..cands.len() {
+            if cands[j].rank < best_rank { best_rank = cands[j].rank }
+        }
+        let winners: Vec<ChainlinkFeedConfig> = []
+        for j in 0u64..cands.len() {
+            if cands[j].rank == best_rank { winners.push(cands[j].feed) }
+        }
+        if winners.len() == 1u64 {
+            feeds.push(winners[0u64])
+        } else {
+            skip_inc(mut skipped, "outranks the other feeds for its symbol")
+        }
+    }
+
+    ChainlinkFeedDiscovery { feeds: move feeds, skipped: move skipped }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChainlinkPriceObservation {
+    pub usd_price: f64
+    pub timestamp_ms: i64
+}
+
+pub fn parse_chainlink_feed_price(
+    decimals: u32,
+    rd: ChainlinkRoundData,
+    feed: ChainlinkFeedConfig,
+    now_seconds: i64,
+) -> ChainlinkPriceObservation fails { PriceSyncError } {
+    if !rd.answer.is_positive() {
+        fail PriceSyncError.new("cl1", "parse feed price", "oracle answer is not positive")
+    }
+    if rd.updated_at.is_zero() {
+        fail PriceSyncError.new("cl1", "parse feed price", "oracle round is incomplete")
+    }
+    if rd.answered_in_round.lt(rd.round_id) {
+        fail PriceSyncError.new("cl1", "parse feed price", "oracle answer is from an old round")
+    }
+    let updated_sec = rd.updated_at.limbs[0u64].to_i64()
+    if rd.updated_at.limbs[1u64] != 0u64 || rd.updated_at.limbs[2u64] != 0u64 || rd.updated_at.limbs[3u64] != 0u64 {
+        fail PriceSyncError.new("cl1", "parse feed price", "oracle updatedAt overflows int64")
+    }
+    if now_seconds - updated_sec > feed.max_age_seconds {
+        fail PriceSyncError.new("cl1", "parse feed price", "oracle answer is older than ${feed.max_age_seconds} seconds")
+    }
+    let usd_price = i256_to_f64(rd.answer) / pow10_f64(decimals)
+    if !is_finite_f64(usd_price) || usd_price <= 0.0 {
+        fail PriceSyncError.new("cl1", "parse feed price", "oracle answer cannot be represented as a positive price")
+    }
+    ChainlinkPriceObservation { usd_price, timestamp_ms: updated_sec * 1_000i64 }
+}
+
+pub fn agrees_with_reference_prices(usd_price: f64, reference_prices: [f64]) -> bool {
+    let any_usable = false
+    for i in 0u64..reference_prices.len() {
+        let p = reference_prices[i]
+        if is_finite_f64(p) && p > 0.0 {
+            any_usable = true
+            let r1 = usd_price / p
+            let r2 = p / usd_price
+            let mx = if r1 > r2 { r1 } else { r2 }
+            if mx <= MAX_REFERENCE_RATIO {
+                return true
+            }
+        }
+    }
+    !any_usable
+}
+
+pub struct ChainlinkRoundTracker {
+    pub last_reported: Map<str, i64>
+}
+
+pub fn ChainlinkRoundTracker.new() -> ChainlinkRoundTracker {
+    ChainlinkRoundTracker { last_reported: Map.new<str, i64>() }
+}
+
+pub fn ChainlinkRoundTracker.should_report(mut t: ChainlinkRoundTracker, chain_id: i64, token_addr: abi.Address20, round_updated_at_ms: i64) -> bool {
+    let key = "${chain_id}:${token_addr.to_hex_lower()}"
+    if t.last_reported.get_view(key) is .Some(prev) {
+        if prev == round_updated_at_ms {
+            return false
+        }
+    }
+    t.last_reported.insert(move key, round_updated_at_ms)
+    true
+}
+
+pub struct CachedCatalogEntry {
+    pub catalog_json: str
+    pub last_attempt_ms: i64
+}
+
+pub struct ChainlinkCatalogCache {
+    pub entries: Map<str, CachedCatalogEntry>
+}
+
+pub fn ChainlinkCatalogCache.new() -> ChainlinkCatalogCache {
+    ChainlinkCatalogCache { entries: Map.new<str, CachedCatalogEntry>() }
+}
+
+pub fn ChainlinkCatalogCache.get_or_fetch(
+    mut cache: ChainlinkCatalogCache,
+    catalog_url: str,
+    refresh_interval_ms: i64,
+    now_ms: i64,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+    if cache.entries.get_view(catalog_url) is .Some(cached) {
+        if now_ms - cached.last_attempt_ms < refresh_interval_ms {
+            return cached.catalog_json.clone()
+        }
+    }
+    let fetched_res: Result<str, PriceSyncError> = try {
+        let body = fetch_json_text("cl1", "fetch feed catalog ${catalog_url}", catalog_url, [], .None, PRICE_HTTP_TIMEOUT_MS)?
+        let trimmed = pkg_types.trim_ws(body)
+        if trimmed.is_empty() || trimmed.byte(0u64) != '[' {
+            fail PriceSyncError.new("cl1", "fetch feed catalog ${catalog_url}", "Chainlink catalog ${catalog_url} did not return an array")
+        }
+        Result.Ok(move trimmed)
+    } catch {
+        e => Result.Err(e),
+    }
+    match fetched_res {
+        .Ok(json) => {
+            cache.entries.insert(catalog_url.clone(), CachedCatalogEntry { catalog_json: json.clone(), last_attempt_ms: now_ms })
+            json
+        }
+        .Err(e) => {
+            if cache.entries.get_view(catalog_url) is .Some(cached) {
+                let saved = cached.catalog_json.clone()
+                std.sys.Stdio.eprintln("Failed to refresh Chainlink feed catalog ${catalog_url}; using cached catalog: ${e.format()}")
+                cache.entries.insert(catalog_url.clone(), CachedCatalogEntry { catalog_json: saved.clone(), last_attempt_ms: now_ms })
+                saved
+            } else {
+                fail e
+            }
+        }
+    }
+}
+
+priv fn rpc_call_json_result(rpc_url: str, method: str, params_json: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+    let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params_json}}"
+    let body = post_json_text("cl1", "rpc ${method}", rpc_url, payload, PRICE_HTTP_TIMEOUT_MS)?
+    let cur = std.json.Cursor.new(body)
+    let err_opt = try { cur.opt_field("error")? } catch { _e => .None }
+    if err_opt is .Some(ec) {
+        if !json_is_null(ec) {
+            fail PriceSyncError.new("cl1", "rpc ${method}", "JSON-RPC error")
+        }
+    }
+    let res_opt = try { cur.opt_field("result")? } catch {
+        e => fail PriceSyncError.new("cl1", "rpc ${method}", "invalid JSON-RPC response: ${e}"),
+    }
+    let .Some(rc) = res_opt else {
+        fail PriceSyncError.new("cl1", "rpc ${method}", "missing result in JSON-RPC response")
+    }
+    try { rc.as_str()? } catch {
+        e => fail PriceSyncError.new("cl1", "rpc ${method}", "expected hex string result: ${e}"),
+    }
+}
+
+/// Executes one verified Multicall3 `aggregate3` across `rpc_urls` fallback list.
+pub fn fetch_chainlink_token_prices_via_rpc(
+    chain_id: i64,
+    config: ChainlinkChainConfig,
+    mut verified_cache: Map<str, bool>,
+) -> (Vec<(abi.Address20, ChainlinkPriceObservation)>, Map<str, bool>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+    if config.feeds.is_empty() {
+        return ([], verified_cache.clone())
+    }
+    let mc_addr = match config.multicall_address {
+        .Some(a) => a,
+        .None => parse_strict_evm_addr(DEFAULT_MULTICALL3_HEX, "multicall3")?,
+    }
+    let dec_data: Vec<u8> = [0x31u8, 0x3cu8, 0xe5u8, 0x67u8]
+    let rd_data: Vec<u8> = [0xfeu8, 0xafu8, 0x96u8, 0x8cu8]
+    let calls: Vec<Multicall3Call> = Vec.with_capacity(config.feeds.len() * 2u64)
+    for i in 0u64..config.feeds.len() {
+        let fa = config.feeds[i].feed_address
+        let d_copy: Vec<u8> = [0x31u8, 0x3cu8, 0xe5u8, 0x67u8]
+        let r_copy: Vec<u8> = [0xfeu8, 0xafu8, 0x96u8, 0x8cu8]
+        calls.push(Multicall3Call { target: fa, allow_failure: true, call_data: move d_copy })
+        calls.push(Multicall3Call { target: fa, allow_failure: true, call_data: move r_copy })
+    }
+    let _ = dec_data
+    let _ = rd_data
+    let calldata_hex = bytes_to_hex_0x(encode_multicall3_aggregate3(calls))
+    let mc_hex = mc_addr.to_hex_lower()
+
+    let last_err = "no RPC URLs configured"
+    let raw_ret_opt: Option<str> = .None
+    for u_idx in 0u64..config.rpc_urls.len() {
+        let url = config.rpc_urls[u_idx]
+        let cache_key = "${chain_id}|${url}"
+        let need_verify = !(verified_cache.get(cache_key) ?? false)
+        if need_verify {
+            let cid_res: Result<str, PriceSyncError> = try {
+                Result.Ok(rpc_call_json_result(url, "eth_chainId", "[]")?)
+            } catch { e => Result.Err(e) }
+            match cid_res {
+                .Ok(hex_cid) => {
+                    let parsed_cid = try { uint.U256.parse_hex(hex_cid)? } catch {
+                        _e => {
+                            last_err = "invalid eth_chainId response"
+                            continue
+                        }
+                    }
+                    if parsed_cid.limbs[0u64].to_i64() != chain_id || parsed_cid.limbs[1u64] != 0u64 {
+                        fail PriceSyncError.new("cl1", "verify chainId", "Chainlink RPC for chain ${chain_id} returned chain ID ${parsed_cid}")
+                    }
+                    verified_cache.insert(move cache_key, true)
+                }
+                .Err(e) => {
+                    last_err = e.message
+                    continue
+                }
+            }
+        }
+        let call_params = "[{\"to\":\"${mc_hex}\",\"data\":\"${calldata_hex}\"},\"latest\"]"
+        let res: Result<str, PriceSyncError> = try {
+            Result.Ok(rpc_call_json_result(url, "eth_call", call_params)?)
+        } catch { e => Result.Err(e) }
+        match res {
+            .Ok(hex_out) => {
+                raw_ret_opt = .Some(move hex_out)
+                break
+            }
+            .Err(e) => {
+                last_err = e.message
+            }
+        }
+    }
+    let .Some(raw_hex) = raw_ret_opt else {
+        fail PriceSyncError.new("cl1", "read feed prices for chain ${chain_id}", last_err)
+    }
+    let .Some(raw_bytes) = decode_hex_bytes(raw_hex) else {
+        fail PriceSyncError.new("cl1", "read feed prices for chain ${chain_id}", "invalid hex in eth_call response")
+    }
+    let .Some(results) = decode_multicall3_aggregate3(raw_bytes) else {
+        fail PriceSyncError.new("cl1", "read feed prices for chain ${chain_id}", "failed to decode multicall3 aggregate3")
+    }
+    let now_sec = now_epoch_ms() / 1_000i64
+    let out: Vec<(abi.Address20, ChainlinkPriceObservation)> = []
+    for i in 0u64..config.feeds.len() {
+        let feed = config.feeds[i]
+        let idx_d = i * 2u64
+        let idx_r = idx_d + 1u64
+        if idx_r >= results.len() { continue }
+        if !results[idx_d].success || !results[idx_r].success { continue }
+        let .Some(dec) = decode_chainlink_decimals(results[idx_d].return_data) else { continue }
+        let .Some(rd) = decode_chainlink_round_data(results[idx_r].return_data) else { continue }
+        let obs_res: Result<ChainlinkPriceObservation, PriceSyncError> = try {
+            Result.Ok(parse_chainlink_feed_price(dec, rd, feed, now_sec)?)
+        } catch { e => Result.Err(e) }
+        if obs_res is .Ok(obs) {
+            out.push((feed.token_address, obs))
+        } else if obs_res is .Err(e) {
+            std.sys.Stdio.eprintln("Failed to fetch Chainlink price for ${feed.token_address.to_hex_lower()} on chain ${chain_id}: ${e.message}")
+        }
+    }
+    (move out, verified_cache.clone())
+}
+
+pub fn fetch_chainlink_tokens(
+    mut conn: pg.Conn,
+    chain_id: i64,
+) -> Vec<ChainlinkToken> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+    let sql = "SELECT token_address::TEXT, token_symbol FROM erc20_tokens WHERE chain_id = $1 AND visibility_priority >= 0"
+    let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
+    let res = try { conn.query(sql, params, 0u64, .None)? } catch {
+        e => fail PriceSyncError.new("cl1", "read indexed tokens for chain ${chain_id}", "${e}"),
+    }
+    let out: Vec<ChainlinkToken> = []
+    for i in 0u64..res.rows.len() {
+        let addr_u = try { pkg_types.cell_req_u256(res.rows[i], 0u64, "token_address")? } catch { _e => continue }
+        let sym = try { pkg_types.cell_req_str(res.rows[i], 1u64, "token_symbol")? } catch { _e => continue }
+        let addr_opt: Option<abi.Address20> = try { .Some(abi.Address20.from_u256(addr_u)?) } catch { _e => .None }
+        if addr_opt is .Some(addr) {
+            out.push(ChainlinkToken { address: addr, symbol: sym })
+        }
+    }
+    out
+}
+
+pub fn fetch_chainlink_reference_prices(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    token_addresses_dec: [str],
+    cutoff_ms: i64,
+) -> Map<str, Vec<f64>> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+    let by_tok = Map.new<str, Vec<f64>>()
+    if token_addresses_dec.is_empty() { return by_tok }
+    let sql = "SELECT token_address::TEXT, value FROM erc20_tokens_latest_price_by_source WHERE chain_id = $1 AND token_address = ANY($2::numeric[]) AND source <> 'cl1' AND valid_until > $3"
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(chain_id),
+        param_numeric_dec_array(token_addresses_dec),
+        pkg_types.param_timestamptz_ms(cutoff_ms),
+    ]
+    let res = try { conn.query(sql, params, 0u64, .None)? } catch {
+        e => fail PriceSyncError.new("cl1", "read reference prices for chain ${chain_id}", "${e}"),
+    }
+    for i in 0u64..res.rows.len() {
+        let addr_u = try { pkg_types.cell_req_u256(res.rows[i], 0u64, "token_address")? } catch { _e => continue }
+        let val = try { pkg_types.cell_req_f64(res.rows[i], 1u64, "value")? } catch { _e => continue }
+        let key = to_padded_hex_address(addr_u, 40u64)
+        let existing_opt: Option<Vec<f64>> = try { .Some(by_tok.get(key)?) } catch { _e => .None }
+        match existing_opt {
+            .Some(lst) => {
+                lst.push(val)
+                by_tok.insert(move key, move lst)
+            }
+            .None => {
+                let lst: Vec<f64> = [val]
+                by_tok.insert(move key, move lst)
+            }
+        }
+    }
+    by_tok
+}
+
+pub fn run_chainlink_job(
+    mut conn: pg.Conn,
+    cfg: ChainlinkChainConfig,
+    interval_ms: i64,
+    catalog_refresh_interval_ms: i64,
+    mut catalog_cache: ChainlinkCatalogCache,
+    mut round_tracker: ChainlinkRoundTracker,
+    mut verified_cache: Map<str, bool>,
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+    let feeds_by_tok = Map.new<str, ChainlinkFeedConfig>()
+    let feed_keys: Vec<str> = []
+    for i in 0u64..cfg.feeds.len() {
+        let k = cfg.feeds[i].token_address.to_hex_lower()
+        feeds_by_tok.insert(k.clone(), cfg.feeds[i])
+        feed_keys.push(move k)
+    }
+
+    let discovered = Map.new<str, bool>()
+    if cfg.catalog_url is .Some(cat_url) {
+        let excl = Map.new<str, bool>()
+        for i in 0u64..cfg.exclude_tokens.len() {
+            excl.insert(cfg.exclude_tokens[i].to_hex_lower(), true)
+        }
+        let disc_res: Result<Vec<ChainlinkFeedConfig>, PriceSyncError> = try {
+            let all_toks = fetch_chainlink_tokens(mut conn, cfg.chain_id)?
+            let kept_toks: Vec<ChainlinkToken> = []
+            for i in 0u64..all_toks.len() {
+                if !excl.contains(all_toks[i].address.to_hex_lower()) {
+                    kept_toks.push(ChainlinkToken { address: all_toks[i].address, symbol: all_toks[i].symbol.clone() })
+                }
+            }
+            let cat_json = catalog_cache.get_or_fetch(cat_url, catalog_refresh_interval_ms, now_epoch_ms())?
+            let d = discover_chainlink_feeds_detailed(cat_json, kept_toks)?
+            Result.Ok(move d.feeds)
+        } catch { e => Result.Err(e) }
+        match disc_res {
+            .Ok(df) => {
+                for i in 0u64..df.len() {
+                    let k = df[i].token_address.to_hex_lower()
+                    if !feeds_by_tok.contains(k) {
+                        feeds_by_tok.insert(k.clone(), df[i])
+                        feed_keys.push(k.clone())
+                        discovered.insert(move k, true)
+                    }
+                }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Chainlink feed discovery failed for chain ${cfg.chain_id}; using ${cfg.feeds.len()} configured feeds: ${e.format()}")
+            }
+        }
+    }
+
+    if feed_keys.is_empty() { return 0i64 }
+    let merged_feeds: Vec<ChainlinkFeedConfig> = []
+    for i in 0u64..feed_keys.len() {
+        if feeds_by_tok.get_view(feed_keys[i]) is .Some(fc) {
+            merged_feeds.push(fc.to_owned())
+        }
+    }
+    let rpc_urls_copy: Vec<str> = []
+    for i in 0u64..cfg.rpc_urls.len() { rpc_urls_copy.push(cfg.rpc_urls[i].clone()) }
+    let merged_cfg = ChainlinkChainConfig {
+        chain_id: cfg.chain_id,
+        rpc_urls: move rpc_urls_copy,
+        feeds: move merged_feeds,
+        catalog_url: cfg.catalog_url.clone(),
+        multicall_address: cfg.multicall_address,
+        exclude_tokens: [],
+    }
+    let (obs, next_vc) = fetch_chainlink_token_prices_via_rpc(cfg.chain_id, merged_cfg, mut verified_cache)?
+    verified_cache = move next_vc
+
+    // Collect discovered observations to check reference price collisions
+    let check_dec: Vec<str> = []
+    for i in 0u64..obs.len() {
+        let (addr, _o) = obs[i]
+        let key = addr.to_hex_lower()
+        if discovered.contains(key) {
+            check_dec.push(std.text.show(addr.to_u256()))
+        }
+    }
+    let cutoff_ms = now_epoch_ms() - REFERENCE_LOOKBACK_MS
+    let refs = fetch_chainlink_reference_prices(mut conn, cfg.chain_id, check_dec, cutoff_ms)?
+
+    let updates: Vec<PriceUpdate> = []
+    let def_val_ms = default_price_validity_ms(interval_ms)
+    for i in 0u64..obs.len() {
+        let (addr, o) = obs[i]
+        let key = addr.to_hex_lower()
+        if discovered.contains(key) {
+            if refs.get_view(key) is .Some(rlist) {
+                if !agrees_with_reference_prices(o.usd_price, rlist.view_of()) {
+                    continue
+                }
+            }
+        }
+        if !round_tracker.should_report(cfg.chain_id, addr, o.timestamp_ms) {
+            continue
+        }
+        let max_age_ms = match feeds_by_tok.get_view(key) {
+            .Some(fc) => fc.max_age_seconds * 1_000i64,
+            .None => 0i64,
+        }
+        let base_val = if max_age_ms > def_val_ms { max_age_ms } else { def_val_ms }
+        let clamped_val = if base_val < MAX_PRICE_VALIDITY_MS { base_val } else { MAX_PRICE_VALIDITY_MS }
+        updates.push(PriceUpdate {
+            chain_id: cfg.chain_id,
+            token_address: addr.to_u256(),
+            timestamp_ms: o.timestamp_ms,
+            usd_price: o.usd_price,
+            valid_until_ms: .Some(o.timestamp_ms + clamped_val),
+        })
+    }
+    if updates.is_empty() { return 0i64 }
+    persist_price_updates(mut conn, "cl1", updates, def_val_ms)?
+}
+
+// ---------------------------------------------------------------------------
+// Ekubo Quoter fetcher (`src/price-sync/fetchers/ekuboQuoter.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct QuoterTokenRow {
+    pub token_address: uint.U256
+    pub token_decimals: i32
+    pub token_symbol: str
+}
+
+@derive(Eq, Show)
+pub struct QuoterJobSpec {
+    pub chain_id: i64
+    pub interval_ms: i64
+    pub address: str
+    pub decimals: u32
+    pub quote_amount: u64
+    pub max_impact: f64 = 0.2
+}
+
+pub fn price_from_quote(
+    total_calculated_str: str,
+    price_impact_opt: Option<f64>,
+    token_decimals: i32,
+    quote_amount: u64,
+    max_impact: f64,
+) -> Option<f64> {
+    let raw_impact = match price_impact_opt {
+        .Some(v) => if is_finite_f64(v) { v } else { 1.0e308 },
+        .None => 1.0e308,
+    }
+    let price_impact = if raw_impact > 0.0 { raw_impact } else { 0.0 }
+    if max_impact > 0.0 && price_impact >= max_impact {
+        return .None
+    }
+    let tc = try { abi.I256.parse_dec(total_calculated_str)? } catch {
+        _e => return .None,
+    }
+    let tc_f = i256_to_f64(tc)
+    let token_amount = (-tc_f) / pow10_f64(if token_decimals > 0i32 { token_decimals.to_u32() } else { 0u32 })
+    if !is_finite_f64(token_amount) || token_amount == 0.0 {
+        return .None
+    }
+    let price = (quote_amount.to_f64() / token_amount) * (1.0 + price_impact)
+    if !is_finite_f64(price) || price <= 0.0 {
+        return .None
+    }
+    .Some(price)
+}
+
+pub fn fetch_quoter_tokens_with_tvl(
+    mut conn: pg.Conn,
+    chain_id: i64,
+) -> Vec<QuoterTokenRow> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+    let sql = "SELECT t.token_address::TEXT, t.token_decimals, t.token_symbol FROM erc20_tokens t WHERE t.chain_id = $1 AND t.visibility_priority >= 0 AND EXISTS (SELECT 1 FROM pool_keys pk JOIN pool_tvl pt USING (pool_key_id) WHERE pk.chain_id = t.chain_id AND (pk.token0 = t.token_address OR pk.token1 = t.token_address) AND (pt.balance0 > 0 OR pt.balance1 > 0))"
+    let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
+    let res = try { conn.query(sql, params, 0u64, .None)? } catch {
+        e => fail PriceSyncError.new("qp1", "read tokens with TVL for chain ${chain_id}", "${e}"),
+    }
+    let out: Vec<QuoterTokenRow> = Vec.with_capacity(res.rows.len())
+    for i in 0u64..res.rows.len() {
+        let row = res.rows[i]
+        let addr = try { pkg_types.cell_req_u256(row, 0u64, "token_address")? } catch {
+            e => fail PriceSyncError.new("qp1", "decode token_address", "${e}"),
+        }
+        let dec = try { pkg_types.cell_req_i32(row, 1u64, "token_decimals")? } catch {
+            e => fail PriceSyncError.new("qp1", "decode token_decimals", "${e}"),
+        }
+        let sym = try { pkg_types.cell_req_str(row, 2u64, "token_symbol")? } catch {
+            e => fail PriceSyncError.new("qp1", "decode token_symbol", "${e}"),
+        }
+        out.push(QuoterTokenRow { token_address: addr, token_decimals: dec, token_symbol: sym })
+    }
+    out
+}
+
+pub fn run_quoter_job(
+    mut conn: pg.Conn,
+    spec: QuoterJobSpec,
+    base_url: str,
+    spacer: LaunchSpacer,
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+    let tokens = fetch_quoter_tokens_with_tvl(mut conn, spec.chain_id)?
+    let amount_out = uint.U256.from_u64(spec.quote_amount).wrapping_mul(pow10_u256(spec.decimals))
+    let amount_out_str = std.text.show(amount_out)
+    let updates: Vec<PriceUpdate> = []
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        let tok_hex = to_hex_token_address(tok.token_address)
+        let url = "${base_url}/${spec.chain_id}/-${amount_out_str}/${spec.address}/${tok_hex}"
+        spacer.acquire()
+        let body_res: Result<str, PriceSyncError> = try {
+            Result.Ok(fetch_json_text("qp1", "quote ${tok.token_symbol} on chain ${spec.chain_id}", url, [], .Some("https://ekubo.org/"), QUOTER_HTTP_TIMEOUT_MS)?)
+        } catch { e => Result.Err(e) }
+        match body_res {
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e.format())
+            }
+            .Ok(body) => {
+                let cur = std.json.Cursor.new(body)
+                let tc_opt = try { cur.opt_field("total_calculated")? } catch { _e => .None }
+                let .Some(tc_cur) = tc_opt else { continue }
+                let tc_str = try { tc_cur.as_str()? } catch { _e => continue }
+                let pi_opt: Option<f64> = match try { cur.opt_field("price_impact")? } catch { _e => .None } {
+                    .Some(pc) => try { .Some(pc.as_f64()?) } catch { _e => .None },
+                    .None => .None,
+                }
+                if price_from_quote(tc_str, pi_opt, tok.token_decimals, spec.quote_amount, spec.max_impact) is .Some(usd_price) {
+                    updates.push(PriceUpdate {
+                        chain_id: spec.chain_id,
+                        token_address: tok.token_address,
+                        timestamp_ms: now_epoch_ms(),
+                        usd_price,
+                        valid_until_ms: .None,
+                    })
+                }
+            }
+        }
+    }
+    if updates.is_empty() { return 0i64 }
+    persist_price_updates(mut conn, "qp1", updates, default_price_validity_ms(spec.interval_ms))?
+}
+
+// ---------------------------------------------------------------------------
+// SushiSwap fetcher (`src/price-sync/fetchers/sushiswap.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SushiswapJobSpec {
+    pub chain_id: i64
+    pub interval_ms: i64
+    pub wrapped_native: Option<uint.U256> = .None
+}
+
+/// Applies `EVM_NATIVE_TOKEN_ALIASES` -> `0x0` rekeying and optional `wrappedNative` fallback.
+pub fn sushiswap_with_native_alias(
+    entries: [(uint.U256, f64)],
+    wrapped_native: Option<uint.U256>,
+) -> Vec<(uint.U256, f64)> {
+    let out: Vec<(uint.U256, f64)> = []
+    let native_price: Option<f64> = .None
+    let wrapped_price: Option<f64> = .None
+    for i in 0u64..entries.len() {
+        let (addr, price) = entries[i]
+        if is_evm_native_token_alias(addr) {
+            native_price = .Some(price)
+        } else {
+            if wrapped_native is .Some(wn) {
+                if addr == wn {
+                    wrapped_price = .Some(price)
+                }
+            }
+            out.push((addr, price))
+        }
+    }
+    match native_price {
+        .Some(p) => out.push((uint.U256.ZERO, p)),
+        .None => {
+            if wrapped_price is .Some(wp) {
+                out.push((uint.U256.ZERO, wp))
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_sushiswap_prices_json(body: str) -> Vec<(uint.U256, f64)> fails { PriceSyncError } {
+    let out: Vec<(uint.U256, f64)> = []
+    let cur = std.json.Cursor.new(body)
+    while true {
+        let f_opt = try { cur.next_field()? } catch {
+            e => fail PriceSyncError.new("ss1", "parse sushiswap response", "${e}"),
+        }
+        let .Some(f) = f_opt else { break }
+        let k = try { f.key_str()? } catch { _e => continue }
+        let .Some(addr) = parse_token_address_u256(k) else { continue }
+        let price = try { f.value.as_f64()? } catch { _e => continue }
+        if is_finite_f64(price) && price > 0.0 {
+            out.push((addr, price))
+        }
+    }
+    out
+}
+
+pub fn run_sushiswap_job(
+    mut conn: pg.Conn,
+    spec: SushiswapJobSpec,
+    base_url: str,
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+    let url = if base_url.ends_with("/price/v1") {
+        "${base_url}/${spec.chain_id}"
+    } else {
+        "${base_url}/price/v1/${spec.chain_id}"
+    }
+    let body = fetch_json_text("ss1", "prices for chain ${spec.chain_id}", url, [], .Some("https://ekubo.org/"), PRICE_HTTP_TIMEOUT_MS)?
+    let raw_entries = parse_sushiswap_prices_json(body)?
+    let aliased = sushiswap_with_native_alias(raw_entries, spec.wrapped_native)
+    if aliased.is_empty() { return 0i64 }
+    let now_ms = now_epoch_ms()
+    let updates: Vec<PriceUpdate> = Vec.with_capacity(aliased.len())
+    for i in 0u64..aliased.len() {
+        let (addr, price) = aliased[i]
+        updates.push(PriceUpdate {
+            chain_id: spec.chain_id,
+            token_address: addr,
+            timestamp_ms: now_ms,
+            usd_price: price,
+            valid_until_ms: .None,
+        })
+    }
+    persist_price_updates(mut conn, "ss1", updates, default_price_validity_ms(spec.interval_ms))?
+}
+
+// ---------------------------------------------------------------------------
+// CoinGecko fetcher (`src/price-sync/fetchers/coingecko.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CoinGeckoTokenJobSpec {
+    pub chain_id: i64
+    pub interval_ms: i64
+    pub platform: str
+    pub min_visibility_priority: Option<i16> = .None
+    pub include_tokens_with_ekubo_liquidity: bool = false
+    pub address_hex_digits: u64 = 40u64
+}
+
+@derive(Eq, Show)
+pub struct CoinGeckoCoinMapping {
+    pub coin_id: str
+    pub chain_ids: Vec<i64>
+}
+
+pub fn default_coingecko_native_mappings() -> Vec<CoinGeckoCoinMapping> {
+    [
+        CoinGeckoCoinMapping { coin_id: "binancecoin", chain_ids: [56i64] },
+        CoinGeckoCoinMapping { coin_id: "ethereum", chain_ids: [1i64, 10i64, 130i64, 480i64, 4326i64, 4663i64, 8453i64, 42161i64, 57073i64] },
+        CoinGeckoCoinMapping { coin_id: "hyperliquid", chain_ids: [99901i64] },
+        CoinGeckoCoinMapping { coin_id: "monad", chain_ids: [143i64] },
+        CoinGeckoCoinMapping { coin_id: "polygon-ecosystem-token", chain_ids: [137i64] },
+        CoinGeckoCoinMapping { coin_id: "xdai", chain_ids: [100i64] },
+    ]
+}
+
+pub fn coingecko_to_fresh_token_update(
+    chain_id: i64,
+    token_address: uint.U256,
+    usd_opt: Option<f64>,
+    last_updated_at_sec_opt: Option<i64>,
+    now_ms: i64,
+    validity_ms: i64,
+) -> Option<PriceUpdate> {
+    let .Some(usd) = usd_opt else { return .None }
+    if !is_finite_f64(usd) || usd <= 0.0 { return .None }
+    let .Some(last_sec) = last_updated_at_sec_opt else { return .None }
+    let observed_at_ms = last_sec * 1_000i64
+    let expires_at_ms = observed_at_ms + MAX_TOKEN_PRICE_AGE_MS
+    if observed_at_ms <= 0i64 || observed_at_ms > now_ms || expires_at_ms <= now_ms {
+        return .None
+    }
+    let vu = if expires_at_ms < now_ms + validity_ms { expires_at_ms } else { now_ms + validity_ms }
+    .Some(PriceUpdate {
+        chain_id,
+        token_address,
+        timestamp_ms: observed_at_ms,
+        usd_price: usd,
+        valid_until_ms: .Some(vu),
+    })
+}
+
+pub fn coingecko_batches(addresses: [str]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let off: u64 = 0u64
+    while off < addresses.len() {
+        let end = std.num.min<u64>(off + COINGECKO_MAX_CONTRACT_ADDRESSES, addresses.len())
+        let b: Vec<str> = Vec.with_capacity(end - off)
+        for i in off..end {
+            b.push(addresses[i].clone())
+        }
+        out.push(move b)
+        off = end
+    }
+    out
+}
+
+pub struct CoinGeckoTokenState {
+    pub priced: Map<str, bool>
+    pub probed: Map<str, bool>
+    pub seeded: bool = false
+    pub last_epoch: Option<i64> = .None
+    pub first_epoch: Option<i64> = .None
+}
+
+pub fn CoinGeckoTokenState.new() -> CoinGeckoTokenState {
+    CoinGeckoTokenState {
+        priced: Map.new<str, bool>(),
+        probed: Map.new<str, bool>(),
+    }
+}
+
+/// Removes addresses from `probed` and `priced` that are no longer in `current_addrs`
+/// (matching `forgetDroppedTokens` in `src/price-sync/fetchers/coingecko.ts`).
+pub fn CoinGeckoTokenState.forget_dropped_tokens(mut st: CoinGeckoTokenState, current_addrs: [str]) {
+    let next_probed = Map.new<str, bool>()
+    let next_priced = Map.new<str, bool>()
+    for i in 0u64..current_addrs.len() {
+        let addr = current_addrs[i]
+        if st.probed.get(addr) ?? false {
+            next_probed.insert(addr.clone(), true)
+        }
+        if st.priced.get(addr) ?? false {
+            next_priced.insert(addr.clone(), true)
+        }
+    }
+    st.probed = move next_probed
+    st.priced = move next_priced
+}
+
+pub fn coingecko_select_addresses(
+    mut st: CoinGeckoTokenState,
+    addresses: [str],
+    now_ms: i64,
+    interval_ms: i64,
+    unpriced_reprobe_interval_ms: i64,
+) -> (Vec<str>, i64) {
+    st.forget_dropped_tokens(addresses)
+    let safe_interval = if interval_ms > 1i64 { interval_ms } else { 1i64 }
+    let slot_count_raw = (unpriced_reprobe_interval_ms + safe_interval / 2i64) / safe_interval
+    let slot_count: i64 = if slot_count_raw > 1i64 { slot_count_raw } else { 1i64 }
+    let epoch = now_ms / safe_interval
+    let start_epoch = match st.first_epoch {
+        .Some(fe) => fe,
+        .None => {
+            st.first_epoch = .Some(epoch)
+            epoch
+        }
+    }
+    let first_cand = match st.last_epoch {
+        .Some(le) => le + 1i64,
+        .None => start_epoch,
+    }
+    let min_first = epoch - slot_count + 1i64
+    let first = if first_cand > min_first { first_cand } else { min_first }
+    let due_slots = Map.new<i64, bool>()
+    let due = first
+    while due <= epoch {
+        let slot = ((due % slot_count) + slot_count) % slot_count
+        due_slots.insert(slot, true)
+        due += 1i64
+    }
+    let selected: Vec<str> = []
+    for i in 0u64..addresses.len() {
+        let addr = addresses[i]
+        let slot = (i.to_i64()) % slot_count
+        if (st.priced.get(addr) ?? false) || !(st.probed.get(addr) ?? false) || (due_slots.get(slot) ?? false) {
+            selected.push(addr.clone())
+        }
+    }
+    (move selected, epoch)
+}
+
+pub fn fetch_coingecko_token_addresses(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    min_vis: Option<i16>,
+    include_liq: bool,
+    hex_digits: u64,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+    let sql = "SELECT t.token_address::TEXT FROM erc20_tokens t WHERE t.chain_id = $1 AND t.token_address > 0 AND ($2::INT2 IS NULL OR t.visibility_priority >= $2::INT2 OR ($3::BOOLEAN AND t.visibility_priority >= 0 AND EXISTS (SELECT 1 FROM pool_keys pk JOIN pool_tvl pt USING (pool_key_id) WHERE pk.chain_id = t.chain_id AND (pk.token0 = t.token_address OR pk.token1 = t.token_address) AND (pt.balance0 > 0 OR pt.balance1 > 0)))) ORDER BY t.token_address"
+    let params: [pg.Param; 3] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_opt_i16(min_vis),
+        pkg_types.param_bool(include_liq),
+    ]
+    let res = try { conn.query(sql, params, 0u64, .None)? } catch {
+        e => fail PriceSyncError.new("cg1", "read indexed tokens for chain ${chain_id}", "${e}"),
+    }
+    let out: Vec<str> = Vec.with_capacity(res.rows.len())
+    for i in 0u64..res.rows.len() {
+        let addr = try { pkg_types.cell_req_u256(res.rows[i], 0u64, "token_address")? } catch {
+            e => fail PriceSyncError.new("cg1", "decode token_address", "${e}"),
+        }
+        out.push(to_padded_hex_address(addr, hex_digits))
+    }
+    out
+}
+
+pub fn fetch_coingecko_priced_addresses(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    hex_digits: u64,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+    let sql = "SELECT token_address::TEXT FROM erc20_tokens_latest_price_by_source WHERE chain_id = $1 AND source = 'cg1'"
+    let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
+    let res = try { conn.query(sql, params, 0u64, .None)? } catch {
+        e => fail PriceSyncError.new("cg1", "read cg1 prices for chain ${chain_id}", "${e}"),
+    }
+    let out: Vec<str> = Vec.with_capacity(res.rows.len())
+    for i in 0u64..res.rows.len() {
+        let addr = try { pkg_types.cell_req_u256(res.rows[i], 0u64, "token_address")? } catch {
+            e => fail PriceSyncError.new("cg1", "decode token_address", "${e}"),
+        }
+        out.push(to_padded_hex_address(addr, hex_digits))
+    }
+    out
+}
+
+pub struct CoinGeckoCreditsInfo {
+    pub plan: str
+    pub reading: CreditReading
+    pub limit: f64
+    pub used: f64
+    pub remaining: f64
+    pub remaining_pct: f64
+}
+
+pub fn parse_coingecko_credits_json(body: str) -> CoinGeckoCreditsInfo fails { PriceSyncError } {
+    let trimmed = pkg_types.trim_ws(body)
+    if trimmed.is_empty() || trimmed.byte(0u64) != '{' {
+        fail PriceSyncError.new("cgk", "read API key usage", "malformed /key JSON: expected object")
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let plan = match try { cur.opt_field("plan")? } catch {
+        e => fail PriceSyncError.new("cgk", "read API key usage", "malformed /key JSON: ${e}"),
+    } {
+        .Some(pc) => try { pc.as_str()? } catch { _e => "unknown" },
+        .None => "unknown",
+    }
+    let limit_opt: Option<f64> = match try { cur.opt_field("monthly_call_credit")? } catch {
+        e => fail PriceSyncError.new("cgk", "read API key usage", "malformed /key JSON: ${e}"),
+    } {
+        .Some(lc) => try { .Some(lc.as_f64()?) } catch { _e => .None },
+        .None => .None,
+    }
+    let used_opt: Option<f64> = match try { cur.opt_field("current_total_monthly_calls")? } catch {
+        e => fail PriceSyncError.new("cgk", "read API key usage", "malformed /key JSON: ${e}"),
+    } {
+        .Some(uc) => try { .Some(uc.as_f64()?) } catch { _e => .None },
+        .None => .None,
+    }
+    let rem_opt: Option<f64> = match try { cur.opt_field("current_remaining_monthly_calls")? } catch {
+        e => fail PriceSyncError.new("cgk", "read API key usage", "malformed /key JSON: ${e}"),
+    } {
+        .Some(rc) => try { .Some(rc.as_f64()?) } catch { _e => .None },
+        .None => .None,
+    }
+    let (.Some(limit), .Some(used), .Some(rem)) = (limit_opt, used_opt, rem_opt) else {
+        fail PriceSyncError.new("cgk", "read API key usage", "invalid /key response: missing numeric credit fields")
+    }
+    if !is_finite_f64(limit) || !is_finite_f64(used) || !is_finite_f64(rem) || limit < 0.0 || used < 0.0 || rem < 0.0 {
+        fail PriceSyncError.new("cgk", "read API key usage", "invalid /key response: non-finite or negative credit fields")
+    }
+    let rem_pct = if limit > 0.0 { (rem / limit) * 100.0 } else { 0.0 }
+    CoinGeckoCreditsInfo {
+        plan,
+        reading: CreditReading { limit: .Some(limit), used: .Some(used), remaining: .Some(rem) },
+        limit,
+        used,
+        remaining: rem,
+        remaining_pct: rem_pct,
+    }
+}
+
+pub fn check_coingecko_credits(
+    base_url: str,
+    api_key: str,
+    quota_gate: CoinGeckoQuotaGate,
+    reporter: QuotaReporter,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let url = "${base_url}/key"
+    let headers: [HttpHeaderKV; 1] = [HttpHeaderKV { name: "x-cg-pro-api-key", value: api_key.clone() }]
+    let body_res: Result<str, PriceSyncError> = try {
+        Result.Ok(fetch_json_text("cgk", "read API key usage", url, headers, .None, PRICE_HTTP_TIMEOUT_MS)?)
+    } catch { e => Result.Err(e) }
+    match body_res {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("${CREDITS_MARKER}_CHECK_FAILED ${e.format()}")
+            if is_monthly_quota_error(e) {
+                reporter.send_exhausted()
+            }
+        }
+        .Ok(body) => {
+            let parsed_res: Result<CoinGeckoCreditsInfo, PriceSyncError> = try {
+                Result.Ok(parse_coingecko_credits_json(body)?)
+            } catch { e => Result.Err(e) }
+            match parsed_res {
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("${CREDITS_MARKER}_CHECK_FAILED ${e.format()}")
+                }
+                .Ok(info) => {
+                    std.sys.Stdio.write_out("${CREDITS_MARKER} plan=${info.plan} limit=${info.limit} used=${info.used} remaining=${info.remaining} remaining_pct=${info.remaining_pct}\n") ?? ()
+                    if info.remaining >= COINGECKO_REOPEN_MIN_REMAINING.to_f64() {
+                        quota_gate.reopen("credits available: remaining=${info.remaining}")
+                    }
+                    reporter.send_credits(info.reading, quota_gate.is_open())
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_coingecko_token_prices_json(
+    body: str,
+    chain_id: i64,
+    now_ms: i64,
+    validity_ms: i64,
+    address_hex_digits: u64,
+) -> (Vec<PriceUpdate>, Map<str, bool>) fails { PriceSyncError } {
+    let trimmed = pkg_types.trim_ws(body)
+    if trimmed.is_empty() || trimmed.byte(0u64) != '{' {
+        fail PriceSyncError.new("cg1", "parse token prices response", "malformed JSON: expected object")
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let updates: Vec<PriceUpdate> = []
+    let priced_in_batch = Map.new<str, bool>()
+    while true {
+        let f_opt = try { cur.next_field()? } catch {
+            e => fail PriceSyncError.new("cg1", "parse token prices response", "malformed JSON: ${e}"),
+        }
+        let .Some(f) = f_opt else { break }
+        let key = try { f.key_str()? } catch {
+            e => fail PriceSyncError.new("cg1", "parse token prices response", "malformed JSON key: ${e}"),
+        }
+        let .Some(addr_u) = parse_token_address_u256(key) else { continue }
+        if json_is_null(f.value) { continue }
+        let usd_opt: Option<f64> = match try { f.value.opt_field("usd")? } catch {
+            e => fail PriceSyncError.new("cg1", "parse token prices response", "malformed JSON entry: ${e}"),
+        } {
+            .Some(uc) => if json_is_null(uc) { .None } else { try { .Some(uc.as_f64()?) } catch { _e => .None } },
+            .None => .None,
+        }
+        let upd_sec_opt: Option<i64> = match try { f.value.opt_field("last_updated_at")? } catch {
+            e => fail PriceSyncError.new("cg1", "parse token prices response", "malformed JSON entry: ${e}"),
+        } {
+            .Some(tc) => if json_is_null(tc) { .None } else { try { .Some(tc.as_i64()?) } catch { _e => .None } },
+            .None => .None,
+        }
+        if coingecko_to_fresh_token_update(chain_id, addr_u, usd_opt, upd_sec_opt, now_ms, validity_ms) is .Some(upd) {
+            updates.push(upd)
+            priced_in_batch.insert(to_padded_hex_address(addr_u, address_hex_digits), true)
+        }
+    }
+    (move updates, move priced_in_batch)
+}
+
+pub fn run_coingecko_native_job(
+    mut conn: pg.Conn,
+    interval_ms: i64,
+    mappings: [CoinGeckoCoinMapping],
+    base_url: str,
+    api_key: str,
+    quota_gate: CoinGeckoQuotaGate,
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+    if mappings.is_empty() || !quota_gate.is_open() { return 0i64 }
+    let ids = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..mappings.len() {
+        if i > 0u64 { ids.push_byte(',') }
+        ids.push_str(mappings[i].coin_id)
+    }
+    let ids_enc = percent_encode_query_keep_commas(ids.to_str() ?? "")
+    let url = "${base_url}/simple/price?ids=${ids_enc}&vs_currencies=usd&precision=full"
+    let headers: [HttpHeaderKV; 1] = [HttpHeaderKV { name: "x-cg-pro-api-key", value: api_key.clone() }]
+    let body_res: Result<str, PriceSyncError> = try {
+        Result.Ok(fetch_json_text("cgn", "native currencies ${ids_enc}", url, headers, .None, PRICE_HTTP_TIMEOUT_MS)?)
+    } catch { e => Result.Err(e) }
+    let body = match body_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            if is_monthly_quota_error(e) {
+                quota_gate.trip_and_report(e)
+                return 0i64
+            }
+            fail e
+        }
+    }
+    let trimmed = pkg_types.trim_ws(body)
+    if trimmed.is_empty() || trimmed.byte(0u64) != '{' {
+        fail PriceSyncError.new("cgn", "parse native prices response", "malformed JSON: expected object")
+    }
+    let now_ms = now_epoch_ms()
+    let cur = std.json.Cursor.new(trimmed)
+    let inserted: i64 = 0i64
+    let validity_ms = default_price_validity_ms(interval_ms)
+    for i in 0u64..mappings.len() {
+        let m = mappings[i]
+        let coin_opt = try { cur.opt_field(m.coin_id)? } catch {
+            e => fail PriceSyncError.new("cgn", "parse native prices response", "malformed JSON: ${e}"),
+        }
+        let .Some(cc) = coin_opt else { continue }
+        if json_is_null(cc) { continue }
+        let usd_opt: Option<f64> = match try { cc.opt_field("usd")? } catch {
+            e => fail PriceSyncError.new("cgn", "parse native prices response", "malformed JSON entry: ${e}"),
+        } {
+            .Some(uc) => if json_is_null(uc) { .None } else { try { .Some(uc.as_f64()?) } catch { _e => .None } },
+            .None => .None,
+        }
+        let .Some(usd) = usd_opt else { continue }
+        if !is_finite_f64(usd) || usd <= 0.0 { continue }
+        for j in 0u64..m.chain_ids.len() {
+            let upd: [PriceUpdate; 1] = [PriceUpdate {
+                chain_id: m.chain_ids[j],
+                token_address: uint.U256.ZERO,
+                timestamp_ms: now_ms,
+                usd_price: usd,
+                valid_until_ms: .None,
+            }]
+            inserted += persist_price_updates(mut conn, "cgn", upd, validity_ms)?
+        }
+    }
+    inserted
+}
+
+pub fn run_coingecko_token_job(
+    mut conn: pg.Conn,
+    spec: CoinGeckoTokenJobSpec,
+    mut state: CoinGeckoTokenState,
+    base_url: str,
+    api_key: str,
+    quota_gate: CoinGeckoQuotaGate,
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+    if !quota_gate.is_open() { return 0i64 }
+    let addresses = fetch_coingecko_token_addresses(
+        mut conn,
+        spec.chain_id,
+        spec.min_visibility_priority,
+        spec.include_tokens_with_ekubo_liquidity,
+        spec.address_hex_digits,
+    )?
+    if !state.seeded {
+        let retained = fetch_coingecko_priced_addresses(mut conn, spec.chain_id, spec.address_hex_digits)?
+        state.seeded = true
+        if !retained.is_empty() {
+            let current = Map.new<str, bool>()
+            for i in 0u64..addresses.len() {
+                current.insert(addresses[i].clone(), true)
+                state.probed.insert(addresses[i].clone(), true)
+            }
+            for i in 0u64..retained.len() {
+                if current.contains(retained[i]) {
+                    state.priced.insert(retained[i].clone(), true)
+                }
+            }
+        }
+    }
+    let now_ms = now_epoch_ms()
+    let (selected, epoch) = coingecko_select_addresses(mut state, addresses, now_ms, spec.interval_ms, UNPRICED_REPROBE_INTERVAL_MS)
+    let batches = coingecko_batches(selected)
+    let validity_ms = default_price_validity_ms(spec.interval_ms)
+    let headers: [HttpHeaderKV; 1] = [HttpHeaderKV { name: "x-cg-pro-api-key", value: api_key.clone() }]
+    let inserted: i64 = 0i64
+    let refused = false
+
+    for b_idx in 0u64..batches.len() {
+        let batch = batches[b_idx]
+        if !quota_gate.is_open() {
+            refused = true
+            break
+        }
+        let joined = std.text.join(batch, ",")
+        let enc = percent_encode_query_keep_commas(joined)
+        let url = "${base_url}/simple/token_price/${spec.platform}?contract_addresses=${enc}&vs_currencies=usd&precision=full&include_last_updated_at=true"
+        let body_res: Result<str, PriceSyncError> = try {
+            Result.Ok(fetch_json_text("cg1", "token prices for chain ${spec.chain_id}", url, headers, .None, PRICE_HTTP_TIMEOUT_MS)?)
+        } catch { e => Result.Err(e) }
+        let body = match body_res {
+            .Ok(b) => b,
+            .Err(e) => {
+                if is_monthly_quota_error(e) {
+                    quota_gate.trip_and_report(e)
+                    refused = true
+                    break
+                }
+                fail e
+            }
+        }
+        let batch_now_ms = now_epoch_ms()
+        let (updates, priced_in_batch) = parse_coingecko_token_prices_json(body, spec.chain_id, batch_now_ms, validity_ms, spec.address_hex_digits)?
+        for i in 0u64..batch.len() {
+            let ba = batch[i]
+            state.probed.insert(ba.clone(), true)
+            if priced_in_batch.contains(ba) {
+                state.priced.insert(ba.clone(), true)
+            } else {
+                let _ = state.priced.remove(ba)
+            }
+        }
+        if !updates.is_empty() {
+            inserted += persist_price_updates(mut conn, "cg1", updates, validity_ms)?
+        }
+    }
+
+    if !refused {
+        state.last_epoch = match state.last_epoch {
+            .Some(prev) => .Some(if epoch > prev { epoch } else { prev }),
+            .None => .Some(epoch),
+        }
+    }
+    inserted
+}
+
+// ---------------------------------------------------------------------------
+// Native Mirror (`em1`) & Bridge Mirror (`bm1`)
+// ---------------------------------------------------------------------------
+
+pub fn default_native_mirror_to_chains() -> Vec<i64> {
+    [130i64, 480i64, 57073i64]
+}
+
+pub fn default_bridge_mirror_chains() -> Vec<i64> {
+    [
+        1i64, 10i64, 56i64, 100i64, 130i64, 137i64, 143i64, 480i64,
+        4326i64, 4663i64, 8453i64, 42161i64, 57073i64, 99901i64,
+        STARKNET_MAINNET_CHAIN_ID,
+    ]
+}
+
+pub fn run_native_mirror_job(
+    mut conn: pg.Conn,
+    from_chain_id: i64,
+    to_chain_ids: [i64],
+    interval_ms: i64,
+) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PriceSyncError } {
+    let sql = "SELECT source::TEXT, value, valid_until::text FROM erc20_tokens_latest_price_by_source WHERE chain_id = $1 AND token_address = 0 AND source IN ('qp1', 'cl1', 'ss1') AND valid_until > NOW() ORDER BY confidence DESC, source LIMIT 1"
+    let params: [pg.Param; 1] = [pkg_types.param_i64(from_chain_id)]
+    let res = try { conn.query(sql, params, 0u64, .None)? } catch {
+        e => fail PriceSyncError.new("em1", "read native price on chain ${from_chain_id}", "${e}"),
+    }
+    if res.rows.is_empty() { return 0i64 }
+    let row = res.rows[0u64]
+    let val = try { pkg_types.cell_req_f64(row, 1u64, "value")? } catch {
+        e => fail PriceSyncError.new("em1", "decode value", "${e}"),
+    }
+    let vu_str = try { pkg_types.cell_req_str(row, 2u64, "valid_until")? } catch {
+        e => fail PriceSyncError.new("em1", "decode valid_until", "${e}"),
+    }
+    let .Some(vu_ms) = parse_iso8601_utc_ms(vu_str) else { return 0i64 }
+    let now_ms = now_epoch_ms()
+    if vu_ms <= now_ms || !is_finite_f64(val) || val <= 0.0 { return 0i64 }
+    let updates: Vec<PriceUpdate> = Vec.with_capacity(to_chain_ids.len())
+    for i in 0u64..to_chain_ids.len() {
+        updates.push(PriceUpdate {
+            chain_id: to_chain_ids[i],
+            token_address: uint.U256.ZERO,
+            timestamp_ms: now_ms,
+            usd_price: val,
+            valid_until_ms: .Some(vu_ms),
+        })
+    }
+    persist_price_updates(mut conn, "em1", updates, default_price_validity_ms(interval_ms))?
+}
+
+pub fn run_bridge_mirror_job(
+    mut conn: pg.Conn,
+    chain_ids: [i64],
+    interval_ms: i64,
+) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PriceSyncError } {
+    let sql = "WITH pairs AS (SELECT dest_chain_id AS chain_id, dest_token_address AS token_address, source_chain_id AS from_chain_id, source_token_address AS from_token_address FROM erc20_tokens_bridge_relationships UNION SELECT source_chain_id, source_token_address, dest_chain_id, dest_token_address FROM erc20_tokens_bridge_relationships) SELECT DISTINCT ON (p.chain_id, p.token_address) p.chain_id, p.token_address::TEXT, lp.value, lp.valid_until::text FROM pairs p JOIN erc20_tokens t ON t.chain_id = p.chain_id AND t.token_address = p.token_address JOIN erc20_tokens_latest_price_by_source lp ON lp.chain_id = p.from_chain_id AND lp.token_address = p.from_token_address WHERE p.chain_id = ANY($1::INT8[]) AND p.token_address > 0 AND t.visibility_priority >= 0 AND lp.source <> 'bm1' AND lp.valid_until > NOW() AND lp.value > 0 AND NOT EXISTS (SELECT 1 FROM erc20_tokens_latest_price_by_source own WHERE own.chain_id = p.chain_id AND own.token_address = p.token_address AND own.source <> 'bm1' AND own.valid_until > NOW()) ORDER BY p.chain_id, p.token_address, lp.confidence DESC, p.from_chain_id, lp.source"
+    let params: [pg.Param; 1] = [pkg_types.param_i64_array(chain_ids)]
+    let res = try { conn.query(sql, params, 0u64, .None)? } catch {
+        e => fail PriceSyncError.new("bm1", "read bridged counterpart prices", "${e}"),
+    }
+    let now_ms = now_epoch_ms()
+    let updates: Vec<PriceUpdate> = []
+    for i in 0u64..res.rows.len() {
+        let row = res.rows[i]
+        let cid = try { pkg_types.cell_req_i64(row, 0u64, "chain_id")? } catch { _e => continue }
+        let addr = try { pkg_types.cell_req_u256(row, 1u64, "token_address")? } catch { _e => continue }
+        let val = try { pkg_types.cell_req_f64(row, 2u64, "value")? } catch { _e => continue }
+        let vu_str = try { pkg_types.cell_req_str(row, 3u64, "valid_until")? } catch { _e => continue }
+        let .Some(vu_ms) = parse_iso8601_utc_ms(vu_str) else { continue }
+        if vu_ms <= now_ms || !is_finite_f64(val) || val <= 0.0 { continue }
+        updates.push(PriceUpdate {
+            chain_id: cid,
+            token_address: addr,
+            timestamp_ms: now_ms,
+            usd_price: val,
+            valid_until_ms: .Some(vu_ms),
+        })
+    }
+    if updates.is_empty() { return 0i64 }
+    persist_price_updates(mut conn, "bm1", updates, default_price_validity_ms(interval_ms))?
+}
+
+// ---------------------------------------------------------------------------
+// Complete job registry matching `src/price-sync/jobs.ts`
+// ---------------------------------------------------------------------------
+
+pub fn default_quoter_specs(interval_ms: i64) -> Vec<QuoterJobSpec> {
+    [
+        QuoterJobSpec { chain_id: 1i64, interval_ms, address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 8453i64, interval_ms, address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 143i64, interval_ms, address: "0x754704bc059f8c67012fed69bc8a327a5aafb603", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 4663i64, interval_ms, address: "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.5 },
+        QuoterJobSpec { chain_id: 10i64, interval_ms, address: "0x0b2c639c533813f4aa9d7837caf62653d097ff85", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 56i64, interval_ms, address: "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", decimals: 18u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 100i64, interval_ms, address: "0x2a22f9c3b484c3629090FeED35F17Ff8F88f76F0", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 130i64, interval_ms, address: "0x078d782b760474a361dda0af3839290b0ef57ad6", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 137i64, interval_ms, address: "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 480i64, interval_ms, address: "0x79a02482a880bce3f13e09da970dc34db4cd24d1", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 57073i64, interval_ms, address: "0x2d270e6886d130d724215a266106e6832161eaed", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: 99901i64, interval_ms, address: "0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+        QuoterJobSpec { chain_id: STARKNET_MAINNET_CHAIN_ID, interval_ms, address: "0x033068f6539f8e6e6b131e6b2b814e6c34a5224bc66947c47dab9dfee93b35fb", decimals: 6u32, quote_amount: 1000u64, max_impact: 0.2 },
+    ]
+}
+
+pub fn default_sushiswap_specs(interval_ms: i64) -> Vec<SushiswapJobSpec> {
+    [
+        SushiswapJobSpec { chain_id: 1i64, interval_ms, wrapped_native: .None },
+        SushiswapJobSpec { chain_id: 8453i64, interval_ms, wrapped_native: .None },
+        SushiswapJobSpec { chain_id: 143i64, interval_ms, wrapped_native: parse_token_address_u256("0x3bd359C1119dA7Da1D913D1C4D2B7c461115433A") },
+        SushiswapJobSpec { chain_id: 4663i64, interval_ms, wrapped_native: .None },
+        SushiswapJobSpec { chain_id: 42161i64, interval_ms, wrapped_native: .None },
+        SushiswapJobSpec { chain_id: 10i64, interval_ms, wrapped_native: .None },
+        SushiswapJobSpec { chain_id: 56i64, interval_ms, wrapped_native: .None },
+        SushiswapJobSpec { chain_id: 100i64, interval_ms, wrapped_native: parse_token_address_u256("0xe91D153E0b41518A2Ce8Dd3D7944Fa863463a97d") },
+        SushiswapJobSpec { chain_id: 137i64, interval_ms, wrapped_native: .None },
+        SushiswapJobSpec { chain_id: 4326i64, interval_ms, wrapped_native: parse_token_address_u256("0x4200000000000000000000000000000000000006") },
+    ]
+}
+
+pub fn default_coingecko_token_specs(interval_ms: i64) -> Vec<CoinGeckoTokenJobSpec> {
+    [
+        CoinGeckoTokenJobSpec { chain_id: 1i64, interval_ms, platform: "ethereum", min_visibility_priority: .Some(1i16), include_tokens_with_ekubo_liquidity: true, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 8453i64, interval_ms, platform: "base", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 143i64, interval_ms, platform: "monad", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 4663i64, interval_ms, platform: "robinhood", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 42161i64, interval_ms, platform: "arbitrum-one", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 10i64, interval_ms, platform: "optimistic-ethereum", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 56i64, interval_ms, platform: "binance-smart-chain", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 100i64, interval_ms, platform: "xdai", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 130i64, interval_ms, platform: "unichain", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 137i64, interval_ms, platform: "polygon-pos", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 480i64, interval_ms, platform: "world-chain", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 4326i64, interval_ms, platform: "megaeth", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 57073i64, interval_ms, platform: "ink", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: 99901i64, interval_ms, platform: "elysium-kinetiq", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 40u64 },
+        CoinGeckoTokenJobSpec { chain_id: STARKNET_MAINNET_CHAIN_ID, interval_ms, platform: "starknet", min_visibility_priority: .None, include_tokens_with_ekubo_liquidity: false, address_hex_digits: 64u64 },
+    ]
+}
+
+/// Builds all job metadata descriptors for `validate_price_sync_jobs`.
+pub fn create_price_sync_job_metas(cfg: PriceSyncConfig) -> Vec<PriceSyncJobMeta> {
+    let out: Vec<PriceSyncJobMeta> = []
+    for i in 0u64..cfg.chainlink_config.len() {
+        out.push(PriceSyncJobMeta { chain_ids: [cfg.chainlink_config[i].chain_id], source: "cl1", interval_ms: cfg.chainlink_interval_ms, resume_from_last_run: false })
+    }
+    let cg_native_chains: Vec<i64> = []
+    let mappings = default_coingecko_native_mappings()
+    for i in 0u64..mappings.len() {
+        for j in 0u64..mappings[i].chain_ids.len() { cg_native_chains.push(mappings[i].chain_ids[j]) }
+    }
+    out.push(PriceSyncJobMeta { chain_ids: move cg_native_chains, source: "cgn", interval_ms: cfg.coingecko_native_interval_ms, resume_from_last_run: true })
+    out.push(PriceSyncJobMeta { chain_ids: default_native_mirror_to_chains(), source: "em1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+    out.push(PriceSyncJobMeta { chain_ids: default_bridge_mirror_chains(), source: "bm1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+    let sushi = default_sushiswap_specs(cfg.default_interval_ms)
+    for i in 0u64..sushi.len() {
+        out.push(PriceSyncJobMeta { chain_ids: [sushi[i].chain_id], source: "ss1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+    }
+    let quoters = default_quoter_specs(cfg.default_interval_ms)
+    for i in 0u64..quoters.len() {
+        out.push(PriceSyncJobMeta { chain_ids: [quoters[i].chain_id], source: "qp1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+    }
+    let cg_toks = default_coingecko_token_specs(cfg.coingecko_interval_ms)
+    for i in 0u64..cg_toks.len() {
+        out.push(PriceSyncJobMeta { chain_ids: [cg_toks[i].chain_id], source: "cg1", interval_ms: cfg.coingecko_interval_ms, resume_from_last_run: true })
+    }
+    out
+}
+
+/// Executes one deterministic pass of all enabled price-sync jobs + expiration refresh
+/// + optional CoinGecko credits check. Absorbs per-job failures with logged errors.
+pub fn run_price_sync_once(
+    env: pkg_types.EnvMap,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+    let cfg = load_price_sync_config(env)?
+    let metas = create_price_sync_job_metas(cfg)
+    validate_price_sync_jobs(metas)?
+
+    let conn = try {
+        pkg_types.connect_postgres_for_env(cfg.pg_connection_string, env, "price-sync")?
+    } catch {
+        e => fail PriceSyncError.new("config", "connect postgres", "${e}"),
+    }
+    defer conn.close()
+
+    let spacer = LaunchSpacer.new(cfg.quoter_min_time_ms)
+    defer spacer.release()
+    let reporter = QuotaReporter.new(cfg.monitor_report_url.clone(), cfg.monitor_report_token.clone())
+    defer reporter.release()
+    let rep_for_gate = reporter.clone_handle()
+    let opt_rep: Option<QuotaReporter> = .Some(move rep_for_gate)
+    let quota_gate = CoinGeckoQuotaGate.new(COINGECKO_QUOTA_PAUSE_MS, move opt_rep)
+    defer quota_gate.release()
+
+    // Chainlink
+    if cfg.chainlink_interval_ms > 0i64 && !cfg.chainlink_config.is_empty() {
+        let cl_cache = ChainlinkCatalogCache.new()
+        let cl_tracker = ChainlinkRoundTracker.new()
+        let cl_verified = Map.new<str, bool>()
+        for i in 0u64..cfg.chainlink_config.len() {
+            let cl_cfg = cfg.chainlink_config[i]
+            let _ = try {
+                let n = run_chainlink_job(mut conn, cl_cfg, cfg.chainlink_interval_ms, cfg.chainlink_catalog_refresh_interval_ms, mut cl_cache, mut cl_tracker, mut cl_verified)?
+                let _ = try std.sys.Stdio.write_out("Price sync job ${cl_cfg.chain_id}:cl1 completed: ${n} inserted\n")
+            } catch {
+                e => std.sys.Stdio.eprintln("Price sync job ${cl_cfg.chain_id}:cl1 failed: ${e.format()}"),
+            }
+        }
+    }
+
+    if cfg.coingecko_api_key is .Some(key) {
+        if cfg.coingecko_interval_ms > 0i64 || cfg.coingecko_native_interval_ms > 0i64 {
+            check_coingecko_credits(cfg.coingecko_base_url, key, quota_gate, reporter)
+        }
+    }
+
+    // SushiSwap
+    let sushi_specs = default_sushiswap_specs(cfg.default_interval_ms)
+    for i in 0u64..sushi_specs.len() {
+        let sp = sushi_specs[i]
+        let _ = try {
+            let n = run_sushiswap_job(mut conn, sp, cfg.sushiswap_base_url)?
+            let _ = try std.sys.Stdio.write_out("Price sync job ${sp.chain_id}:ss1 completed: ${n} inserted\n")
+        } catch {
+            e => std.sys.Stdio.eprintln("Price sync job ${sp.chain_id}:ss1 failed: ${e.format()}"),
+        }
+    }
+
+    // Ekubo Quoter
+    let quoter_specs = default_quoter_specs(cfg.default_interval_ms)
+    for i in 0u64..quoter_specs.len() {
+        let sp = quoter_specs[i]
+        let _ = try {
+            let n = run_quoter_job(mut conn, sp, cfg.quoter_base_url, spacer)?
+            let _ = try std.sys.Stdio.write_out("Price sync job ${sp.chain_id}:qp1 completed: ${n} inserted\n")
+        } catch {
+            e => std.sys.Stdio.eprintln("Price sync job ${sp.chain_id}:qp1 failed: ${e.format()}"),
+        }
+    }
+
+    // CoinGecko native + token
+    if cfg.coingecko_api_key is .Some(key) {
+        if cfg.coingecko_native_interval_ms > 0i64 {
+            let _ = try {
+                let n = run_coingecko_native_job(mut conn, cfg.coingecko_native_interval_ms, default_coingecko_native_mappings(), cfg.coingecko_base_url, key, quota_gate)?
+                let _ = try std.sys.Stdio.write_out("Price sync job cgn completed: ${n} inserted\n")
+            } catch {
+                e => std.sys.Stdio.eprintln("Price sync job cgn failed: ${e.format()}"),
+            }
+        }
+        if cfg.coingecko_interval_ms > 0i64 {
+            let cg_specs = default_coingecko_token_specs(cfg.coingecko_interval_ms)
+            for i in 0u64..cg_specs.len() {
+                let sp = cg_specs[i]
+                let _ = try {
+                    let st = CoinGeckoTokenState.new()
+                    let n = run_coingecko_token_job(mut conn, sp, mut st, cfg.coingecko_base_url, key, quota_gate)?
+                    let _ = try std.sys.Stdio.write_out("Price sync job ${sp.chain_id}:cg1 completed: ${n} inserted\n")
+                } catch {
+                    e => std.sys.Stdio.eprintln("Price sync job ${sp.chain_id}:cg1 failed: ${e.format()}"),
+                }
+            }
+        }
+    }
+
+    // Native mirror & bridge mirror
+    let _ = try {
+        let n = run_native_mirror_job(mut conn, 1i64, default_native_mirror_to_chains(), cfg.default_interval_ms)?
+        let _ = try std.sys.Stdio.write_out("Price sync job em1 completed: ${n} inserted\n")
+    } catch {
+        e => std.sys.Stdio.eprintln("Price sync job em1 failed: ${e.format()}"),
+    }
+    let _ = try {
+        let n = run_bridge_mirror_job(mut conn, default_bridge_mirror_chains(), cfg.default_interval_ms)?
+        let _ = try std.sys.Stdio.write_out("Price sync job bm1 completed: ${n} inserted\n")
+    } catch {
+        e => std.sys.Stdio.eprintln("Price sync job bm1 failed: ${e.format()}"),
+    }
+
+    // Expire stale prices
+    let _ = try {
+        refresh_expired_prices(mut conn)?
+    } catch {
+        e => std.sys.Stdio.eprintln("Failed to expire stale token prices: ${e.format()}"),
+    }
+}
+
+pub fn wait_cancel_or_ms(cancel: std.tasks.CancelToken, wait_ms: i64) -> bool needs { std.tasks.Tasks } {
+    if wait_ms <= 0i64 { return false }
+    cancel.wait_timeout(wait_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn close_opt_pg_conn(move opt: Option<pg.Conn>) needs { std.sys.Net, std.sys.Poll } {
+    if move opt is .Some(c) {
+        pg.Conn.close(move c)
+    }
+}
+
+priv fn ensure_price_pg_conn(
+    mut conn_opt: Option<pg.Conn>,
+    pg_url: str,
+    env: pkg_types.EnvMap,
+    app_name: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let taken = std.mem.replace<Option<pg.Conn>>(mut conn_opt, .None)
+    if move taken is .Some(existing) {
+        if !existing.is_closed() {
+            let old = std.mem.replace<Option<pg.Conn>>(mut conn_opt, .Some(move existing))
+            close_opt_pg_conn(move old)
+            return
+        }
+        pg.Conn.close(move existing)
+    }
+    let fresh_opt: Option<pg.Conn> = try {
+        .Some(pkg_types.connect_postgres_for_env(pg_url, env, app_name)?)
+    } catch {
+        e => {
+            let red = pkg_types.redact_secrets("${e}", env)
+            std.sys.Stdio.eprintln("${app_name} postgres connect failed: ${red}")
+            .None
+        }
+    }
+    let prev = std.mem.replace<Option<pg.Conn>>(mut conn_opt, move fresh_opt)
+    close_opt_pg_conn(move prev)
+}
+
+priv struct QuoterQueueState {
+    pub next_due_ms: Vec<i64>
+    pub in_flight: Vec<bool>
+}
+
+priv struct QuoterQueueClaim {
+    pub idx: Option<u64>
+    pub wait_ms: i64
+}
+
+priv fn run_quoter_worker(
+    worker_id: u64,
+    quoter_specs: [QuoterJobSpec],
+    move queue: std.sync.Shared<std.sync.Mutex<QuoterQueueState>>,
+    quoter_base_url: str,
+    interval_ms: i64,
+    move spacer: LaunchSpacer,
+    qp_pg: str,
+    qp_env: pkg_types.EnvMap,
+    cancel: std.tasks.CancelToken,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let app_name = "price-sync-quoter-${worker_id}"
+    let conn_slot: Option<pg.Conn> = .None
+    while !cancel.is_cancelled() {
+        ensure_price_pg_conn(mut conn_slot, qp_pg, qp_env, app_name)
+        let taken = std.mem.replace<Option<pg.Conn>>(mut conn_slot, .None)
+        match move taken {
+            .None => {
+                if wait_cancel_or_ms(cancel, 5_000i64) { break }
+            }
+            .Some(conn_in) => {
+                let conn = move conn_in
+                let now = now_epoch_ms()
+                let claim = std.sync.Shared.with_mutex<QuoterQueueState, QuoterQueueClaim>(queue, |mut st: QuoterQueueState| -> QuoterQueueClaim {
+                    let best_idx: Option<u64> = .None
+                    let best_due: i64 = CATALOG_REFRESH_DISABLED_MS
+                    let min_wait: i64 = 5_000i64
+                    let any_in_flight = false
+                    for i in 0u64..st.next_due_ms.len() {
+                        if st.in_flight[i] {
+                            any_in_flight = true
+                            continue
+                        }
+                        let due = st.next_due_ms[i]
+                        if due <= now {
+                            if due < best_due {
+                                best_due = due
+                                best_idx = .Some(i)
+                            }
+                        } else {
+                            let w = due - now
+                            if w < min_wait { min_wait = w }
+                        }
+                    }
+                    if best_idx is .Some(bi) {
+                        let _ = std.Vec.replace(mut st.in_flight, bi, true) ?? false
+                        QuoterQueueClaim { idx: .Some(bi), wait_ms: 0i64 }
+                    } else {
+                        let capped = if any_in_flight && min_wait > 1_000i64 { 1_000i64 } else { min_wait }
+                        QuoterQueueClaim { idx: .None, wait_ms: capped }
+                    }
+                })
+                match claim.idx {
+                    .Some(i) => {
+                        let chain_started = now_epoch_ms()
+                        let _ = try { let _ = run_quoter_job(mut conn, quoter_specs[i], quoter_base_url, spacer)? } catch {
+                            e => {
+                                let red = pkg_types.redact_secrets(e.format(), qp_env)
+                                std.sys.Stdio.eprintln("Price sync job ${quoter_specs[i].chain_id}:qp1 failed: ${red}")
+                            }
+                        }
+                        let finished = now_epoch_ms()
+                        let target_due = chain_started + interval_ms
+                        let next_due = if target_due > finished + 1_000i64 { target_due } else { finished + 1_000i64 }
+                        std.sync.Shared.with_mutex<QuoterQueueState, ()>(queue, |mut st: QuoterQueueState| {
+                            let _ = std.Vec.replace(mut st.in_flight, i, false) ?? false
+                            let _ = std.Vec.replace(mut st.next_due_ms, i, next_due) ?? CATALOG_REFRESH_DISABLED_MS
+                        })
+                        if !conn.is_closed() {
+                            let prev = std.mem.replace<Option<pg.Conn>>(mut conn_slot, .Some(move conn))
+                            close_opt_pg_conn(move prev)
+                        } else {
+                            pg.Conn.close(move conn)
+                        }
+                    }
+                    .None => {
+                        if !conn.is_closed() {
+                            let prev = std.mem.replace<Option<pg.Conn>>(mut conn_slot, .Some(move conn))
+                            close_opt_pg_conn(move prev)
+                        } else {
+                            pg.Conn.close(move conn)
+                        }
+                        if wait_cancel_or_ms(cancel, claim.wait_ms) { break }
+                    }
+                }
+            }
+        }
+    }
+    close_opt_pg_conn(move conn_slot)
+    spacer.release()
+    std.sync.Shared.release_mutex<QuoterQueueState>(move queue)
+}
+
+/// Runs the long-lived price-sync daemon respecting `resume_from_last_run`,
+/// per-job isolation, `LaunchSpacer` rate limiting, 1s expiration refresh,
+/// hourly CoinGecko credits check, and automatic per-loop PostgreSQL reconnection.
+/// Uses `cancel.wait_timeout` for zero idle CPU.
+pub fn run_price_sync_daemon(
+    env: pkg_types.EnvMap,
+    cancel: std.tasks.CancelToken,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { PriceSyncError } {
+    let cfg = load_price_sync_config(env)?
+    let metas = create_price_sync_job_metas(cfg)
+    validate_price_sync_jobs(metas)?
+
+    let spacer = LaunchSpacer.new(cfg.quoter_min_time_ms)
+    defer spacer.release()
+    let reporter = QuotaReporter.new(cfg.monitor_report_url.clone(), cfg.monitor_report_token.clone())
+    defer reporter.release()
+    let rep_for_gate = reporter.clone_handle()
+    let opt_rep: Option<QuotaReporter> = .Some(move rep_for_gate)
+    let quota_gate = CoinGeckoQuotaGate.new(COINGECKO_QUOTA_PAUSE_MS, move opt_rep)
+    defer quota_gate.release()
+
+    let quoter_specs_init = default_quoter_specs(cfg.default_interval_ms)
+    let qp_start_ms = now_epoch_ms()
+    let init_due: Vec<i64> = Vec.with_capacity(quoter_specs_init.len())
+    let init_inflight: Vec<bool> = Vec.with_capacity(quoter_specs_init.len())
+    for _ in 0u64..quoter_specs_init.len() {
+        init_due.push(qp_start_ms)
+        init_inflight.push(false)
+    }
+    let qp_queue = std.sync.Shared.new_mutex<QuoterQueueState>(QuoterQueueState {
+        next_due_ms: move init_due,
+        in_flight: move init_inflight,
+    })
+    defer std.sync.Shared.release_mutex<QuoterQueueState>(move qp_queue)
+
+    let exp_env = env.clone_map()
+    let exp_pg = cfg.pg_connection_string.clone()
+    let ss_env = env.clone_map()
+    let ss_pg = cfg.pg_connection_string.clone()
+    let qp_env0 = env.clone_map()
+    let qp_env1 = env.clone_map()
+    let qp_env2 = env.clone_map()
+    let qp_env3 = env.clone_map()
+    let qp_pg0 = cfg.pg_connection_string.clone()
+    let qp_pg1 = cfg.pg_connection_string.clone()
+    let qp_pg2 = cfg.pg_connection_string.clone()
+    let qp_pg3 = cfg.pg_connection_string.clone()
+    let qp_url0 = cfg.quoter_base_url.clone()
+    let qp_url1 = cfg.quoter_base_url.clone()
+    let qp_url2 = cfg.quoter_base_url.clone()
+    let qp_url3 = cfg.quoter_base_url.clone()
+    let qs0 = default_quoter_specs(cfg.default_interval_ms)
+    let qs1 = default_quoter_specs(cfg.default_interval_ms)
+    let qs2 = default_quoter_specs(cfg.default_interval_ms)
+    let qs3 = default_quoter_specs(cfg.default_interval_ms)
+    let cg_env = env.clone_map()
+    let cg_pg = cfg.pg_connection_string.clone()
+    scope {
+        let exp_task = fork {
+            let conn_slot: Option<pg.Conn> = .None
+            while !cancel.is_cancelled() {
+                ensure_price_pg_conn(mut conn_slot, exp_pg, exp_env, "price-sync-expiry")
+                let slot_taken = std.mem.replace<Option<pg.Conn>>(mut conn_slot, .None)
+                if move slot_taken is .Some(c_in) {
+                    let c = move c_in
+                    let ok_exp = try {
+                        refresh_expired_prices(mut c)?
+                        true
+                    } catch {
+                        e => {
+                            let red = pkg_types.redact_secrets(e.format(), exp_env)
+                            std.sys.Stdio.eprintln("Failed to expire stale token prices: ${red}")
+                            false
+                        }
+                    }
+                    if ok_exp && !c.is_closed() {
+                        let prev = std.mem.replace<Option<pg.Conn>>(mut conn_slot, .Some(move c))
+                        close_opt_pg_conn(move prev)
+                    } else {
+                        pg.Conn.close(move c)
+                    }
+                }
+                if wait_cancel_or_ms(cancel, PRICE_EXPIRATION_POLL_INTERVAL_MS.to_i64()) { break }
+            }
+            close_opt_pg_conn(move conn_slot)
+        }
+
+        // CoinGecko credits loop (hourly)
+        let cg_credits_task = fork {
+            if cfg.coingecko_api_key is .Some(key) {
+                if cfg.coingecko_interval_ms > 0i64 || cfg.coingecko_native_interval_ms > 0i64 {
+                    while !cancel.is_cancelled() {
+                        check_coingecko_credits(cfg.coingecko_base_url, key, quota_gate, reporter)
+                        if wait_cancel_or_ms(cancel, COINGECKO_CREDITS_CHECK_INTERVAL_MS) { break }
+                    }
+                }
+            }
+        }
+
+        // Independent SushiSwap loop (`ss1`) so a slow Sushi API never delays `cl1`, `em1`, or `bm1`.
+        let ss_task = fork {
+            let ss_slot: Option<pg.Conn> = .None
+            while !cancel.is_cancelled() {
+                let started = now_epoch_ms()
+                ensure_price_pg_conn(mut ss_slot, ss_pg, ss_env, "price-sync-sushiswap")
+                let taken = std.mem.replace<Option<pg.Conn>>(mut ss_slot, .None)
+                if move taken is .Some(ss_in) {
+                    let ss_conn = move ss_in
+                    let sushi_specs = default_sushiswap_specs(cfg.default_interval_ms)
+                    for i in 0u64..sushi_specs.len() {
+                        if cancel.is_cancelled() || ss_conn.is_closed() { break }
+                        let _ = try { let _ = run_sushiswap_job(mut ss_conn, sushi_specs[i], cfg.sushiswap_base_url)? } catch {
+                            e => {
+                                let red = pkg_types.redact_secrets(e.format(), ss_env)
+                                std.sys.Stdio.eprintln("Price sync job ${sushi_specs[i].chain_id}:ss1 failed: ${red}")
+                            }
+                        }
+                    }
+                    if !ss_conn.is_closed() {
+                        let prev = std.mem.replace<Option<pg.Conn>>(mut ss_slot, .Some(move ss_conn))
+                        close_opt_pg_conn(move prev)
+                    } else {
+                        pg.Conn.close(move ss_conn)
+                    }
+                }
+                let wait_ms = delay_until_next(started, now_epoch_ms(), cfg.default_interval_ms)
+                if wait_cancel_or_ms(cancel, wait_ms) { break }
+            }
+            close_opt_pg_conn(move ss_slot)
+        }
+
+        // Independent Ekubo Quoter pool: 4 bounded worker fibers sharing the thread-safe LaunchSpacer
+        // and a dynamic per-chain queue so one slow chain never starves the other 12 chains!
+        let qp_w0 = fork {
+            let qh = std.sync.Shared.share<std.sync.Mutex<QuoterQueueState>>(qp_queue)
+            let sh = spacer.clone_handle()
+            run_quoter_worker(0u64, qs0, move qh, qp_url0, cfg.default_interval_ms, move sh, qp_pg0, qp_env0, cancel)
+        }
+        let qp_w1 = fork {
+            let qh = std.sync.Shared.share<std.sync.Mutex<QuoterQueueState>>(qp_queue)
+            let sh = spacer.clone_handle()
+            run_quoter_worker(1u64, qs1, move qh, qp_url1, cfg.default_interval_ms, move sh, qp_pg1, qp_env1, cancel)
+        }
+        let qp_w2 = fork {
+            let qh = std.sync.Shared.share<std.sync.Mutex<QuoterQueueState>>(qp_queue)
+            let sh = spacer.clone_handle()
+            run_quoter_worker(2u64, qs2, move qh, qp_url2, cfg.default_interval_ms, move sh, qp_pg2, qp_env2, cancel)
+        }
+        let qp_w3 = fork {
+            let qh = std.sync.Shared.share<std.sync.Mutex<QuoterQueueState>>(qp_queue)
+            let sh = spacer.clone_handle()
+            run_quoter_worker(3u64, qs3, move qh, qp_url3, cfg.default_interval_ms, move sh, qp_pg3, qp_env3, cancel)
+        }
+
+        // Independent CoinGecko loop (`cgn` 900s + per-chain `cg1` 3900s) with persistent per-chain
+        // `CoinGeckoTokenState` across all cycles (`EKU-340` credit budget protection) and automatic DB reconnection.
+        let cg_task = fork {
+            if cfg.coingecko_api_key is .Some(key) {
+                if cfg.coingecko_interval_ms > 0i64 || cfg.coingecko_native_interval_ms > 0i64 {
+                    let cg_specs = default_coingecko_token_specs(cfg.coingecko_interval_ms)
+                    let cg_states: Vec<CoinGeckoTokenState> = Vec.with_capacity(cg_specs.len())
+                    let next_cg1_ms_by_chain: Vec<i64> = Vec.with_capacity(cg_specs.len())
+                    for _ in 0u64..cg_specs.len() {
+                        cg_states.push(CoinGeckoTokenState.new())
+                        next_cg1_ms_by_chain.push(CATALOG_REFRESH_DISABLED_MS)
+                    }
+                    let cg_slot: Option<pg.Conn> = .None
+                    let schedule_seeded = false
+                    let next_cgn_ms: i64 = CATALOG_REFRESH_DISABLED_MS
+
+                    while !cancel.is_cancelled() {
+                        ensure_price_pg_conn(mut cg_slot, cg_pg, cg_env, "price-sync-coingecko")
+                        let taken = std.mem.replace<Option<pg.Conn>>(mut cg_slot, .None)
+                        match move taken {
+                            .None => {
+                                if wait_cancel_or_ms(cancel, 5_000i64) { break }
+                            }
+                            .Some(cg_in) => {
+                                let cg_conn = move cg_in
+                                if !schedule_seeded {
+                                    next_cgn_ms = if cfg.coingecko_native_interval_ms > 0i64 {
+                                        let mappings = default_coingecko_native_mappings()
+                                        let cids: Vec<i64> = []
+                                        for i in 0u64..mappings.len() {
+                                            for j in 0u64..mappings[i].chain_ids.len() { cids.push(mappings[i].chain_ids[j]) }
+                                        }
+                                        let last_opt = try { last_stored_price_at(mut cg_conn, "cgn", cids)? } catch { _e => .None }
+                                        let now = now_epoch_ms()
+                                        now + first_launch_delay_ms(last_opt, now, cfg.coingecko_native_interval_ms)
+                                    } else {
+                                        CATALOG_REFRESH_DISABLED_MS
+                                    }
+                                    if cfg.coingecko_interval_ms > 0i64 {
+                                        let now = now_epoch_ms()
+                                        for i in 0u64..cg_specs.len() {
+                                            let last_opt = try { last_stored_price_at(mut cg_conn, "cg1", [cg_specs[i].chain_id])? } catch { _e => .None }
+                                            let due = now + first_launch_delay_ms(last_opt, now, cfg.coingecko_interval_ms)
+                                            let _ = std.Vec.replace(mut next_cg1_ms_by_chain, i, due) ?? CATALOG_REFRESH_DISABLED_MS
+                                        }
+                                    }
+                                    schedule_seeded = true
+                                }
+
+                                let now_cg = now_epoch_ms()
+                                if now_cg >= next_cgn_ms && cfg.coingecko_native_interval_ms > 0i64 {
+                                    let _ = try { let _ = run_coingecko_native_job(mut cg_conn, cfg.coingecko_native_interval_ms, default_coingecko_native_mappings(), cfg.coingecko_base_url, key, quota_gate)? } catch {
+                                        e => {
+                                            let red = pkg_types.redact_secrets(e.format(), cg_env)
+                                            std.sys.Stdio.eprintln("Price sync job cgn failed: ${red}")
+                                        }
+                                    }
+                                    next_cgn_ms = now_epoch_ms() + cfg.coingecko_native_interval_ms
+                                }
+                                if cfg.coingecko_interval_ms > 0i64 {
+                                    for i in 0u64..cg_specs.len() {
+                                        if cancel.is_cancelled() || cg_conn.is_closed() { break }
+                                        if now_epoch_ms() >= next_cg1_ms_by_chain[i] {
+                                            let _ = try { let _ = run_coingecko_token_job(mut cg_conn, cg_specs[i], mut cg_states[i], cfg.coingecko_base_url, key, quota_gate)? } catch {
+                                                e => {
+                                                    let red = pkg_types.redact_secrets(e.format(), cg_env)
+                                                    std.sys.Stdio.eprintln("Price sync job ${cg_specs[i].chain_id}:cg1 failed: ${red}")
+                                                }
+                                            }
+                                            let _ = std.Vec.replace(mut next_cg1_ms_by_chain, i, now_epoch_ms() + cfg.coingecko_interval_ms) ?? CATALOG_REFRESH_DISABLED_MS
+                                        }
+                                    }
+                                }
+                                if !cg_conn.is_closed() {
+                                    let prev = std.mem.replace<Option<pg.Conn>>(mut cg_slot, .Some(move cg_conn))
+                                    close_opt_pg_conn(move prev)
+                                } else {
+                                    pg.Conn.close(move cg_conn)
+                                }
+                                let next_due = next_cgn_ms
+                                for i in 0u64..next_cg1_ms_by_chain.len() {
+                                    if next_cg1_ms_by_chain[i] < next_due {
+                                        next_due = next_cg1_ms_by_chain[i]
+                                    }
+                                }
+                                let now_after = now_epoch_ms()
+                                let sleep_ms = if next_due > now_after {
+                                    std.num.min<i64>(next_due - now_after, 60_000i64)
+                                } else {
+                                    0i64
+                                }
+                                if wait_cancel_or_ms(cancel, sleep_ms) { break }
+                            }
+                        }
+                    }
+                    close_opt_pg_conn(move cg_slot)
+                }
+            }
+        }
+
+        // Fast 60s loop: Chainlink (`cl1`), NativeMirror (`em1`), BridgeMirror (`bm1`)
+        let main_slot: Option<pg.Conn> = .None
+        let next_cl_ms: i64 = if cfg.chainlink_interval_ms > 0i64 && !cfg.chainlink_config.is_empty() {
+            now_epoch_ms()
+        } else {
+            CATALOG_REFRESH_DISABLED_MS
+        }
+        let cl_cache = ChainlinkCatalogCache.new()
+        let cl_tracker = ChainlinkRoundTracker.new()
+        let cl_verified = Map.new<str, bool>()
+
+        while !cancel.is_cancelled() {
+            let started = now_epoch_ms()
+            ensure_price_pg_conn(mut main_slot, cfg.pg_connection_string, env, "price-sync")
+            let taken = std.mem.replace<Option<pg.Conn>>(mut main_slot, .None)
+            if move taken is .Some(conn_in) {
+                let conn = move conn_in
+                if cfg.chainlink_interval_ms > 0i64 && started >= next_cl_ms && !cfg.chainlink_config.is_empty() {
+                    for i in 0u64..cfg.chainlink_config.len() {
+                        if cancel.is_cancelled() || conn.is_closed() { break }
+                        let cl_cfg = cfg.chainlink_config[i]
+                        let _ = try { let _ = run_chainlink_job(mut conn, cl_cfg, cfg.chainlink_interval_ms, cfg.chainlink_catalog_refresh_interval_ms, mut cl_cache, mut cl_tracker, mut cl_verified)? } catch {
+                            e => {
+                                let red = pkg_types.redact_secrets(e.format(), env)
+                                std.sys.Stdio.eprintln("Price sync job ${cl_cfg.chain_id}:cl1 failed: ${red}")
+                            }
+                        }
+                    }
+                    next_cl_ms = started + cfg.chainlink_interval_ms
+                }
+                if !cancel.is_cancelled() && !conn.is_closed() {
+                    let _ = try { let _ = run_native_mirror_job(mut conn, 1i64, default_native_mirror_to_chains(), cfg.default_interval_ms)? } catch {
+                        e => {
+                            let red = pkg_types.redact_secrets(e.format(), env)
+                            std.sys.Stdio.eprintln("Price sync job em1 failed: ${red}")
+                        }
+                    }
+                }
+                if !cancel.is_cancelled() && !conn.is_closed() {
+                    let _ = try { let _ = run_bridge_mirror_job(mut conn, default_bridge_mirror_chains(), cfg.default_interval_ms)? } catch {
+                        e => {
+                            let red = pkg_types.redact_secrets(e.format(), env)
+                            std.sys.Stdio.eprintln("Price sync job bm1 failed: ${red}")
+                        }
+                    }
+                }
+                if !conn.is_closed() {
+                    let prev = std.mem.replace<Option<pg.Conn>>(mut main_slot, .Some(move conn))
+                    close_opt_pg_conn(move prev)
+                } else {
+                    pg.Conn.close(move conn)
+                }
+            }
+            let wait_ms = delay_until_next(started, now_epoch_ms(), cfg.default_interval_ms)
+            if wait_cancel_or_ms(cancel, wait_ms) { break }
+        }
+        close_opt_pg_conn(move main_slot)
+
+        let _ = std.tasks.Task.join_ok<()>(move ss_task)
+        let _ = std.tasks.Task.join_ok<()>(move qp_w0)
+        let _ = std.tasks.Task.join_ok<()>(move qp_w1)
+        let _ = std.tasks.Task.join_ok<()>(move qp_w2)
+        let _ = std.tasks.Task.join_ok<()>(move qp_w3)
+        let _ = std.tasks.Task.join_ok<()>(move cg_task)
+        let _ = std.tasks.Task.join_ok<()>(move exp_task)
+        let _ = std.tasks.Task.join_ok<()>(move cg_credits_task)
+    }
+}

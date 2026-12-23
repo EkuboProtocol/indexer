@@ -1,0 +1,41 @@
+/// Built-in PostgreSQL type OID constants used by wire framing and adapters.
+namespace pg
+
+pub const UNSPECIFIED: u32 = 0u32
+pub const BOOL: u32 = 16u32
+pub const BYTEA: u32 = 17u32
+pub const CHAR: u32 = 18u32
+pub const INT8: u32 = 20u32
+pub const INT2: u32 = 21u32
+pub const INT4: u32 = 23u32
+pub const TEXT: u32 = 25u32
+pub const OID: u32 = 26u32
+pub const JSON: u32 = 114u32
+pub const FLOAT4: u32 = 700u32
+pub const FLOAT8: u32 = 701u32
+pub const BOOL_ARRAY: u32 = 1000u32
+pub const BYTEA_ARRAY: u32 = 1001u32
+pub const INT2_ARRAY: u32 = 1005u32
+pub const INT4_ARRAY: u32 = 1007u32
+pub const TEXT_ARRAY: u32 = 1009u32
+pub const VARCHAR_ARRAY: u32 = 1015u32
+pub const INT8_ARRAY: u32 = 1016u32
+pub const FLOAT4_ARRAY: u32 = 1021u32
+pub const FLOAT8_ARRAY: u32 = 1022u32
+pub const VARCHAR: u32 = 1043u32
+pub const DATE: u32 = 1082u32
+pub const TIME: u32 = 1083u32
+pub const TIMESTAMP: u32 = 1114u32
+pub const TIMESTAMPTZ: u32 = 1184u32
+pub const INTERVAL: u32 = 1186u32
+pub const NUMERIC: u32 = 1700u32
+pub const UUID: u32 = 2950u32
+pub const UUID_ARRAY: u32 = 2951u32
+pub const JSONB: u32 = 3802u32
+pub const JSONB_ARRAY: u32 = 3807u32
+pub const INT4RANGE: u32 = 3904u32
+pub const NUMRANGE: u32 = 3906u32
+pub const TSRANGE: u32 = 3908u32
+pub const TSTZRANGE: u32 = 3910u32
+pub const DATERANGE: u32 = 3912u32
+pub const INT8RANGE: u32 = 3926u32

@@ -1,0 +1,19 @@
+Package {
+    name: "ekubo_indexer"
+    version: "0.1.0"
+    entry: "ekubo_indexer.main"
+    deps: [
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "abi", source: .Path { path: "../abi" } }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "pg", source: .Path { path: "../pg" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pkg_types", source: .Path { path: "../pkg_types" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pkg_db_stream", source: .Path { path: "../pkg_db_stream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pkg_evm_core", source: .Path { path: "../pkg_evm_core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pkg_evm_addons", source: .Path { path: "../pkg_evm_addons" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pkg_starknet", source: .Path { path: "../pkg_starknet" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pkg_price_monitor", source: .Path { path: "../pkg_price_monitor" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
