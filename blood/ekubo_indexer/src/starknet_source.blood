@@ -1,0 +1,63 @@
+/// The Starknet contracts being indexed: which events to read, and what each block's events write.
+namespace ekubo_indexer
+
+pub struct StarknetIndexing {
+    pub config: pkg_starknet.StarknetEventProcessorConfig
+    pub filters: Vec<pkg_starknet.StarknetStreamFilter>
+    pub launchy_enabled: bool
+}
+
+pub fn build_starknet_indexing(env: pkg_types.EnvMap, chain_id: i64) -> StarknetIndexing fails { pkg_types.IndexerError } {
+    let config = pkg_starknet.load_starknet_processor_config(env)?
+    let launchy_enabled = chain_id == pkg_starknet.LAUNCHY_CHAIN && config.core_address == pkg_starknet.LAUNCHY_CORE
+    StarknetIndexing {
+        config,
+        filters: pkg_starknet.build_starknet_stream_filters(config, launchy_enabled),
+        launchy_enabled,
+    }
+}
+
+/// Writes everything `block` leads to, inside the block's transaction.
+pub fn write_starknet_block_events(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    rpc_url: str,
+    indexing: StarknetIndexing,
+    block: pkg_types.StreamStarknetBlock,
+) -> u64 needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let (ops, events) = pkg_starknet.process_block_events(indexing.config, block)?
+    if pkg_starknet.block_has_launchy_events(block) {
+        let launchy_ops = pkg_starknet.decode_launchy_block(mut conn, chain_id, block, rpc_url)?
+        events += launchy_ops.len()
+        for op in move launchy_ops {
+            ops.push(op)
+        }
+    }
+    for i in 0u64..ops.len() {
+        pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[i])?
+    }
+    events
+}
+
+/// Extends the proof that Launchy history is complete. Runs for empty blocks too.
+pub fn advance_launchy(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    previous: pkg_types.IndexerCursor,
+    head: pkg_types.BlockHead,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    if head.number < pkg_starknet.LAUNCHY_START {
+        return
+    }
+    if previous.order_key < pkg_starknet.LAUNCHY_START {
+        pkg_db_stream.dao_start_launchy_coverage(
+            mut conn,
+            chain_id,
+            pkg_starknet.LAUNCHY_CORE,
+            pkg_starknet.LAUNCHY_START,
+            head,
+        )?
+    } else {
+        pkg_db_stream.dao_advance_launchy_coverage(mut conn, chain_id, previous, head.number, head.hash)?
+    }
+}

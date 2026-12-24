@@ -175,34 +175,6 @@ priv fn poll_wait_once(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEve
     0u64
 }
 
-priv fn tcp_poll_readable_now(fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } fails { Error } {
-    let p: TcpPoll = open_tcp_poll(fd, std.sys.Interest.of(.Readable))?
-    defer close_tcp_poll(mut p)
-    poll_wait_once(mut p.poll, mut p.events, .Some(0u64))? > 0u64
-}
-
-/// Reads immediately available bytes from `t` without blocking. When `Net.readable` reports `0`
-/// (true for both idle sockets and peer EOF), runs a zero-timeout poll and performs a single
-/// non-blocking `recv` when readable/hangup so peer EOF and resets are surfaced immediately.
-priv fn tcp_try_read_some(t: TcpTransport, mut dst: std.bytes.Bytes, max_bytes: u64) -> TryRead needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let avail: u64 = try { std.sys.Net.readable(t.fd)? } catch {
-        err => fail Error.Io(std.text.show(err))
-    }
-    if avail > 0u64 {
-        let want: u64 = std.num.min<u64>(avail, max_bytes)
-        let n: u64 = t.read_some(mut dst, want)?
-        return if n == 0u64 { .Eof } else { .Bytes(n) }
-    }
-    if !tcp_poll_readable_now(t.fd.borrow())? {
-        return .WouldBlock
-    }
-    enter_nonblocking(t.fd)?
-    let res: Result<TryRead, Error> = try {
-        .Ok(tcp_recv_nb_exact(t.fd, mut dst, max_bytes)?)
-    } catch { err => .Err(err) }
-    leave_nonblocking(t.fd, move res)?
-}
-
 priv fn enter_nonblocking(fd: std.os.Fd) needs { std.sys.Net } fails { Error } {
     try { std.sys.Net.set_nonblocking(fd, true)? } catch { err => fail Error.Io(std.text.show(err)) }
 }
@@ -501,11 +473,6 @@ priv fn tcp_flush_interleaved_inbox(
     leave_nonblocking(t.fd, move res)?
 }
 
-priv fn tcp_flush_interleaved(t: TcpTransport, data: [u8], mut rx: std.bytes.Bytes, max_rx_bytes: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let dummy: AsyncInbox = new_dummy_async_inbox()
-    tcp_flush_interleaved_inbox(t, data, mut rx, max_rx_bytes, false, mut dummy, 0u64)?
-}
-
 priv struct TlsTransport {
     priv stream: tls.io.Stream,
     priv poll: std.sys.Poller,
@@ -744,24 +711,7 @@ priv fn tls_close(move t: TlsTransport, failed: bool) needs { std.sys.Net, std.s
     }
 }
 
-priv fn transport_write_all(mut tr: Transport, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    if data.len() == 0u64 { return }
-    let cur: Transport = move tr
-    match cur {
-        .Plain(tcp) => {
-            let res: Result<(), Error> = try { tcp.write_all(data)?; .Ok(()) } catch { err => .Err(err) }
-            tr = .Plain(tcp)
-            if res is .Err(err) { fail err }
-        }
-        .Tls(tls_t) => {
-            let res: Result<(), Error> = try { tls_write_all(mut tls_t, data)?; .Ok(()) } catch { err => .Err(err) }
-            tr = .Tls(tls_t)
-            if res is .Err(err) { fail err }
-        }
-    }
-}
-
-priv fn transport_try_write_terminate(mut tr: Transport, data: [u8]) needs { std.sys.Net, std.sys.Poll } {
+priv fn transport_try_write_terminate(mut tr: Transport, data: [u8]) needs { std.sys.Net } {
     if data.len() == 0u64 { return }
     let cur: Transport = move tr
     match cur {
@@ -895,35 +845,6 @@ priv fn transport_read_some_timeout_ms(
             let res: Result<u64, Error> = try { .Ok(tls_read_some_timeout_ms(mut tls_t, mut dst, timeout_ms)?) } catch { err => .Err(err) }
             tr = .Tls(tls_t)
             match res { .Ok(n) => n, .Err(err) => fail err }
-        }
-    }
-}
-
-priv fn transport_read_some(mut tr: Transport, mut dst: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    transport_read_some_timeout_ms(mut tr, mut dst, max_bytes, 0u64)?
-}
-
-priv fn transport_wait_readable_ms(mut tr: Transport, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
-    if timeout_ms == 0u64 { return false }
-    let deadline_ns: u64 = compute_deadline_ns(timeout_ms)
-    let cur: Transport = move tr
-    match cur {
-        .Plain(tcp) => {
-            let res: Result<bool, Error> = try {
-                let p: TcpPoll = open_tcp_poll(tcp.fd.borrow(), std.sys.Interest.of(.Readable))?
-                defer close_tcp_poll(mut p)
-                .Ok(poll_wait_deadline(tcp.fd.borrow(), mut p.poll, mut p.events, std.sys.Interest.of(.Readable), deadline_ns)?)
-            } catch { err => .Err(err) }
-            tr = .Plain(tcp)
-            match res { .Ok(v) => v, .Err(err) => fail err }
-        }
-        .Tls(tls_t) => {
-            let want: std.sys.Interest = tls_read_want(tls_t)
-            let res: Result<bool, Error> = try {
-                .Ok(poll_wait_deadline(tls_t.stream.borrow_fd(), mut tls_t.poll, mut tls_t.events, want, deadline_ns)?)
-            } catch { err => .Err(err) }
-            tr = .Tls(tls_t)
-            match res { .Ok(v) => v, .Err(err) => fail err }
         }
     }
 }
@@ -1097,22 +1018,6 @@ priv fn transport_read_some_deadline(
     }
 }
 
-priv fn transport_try_read_some(mut tr: Transport, mut dst: std.bytes.Bytes, max_bytes: u64) -> TryRead needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let cur: Transport = move tr
-    match cur {
-        .Plain(tcp) => {
-            let res: Result<TryRead, Error> = try { .Ok(tcp_try_read_some(tcp, mut dst, max_bytes)?) } catch { err => .Err(err) }
-            tr = .Plain(tcp)
-            match res { .Ok(r) => r, .Err(err) => fail err }
-        }
-        .Tls(tls_t) => {
-            let res: Result<TryRead, Error> = try { .Ok(tls_try_read_some(mut tls_t, mut dst)?) } catch { err => .Err(err) }
-            tr = .Tls(tls_t)
-            match res { .Ok(r) => r, .Err(err) => fail err }
-        }
-    }
-}
-
 priv fn transport_close(move tr: Transport, failed: bool) needs { std.sys.Net, std.sys.Poll } {
     match move tr {
         .Plain(tcp) => tcp.close(),
@@ -1128,15 +1033,6 @@ priv fn parse_ipv4(s: str) -> Option<u32> {
 }
 
 priv fn has_colon(s: str) -> bool { std.text.find_byte_in(s, 0u64, s.len(), ':') < s.len() }
-
-/// Dials `host:port` over IPv4 TCP (resolving hostnames through `std.sys.Dns`), sharing a single
-/// monotonic `timeout_ms` deadline across all resolved addresses (`0` = no timeout).
-/// IPv6 literals and IPv6-only DNS answers fail with `Error.Unsupported` because
-/// `dial_tcp` currently connects to IPv4 addresses only.
-pub fn dial_tcp(host: str, port: u16, timeout_ms: u64) -> TcpTransport needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
-    let deadline_ns: u64 = compute_deadline_ns(timeout_ms)
-    dial_tcp_deadline(host, port, deadline_ns)?
-}
 
 priv fn remaining_timespec(deadline_ns: u64) -> Option<std.os.Timespec> needs { std.sys.Clock } fails { Error } {
     match remaining_timeout_ms(deadline_ns) {

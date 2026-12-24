@@ -239,18 +239,6 @@ test "quota report assesses healthy, low, exhausted, and pace verdicts" {
     assert o1 && t1 && !t2 && !o2 && o3 && t3 && r1 && o4
 }
 
-test "quota log rules detect exhaustion, recovery, and stale suppression" {
-    let logs = "svc 2026-12-10T10:00:00Z COINGECKO_QUOTA_EXHAUSTED monthly credit limit reached\nsvc 2026-12-10T11:00:00Z COINGECKO_CREDITS_CHECK_FAILED 429: {\"error_code\":10006}\nsvc 2026-12-10T12:00:00Z COINGECKO_CREDITS_CHECK_FAILED 429: {\"error_code\":10006}"
-    let parsed = parse_quota_log_lines(logs)
-    assert parsed.len() == 3u64
-    let (findings, st) = evaluate_quota_log_rules(parsed, QuotaMonitorState {}, utc_ms(2026i64, 12i64, 10i64, 12i64, 5i64, 0i64), 5.0, 9_000_000i64)
-    assert findings.len() == 1u64
-    assert findings[0u64].kind == "quota_exhausted"
-    // Re-evaluating same trip does not duplicate alert
-    let (findings2, _st2) = evaluate_quota_log_rules(parsed, st, utc_ms(2026i64, 12i64, 10i64, 12i64, 10i64, 0i64), 5.0, 9_000_000i64)
-    assert findings2.is_empty()
-}
-
 // ---------------------------------------------------------------------------
 // SushiSwap tests
 // ---------------------------------------------------------------------------

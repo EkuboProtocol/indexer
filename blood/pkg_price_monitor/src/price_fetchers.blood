@@ -49,8 +49,6 @@ pub fn pow10_u256(exp: u32) -> uint.U256 {
 // ---------------------------------------------------------------------------
 
 pub const MULTICALL3_AGGREGATE3_SELECTOR: [u8; 4] = [0x82u8, 0xadu8, 0x56u8, 0xcbu8]
-pub const CHAINLINK_DECIMALS_SELECTOR: [u8; 4] = [0x31u8, 0x3cu8, 0xe5u8, 0x67u8]
-pub const CHAINLINK_LATEST_ROUND_DATA_SELECTOR: [u8; 4] = [0xfeu8, 0xafu8, 0x96u8, 0x8cu8]
 
 priv fn push_u64_be_word(mut out: std.bytes.Bytes, v: u64) {
     for _i in 0u64..24u64 { out.push_byte(0u8) }
@@ -686,7 +684,7 @@ pub fn ChainlinkCatalogCache.get_or_fetch(
     }
 }
 
-priv fn rpc_call_json_result(rpc_url: str, method: str, params_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+priv fn rpc_call_json_result(rpc_url: str, method: str, params_json: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
     let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params_json}}"
     let body = post_json_text("cl1", "rpc ${method}", rpc_url, payload, PRICE_HTTP_TIMEOUT_MS)?
     let cur = std.json.Cursor.new(body)
@@ -712,7 +710,7 @@ pub fn fetch_chainlink_token_prices_via_rpc(
     chain_id: i64,
     config: ChainlinkChainConfig,
     mut verified_cache: Map<str, bool>,
-) -> (Vec<(abi.Address20, ChainlinkPriceObservation)>, Map<str, bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> (Vec<(abi.Address20, ChainlinkPriceObservation)>, Map<str, bool>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     if config.feeds.is_empty() {
         return ([], verified_cache.clone())
     }
@@ -874,7 +872,7 @@ pub fn run_chainlink_job(
     mut catalog_cache: ChainlinkCatalogCache,
     mut round_tracker: ChainlinkRoundTracker,
     mut verified_cache: Map<str, bool>,
-) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     let feeds_by_tok = Map.new<str, ChainlinkFeedConfig>()
     let feed_keys: Vec<str> = []
     for i in 0u64..cfg.feeds.len() {
@@ -1899,27 +1897,27 @@ pub fn default_coingecko_token_specs(interval_ms: i64) -> Vec<CoinGeckoTokenJobS
 pub fn create_price_sync_job_metas(cfg: PriceSyncConfig) -> Vec<PriceSyncJobMeta> {
     let out: Vec<PriceSyncJobMeta> = []
     for i in 0u64..cfg.chainlink_config.len() {
-        out.push(PriceSyncJobMeta { chain_ids: [cfg.chainlink_config[i].chain_id], source: "cl1", interval_ms: cfg.chainlink_interval_ms, resume_from_last_run: false })
+        out.push(PriceSyncJobMeta { chain_ids: [cfg.chainlink_config[i].chain_id], source: "cl1", interval_ms: cfg.chainlink_interval_ms })
     }
     let cg_native_chains: Vec<i64> = []
     let mappings = default_coingecko_native_mappings()
     for i in 0u64..mappings.len() {
         for j in 0u64..mappings[i].chain_ids.len() { cg_native_chains.push(mappings[i].chain_ids[j]) }
     }
-    out.push(PriceSyncJobMeta { chain_ids: move cg_native_chains, source: "cgn", interval_ms: cfg.coingecko_native_interval_ms, resume_from_last_run: true })
-    out.push(PriceSyncJobMeta { chain_ids: default_native_mirror_to_chains(), source: "em1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
-    out.push(PriceSyncJobMeta { chain_ids: default_bridge_mirror_chains(), source: "bm1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+    out.push(PriceSyncJobMeta { chain_ids: move cg_native_chains, source: "cgn", interval_ms: cfg.coingecko_native_interval_ms })
+    out.push(PriceSyncJobMeta { chain_ids: default_native_mirror_to_chains(), source: "em1", interval_ms: cfg.default_interval_ms })
+    out.push(PriceSyncJobMeta { chain_ids: default_bridge_mirror_chains(), source: "bm1", interval_ms: cfg.default_interval_ms })
     let sushi = default_sushiswap_specs(cfg.default_interval_ms)
     for i in 0u64..sushi.len() {
-        out.push(PriceSyncJobMeta { chain_ids: [sushi[i].chain_id], source: "ss1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+        out.push(PriceSyncJobMeta { chain_ids: [sushi[i].chain_id], source: "ss1", interval_ms: cfg.default_interval_ms })
     }
     let quoters = default_quoter_specs(cfg.default_interval_ms)
     for i in 0u64..quoters.len() {
-        out.push(PriceSyncJobMeta { chain_ids: [quoters[i].chain_id], source: "qp1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+        out.push(PriceSyncJobMeta { chain_ids: [quoters[i].chain_id], source: "qp1", interval_ms: cfg.default_interval_ms })
     }
     let cg_toks = default_coingecko_token_specs(cfg.coingecko_interval_ms)
     for i in 0u64..cg_toks.len() {
-        out.push(PriceSyncJobMeta { chain_ids: [cg_toks[i].chain_id], source: "cg1", interval_ms: cfg.coingecko_interval_ms, resume_from_last_run: true })
+        out.push(PriceSyncJobMeta { chain_ids: [cg_toks[i].chain_id], source: "cg1", interval_ms: cfg.coingecko_interval_ms })
     }
     out
 }
@@ -1948,7 +1946,7 @@ pub fn redact_price_sync_text(text: str, cl_urls: [str], env: pkg_types.EnvMap) 
 /// + optional CoinGecko credits check. Absorbs per-job failures with logged errors.
 pub fn run_price_sync_once(
     env: pkg_types.EnvMap,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     let cfg = load_price_sync_config(env)?
     let cl_urls = collect_chainlink_rpc_urls(cfg)
     let metas = create_price_sync_job_metas(cfg)
@@ -1963,7 +1961,7 @@ pub fn run_price_sync_once(
 
     let spacer = LaunchSpacer.new(cfg.quoter_min_time_ms)
     defer spacer.release()
-    let reporter = QuotaReporter.new(cfg.monitor_report_url.clone(), cfg.monitor_report_token.clone())
+    let reporter = QuotaReporter.new(cfg.monitor_report_url, cfg.monitor_report_token)
     defer reporter.release()
     let rep_for_gate = reporter.clone_handle()
     let opt_rep: Option<QuotaReporter> = .Some(move rep_for_gate)
@@ -2238,14 +2236,14 @@ priv fn run_quoter_worker(
     std.sync.Shared.release_mutex<QuoterQueueState>(move queue)
 }
 
-/// Runs the long-lived price-sync daemon respecting `resume_from_last_run`,
+/// Runs the long-lived price-sync daemon, with CoinGecko jobs resuming from their last stored price,
 /// per-job isolation, `LaunchSpacer` rate limiting, 1s expiration refresh,
 /// hourly CoinGecko credits check, and automatic per-loop PostgreSQL reconnection.
 /// Uses `cancel.wait_timeout` for zero idle CPU.
 pub fn run_price_sync_daemon(
     env: pkg_types.EnvMap,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { PriceSyncError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { PriceSyncError } {
     let cfg = load_price_sync_config(env)?
     let cl_urls = collect_chainlink_rpc_urls(cfg)
     let metas = create_price_sync_job_metas(cfg)
@@ -2253,7 +2251,7 @@ pub fn run_price_sync_daemon(
 
     let spacer = LaunchSpacer.new(cfg.quoter_min_time_ms)
     defer spacer.release()
-    let reporter = QuotaReporter.new(cfg.monitor_report_url.clone(), cfg.monitor_report_token.clone())
+    let reporter = QuotaReporter.new(cfg.monitor_report_url, cfg.monitor_report_token)
     defer reporter.release()
     let rep_for_gate = reporter.clone_handle()
     let opt_rep: Option<QuotaReporter> = .Some(move rep_for_gate)

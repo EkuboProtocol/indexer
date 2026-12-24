@@ -311,38 +311,6 @@ priv fn push_bind_value(val: Option<[u8]>, mut out: Vec<u8>) {
     }
 }
 
-/// Encodes an extended-protocol `Bind` (`'B'`), writing `-1` (`0xffffffff`) for `None` parameters.
-pub fn encode_bind(
-    portal: str,
-    stmt_name: str,
-    param_formats: [u16],
-    params: [Option<[u8]>],
-    result_formats: [u16],
-    mut out: Vec<u8>,
-) fails { Error } {
-    let n_pf: u16 = checked_count_i16(param_formats.len(), "parameter format")?
-    let n_p: u16 = checked_count_i16(params.len(), "parameter")?
-    let n_rf: u16 = checked_count_i16(result_formats.len(), "result format")?
-    let body_len: u64 = bind_prefix_len(portal, stmt_name, n_pf)?
-    for i in 0u64..params.len() {
-        let vlen: Option<u64> = match params[i] { .None => .None, .Some(val) => .Some(val.len()) }
-        body_len = check_bind_value_len(body_len, vlen)?
-    }
-    let total: u32 = checked_frame_len(check_add_len(body_len, 2u64 + n_rf.to_u64() * 2u64)?)?
-    push_bind_header(total, portal, stmt_name, n_pf, mut out)
-    for i in 0u64..param_formats.len() {
-        out.push_u16_be(param_formats[i])
-    }
-    out.push_u16_be(n_p)
-    for i in 0u64..params.len() {
-        push_bind_value(params[i], mut out)
-    }
-    out.push_u16_be(n_rf)
-    for i in 0u64..result_formats.len() {
-        out.push_u16_be(result_formats[i])
-    }
-}
-
 /// Encodes `Bind` (`'B'`) directly from `[Param]` without copying parameter payloads first.
 pub fn encode_bind_params(
     portal: str,
@@ -414,37 +382,6 @@ pub fn encode_close(kind: u8, name: str, mut out: Vec<u8>) fails { Error } {
 /// Encodes `Sync` (`'S'`).
 pub fn encode_sync(mut out: Vec<u8>) {
     out.push_byte('S')
-    out.push_u32_be(4u32)
-}
-
-/// Encodes `Flush` (`'H'`).
-pub fn encode_flush(mut out: Vec<u8>) {
-    out.push_byte('H')
-    out.push_u32_be(4u32)
-}
-
-/// Encodes `CopyData` (`'d'`).
-pub fn encode_copy_data(data: [u8], mut out: Vec<u8>) fails { Error } {
-    push_frame_header('d', data.len(), mut out)?
-    out.push_bytes(data)
-}
-
-/// Encodes `CopyDone` (`'c'`).
-pub fn encode_copy_done(mut out: Vec<u8>) {
-    out.push_byte('c')
-    out.push_u32_be(4u32)
-}
-
-/// Encodes `CopyFail` (`'f'`).
-pub fn encode_copy_fail(msg: str, mut out: Vec<u8>) fails { Error } {
-    let body_len: u64 = check_cstr_len(0u64, msg, "CopyFail message")?
-    push_frame_header('f', body_len, mut out)?
-    push_cstr(mut out, msg)
-}
-
-/// Encodes `Terminate` (`'X'`).
-pub fn encode_terminate(mut out: Vec<u8>) {
-    out.push_byte('X')
     out.push_u32_be(4u32)
 }
 

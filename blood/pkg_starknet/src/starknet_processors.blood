@@ -1,6 +1,6 @@
 /// All 29 Starknet event processors in exact `createEventProcessors` array order
-/// (`filter id = 1..29`), including stateful `pending_position_fees_collected` +
-/// `SavedBalance` (`PROTOCOL_FEES_SALT`) withholding correlation within `(block_number, transaction_index)`.
+/// (`filter id = 1..29`), including which `SavedBalance` events are fees that Positions withheld from
+/// a collection earlier in the same transaction.
 namespace pkg_starknet
 
 pub const ORDINARY_PROCESSOR_COUNT: u32 = 29u32
@@ -36,7 +36,6 @@ pub const SEL_SPLINE_LIQUIDITY_UPDATED: uint.U256 = uint.U256.from_limbs([0x5080
 @derive(Eq, Show)
 pub struct StarknetStreamFilter {
     pub id: u32
-    pub from_block: Option<i64> = .None
     pub from_address: Option<uint.U256> = .None
     pub keys: Vec<uint.U256>
 }
@@ -44,7 +43,6 @@ pub struct StarknetStreamFilter {
 pub fn StarknetStreamFilter.with_address_and_key(id: u32, addr: uint.U256, key: uint.U256) -> StarknetStreamFilter {
     StarknetStreamFilter {
         id,
-        from_block: .None,
         from_address: .Some(addr),
         keys: [key],
     }
@@ -53,7 +51,6 @@ pub fn StarknetStreamFilter.with_address_and_key(id: u32, addr: uint.U256, key: 
 pub fn StarknetStreamFilter.with_key_only(id: u32, key: uint.U256) -> StarknetStreamFilter {
     StarknetStreamFilter {
         id,
-        from_block: .None,
         from_address: .None,
         keys: [key],
     }
@@ -135,44 +132,14 @@ pub fn build_ordinary_filters(cfg: StarknetEventProcessorConfig) -> Vec<Starknet
     ]
 }
 
-@derive(Copy, Eq, Show)
-pub struct PendingPositionFeesCollected {
-    pub block_number: i64
-    pub transaction_index: i32
-    pub transaction_hash: uint.U256
-    pub event: PositionFeesCollectedEvent
+/// True for a non-zero amount no greater than what was collected.
+priv fn is_part_of(amount: uint.U256, collected: abi.I256) -> bool {
+    !amount.is_zero() && !abi.I256.unsigned_abs(collected).lt(amount)
 }
 
-@derive(Copy, Eq, Show)
-pub struct StarknetEventProcessorState {
-    pub config: StarknetEventProcessorConfig
-    pub pending_position_fees_collected: Option<PendingPositionFeesCollected> = .None
-}
-
-pub fn StarknetEventProcessorState.new(config: StarknetEventProcessorConfig) -> StarknetEventProcessorState {
-    StarknetEventProcessorState {
-        config,
-        pending_position_fees_collected: .None,
-    }
-}
-
-priv fn is_protocol_fee_withholding(
-    pending_opt: Option<PendingPositionFeesCollected>,
-    parsed: SavedBalanceEvent,
-    key: pkg_types.EventKey,
-    positions_address: uint.U256,
-) -> Option<PendingPositionFeesCollected> {
-    let .Some(pending) = pending_opt else { return .None }
-    if pending.block_number == key.block_number &&
-       pending.transaction_index == key.transaction_index &&
-       pending.transaction_hash == key.transaction_hash &&
-       parsed.key.owner == positions_address &&
-       parsed.key.owner == pending.event.position_key.owner &&
-       parsed.key.salt == PROTOCOL_FEES_SALT {
-        .Some(pending)
-    } else {
-        .None
-    }
+/// Core collects the fees of a position without checking its bounds, which can be any `i129`.
+priv fn bounds_can_exist(b: Bounds) -> bool {
+    (try { bounds_to_descriptor(b)? }) is .Ok(_)
 }
 
 priv fn bounds_to_descriptor(b: Bounds) -> pkg_types.BoundsDescriptor fails { pkg_types.IndexerError } {
@@ -182,24 +149,16 @@ priv fn bounds_to_descriptor(b: Bounds) -> pkg_types.BoundsDescriptor fails { pk
     }
 }
 
-priv fn twamm_order_key_insert(ok: TwammOrderKey) -> pkg_types.TwammOrderKeyInsert fails { pkg_types.IndexerError } {
-    pkg_types.TwammOrderKeyInsert {
-        sell_token: ok.sell_token,
-        buy_token: ok.buy_token,
-        fee: ok.fee,
-        start_time_sec: u256_to_u64(ok.start_time, "order_key.start_time")?,
-        end_time_sec: u256_to_u64(ok.end_time, "order_key.end_time")?,
-    }
-}
-
 priv fn ordered_pair(a: uint.U256, b: uint.U256) -> (uint.U256, uint.U256) {
     if a.lt(b) { (a, b) } else { (b, a) }
 }
 
-/// Processes a single matched `(filter_id, data)` pair, updating stateful correlation
-/// and returning any emitted `pkg_types.DaoOp` records. Filter IDs `> 29` (Launchy) are no-ops.
+/// Processes a single matched `(filter_id, data)` pair and returns any emitted `pkg_types.DaoOp`
+/// records. `collections` holds the transaction's collections by Positions whose withheld fees are
+/// still to come, the latest last: an extension can start another collection during one. Filter IDs `> 29` (Launchy) are no-ops.
 pub fn process_starknet_event(
-    mut state: StarknetEventProcessorState,
+    config: StarknetEventProcessorConfig,
+    mut collections: Vec<PositionFeesCollectedEvent>,
     key: pkg_types.EventKey,
     matching_filter_id: u32,
     data: [uint.U256],
@@ -249,6 +208,9 @@ pub fn process_starknet_event(
         }
         4u32 => {
             let (parsed, _nxt) = parse_position_fees_collected_event(data, 0u64)?
+            if parsed.delta.amount0.is_zero() && parsed.delta.amount1.is_zero() && !bounds_can_exist(parsed.position_key.bounds) {
+                return []
+            }
             ops.push(pkg_types.DaoOp.PositionFeesCollected {
                 key,
                 data: pkg_types.PositionFeesCollectedInsert {
@@ -262,12 +224,9 @@ pub fn process_starknet_event(
                     amount1: parsed.delta.amount1.wrapping_neg(),
                 },
             })
-            state.pending_position_fees_collected = .Some(PendingPositionFeesCollected {
-                block_number: key.block_number,
-                transaction_index: key.transaction_index,
-                transaction_hash: key.transaction_hash,
-                event: parsed,
-            })
+            if parsed.position_key.owner == config.positions_address && !(parsed.delta.amount0.is_zero() && parsed.delta.amount1.is_zero()) {
+                collections.push(parsed)
+            }
         }
         5u32 => {
             let (parsed, _nxt) = parse_swapped_event(data, 0u64)?
@@ -334,30 +293,40 @@ pub fn process_starknet_event(
         }
         9u32 => {
             let (parsed, _nxt) = parse_saved_balance_event(data, 0u64)?
-            if is_protocol_fee_withholding(
-                state.pending_position_fees_collected,
-                parsed,
-                key,
-                state.config.positions_address,
-            ) is .Some(pending) {
-                let is_token0 = parsed.key.token == pending.event.pool_key.token0
-                let is_token1 = parsed.key.token == pending.event.pool_key.token1
-                if is_token0 || is_token1 {
-                    let amt0 = if is_token0 { abi.I256.from_twos(parsed.amount) } else { abi.I256.ZERO }
-                    let amt1 = if is_token1 { abi.I256.from_twos(parsed.amount) } else { abi.I256.ZERO }
-                    ops.push(pkg_types.DaoOp.PositionFeesWithheld {
-                        key,
-                        data: pkg_types.PositionFeesWithheldInsert {
-                            pool_id: compute_key_hash(pending.event.pool_key),
-                            locker: pending.event.position_key.owner,
-                            salt: pending.event.position_key.salt,
-                            bounds: bounds_to_descriptor(pending.event.position_key.bounds)?,
-                            amount0: amt0,
-                            amount1: amt1,
-                        },
-                    })
-                }
+            let last = collections.len()
+            if last == 0u64 || parsed.key.owner != config.positions_address || parsed.key.salt != PROTOCOL_FEES_SALT {
+                return ops
             }
+            // Positions saves its share of each collected token right after a collection, so a save
+            // belongs to the latest collection with a share still to come. Anyone else may save to
+            // the same key later in the transaction, so the first save uses up what was collected.
+            let from = collections[last - 1u64]
+            let rest = from
+            let amount = abi.I256.from_twos(parsed.amount)
+            let (amount0, amount1) = if parsed.key.token == from.pool_key.token0 && is_part_of(parsed.amount, from.delta.amount0) {
+                rest.delta.amount0 = abi.I256.ZERO
+                (amount, abi.I256.ZERO)
+            } else if parsed.key.token == from.pool_key.token1 && is_part_of(parsed.amount, from.delta.amount1) {
+                rest.delta.amount1 = abi.I256.ZERO
+                (abi.I256.ZERO, amount)
+            } else {
+                return ops
+            }
+            let _ = collections.pop() ?? from
+            if !(rest.delta.amount0.is_zero() && rest.delta.amount1.is_zero()) {
+                collections.push(rest)
+            }
+            ops.push(pkg_types.DaoOp.PositionFeesWithheld {
+                key,
+                data: pkg_types.PositionFeesWithheldInsert {
+                    pool_id: compute_key_hash(from.pool_key),
+                    locker: from.position_key.owner,
+                    salt: from.position_key.salt,
+                    bounds: bounds_to_descriptor(from.position_key.bounds)?,
+                    amount0,
+                    amount1,
+                },
+            })
         }
         10u32 => {
             let (parsed, _nxt) = parse_fees_accumulated_event(data, 0u64)?
@@ -409,9 +378,10 @@ pub fn process_starknet_event(
             ops.push(pkg_types.DaoOp.TwammOrderUpdated {
                 key,
                 data: pkg_types.TwammOrderUpdatedInsert {
-                    core_address: state.config.core_address,
+                    core_address: config.core_address,
                     pool_id,
-                    order_key: twamm_order_key_insert(parsed.order_key)?,
+                    start_time_sec: u256_to_u64(parsed.order_key.start_time, "order_key.start_time")?,
+                    end_time_sec: u256_to_u64(parsed.order_key.end_time, "order_key.end_time")?,
                     sale_rate_delta: parsed.sale_rate_delta,
                     owner: parsed.owner,
                     salt: parsed.salt,
@@ -432,9 +402,10 @@ pub fn process_starknet_event(
             ops.push(pkg_types.DaoOp.TwammOrderProceedsWithdrawn {
                 key,
                 data: pkg_types.TwammOrderProceedsWithdrawnInsert {
-                    core_address: state.config.core_address,
+                    core_address: config.core_address,
                     pool_id,
-                    order_key: twamm_order_key_insert(parsed.order_key)?,
+                    start_time_sec: u256_to_u64(parsed.order_key.start_time, "order_key.start_time")?,
+                    end_time_sec: u256_to_u64(parsed.order_key.end_time, "order_key.end_time")?,
                     amount: parsed.amount,
                     owner: parsed.owner,
                     salt: parsed.salt,
@@ -454,7 +425,7 @@ pub fn process_starknet_event(
             ops.push(pkg_types.DaoOp.TwammVirtualOrdersExecuted {
                 key,
                 data: pkg_types.TwammVirtualOrdersExecutedInsert {
-                    core_address: state.config.core_address,
+                    core_address: config.core_address,
                     pool_id,
                     sale_rate_token0: parsed.token0_sale_rate,
                     sale_rate_token1: parsed.token1_sale_rate,
@@ -655,24 +626,21 @@ pub fn process_starknet_event(
 /// Processes all ordinary events in a `StreamStarknetBlock` in intra-block order,
 /// returning `(dao_ops, events_processed_including_launchy_filter_hits)`.
 pub fn process_block_events(
-    mut state: StarknetEventProcessorState,
+    config: StarknetEventProcessorConfig,
     block: pkg_types.StreamStarknetBlock,
 ) -> (Vec<pkg_types.DaoOp>, u64) fails { pkg_types.IndexerError } {
-    // Always reset pending intra-tx correlation at block start so a reorg or subsequent
-    // block reusing `(block_number, transaction_index)` can never correlate with orphaned state.
-    state.pending_position_fees_collected = .None
     let ops: Vec<pkg_types.DaoOp> = []
     let events_processed: u64 = 0u64
-    let block_number = block.header.number
-    let active_tx_index: i32 = -1i32
+    let transaction = -1i32
+    let collections: Vec<PositionFeesCollectedEvent> = []
     for i in 0u64..block.logs.len() {
-        let ev = block.logs[i].clone()
-        if ev.transaction_index != active_tx_index {
-            state.pending_position_fees_collected = .None
-            active_tx_index = ev.transaction_index
+        let ev = block.logs[i]
+        if ev.transaction_index != transaction {
+            transaction = ev.transaction_index
+            collections = []
         }
         let key = pkg_types.EventKey {
-            block_number,
+            block_number: block.header.number,
             transaction_index: ev.transaction_index,
             event_index: ev.event_index,
             emitter: ev.address,
@@ -682,13 +650,11 @@ pub fn process_block_events(
             let fid = ev.filter_ids[j]
             events_processed += 1u64
             if fid <= ORDINARY_PROCESSOR_COUNT {
-                let emitted = process_starknet_event(mut state, key, fid, ev.data)?
-                for k in 0u64..emitted.len() {
-                    ops.push(emitted[k].clone())
+                for op in move process_starknet_event(config, mut collections, key, fid, ev.data)? {
+                    ops.push(op)
                 }
             }
         }
     }
-    state.pending_position_fees_collected = .None
     (ops, events_processed)
 }

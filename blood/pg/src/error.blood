@@ -16,27 +16,6 @@ pub struct ServerError {
     pub constraint: str = "",
 }
 
-/// True when the SQLSTATE is `23505` (`unique_violation`).
-pub fn ServerError.is_unique(e: ServerError) -> bool { e.code == "23505" }
-
-/// True when the SQLSTATE is `23503` (`foreign_key_violation`).
-pub fn ServerError.is_foreign_key(e: ServerError) -> bool { e.code == "23503" }
-
-/// True when the SQLSTATE is `23502` (`not_null_violation`).
-pub fn ServerError.is_not_null(e: ServerError) -> bool { e.code == "23502" }
-
-/// True when the SQLSTATE is `23514` (`check_violation`).
-pub fn ServerError.is_check(e: ServerError) -> bool { e.code == "23514" }
-
-/// True when the SQLSTATE is `40001` (`serialization_failure`).
-pub fn ServerError.is_serialization_failure(e: ServerError) -> bool { e.code == "40001" }
-
-/// True when the SQLSTATE is `40P01` (`deadlock_detected`).
-pub fn ServerError.is_deadlock(e: ServerError) -> bool { e.code == "40P01" }
-
-/// True when the SQLSTATE is `28P01` (`invalid_password`).
-pub fn ServerError.is_invalid_password(e: ServerError) -> bool { e.code == "28P01" }
-
 /// Uniform error type returned by `pkg/pg` operations.
 @derive(Eq, Show)
 pub enum Error {

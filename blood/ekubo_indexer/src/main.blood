@@ -62,22 +62,18 @@ priv fn run_migrate_cli(
 }
 
 /// Self-contained PGO instrumentation workout exercising EVM & Starknet decoders,
-/// `compute_event_id`, JSON-RPC parsers, `BlockStreamState`, and price-sync/monitor logic.
+/// JSON-RPC parsers, `BlockStreamState`, and price-sync/monitor logic.
 pub fn run_pgo_self_train() -> u8 {
     let acc: i64 = 0i64
     for iter in 0i64..250i64 {
-        if (try { abi.compute_event_id(21_000_000i64 + iter, 12i32, 7i32)? }) is .Ok(eid) {
-            acc = acc ^ eid
-        }
-
         // Exercise JSON-RPC block & log parsing
-        let blk_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0x1406f40\",\"hash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"parentHash\":\"0x2222222222222222222222222222222222222222222222222222222222222222\",\"timestamp\":\"0x67000000\",\"baseFeePerGas\":\"0x3b9aca00\"}}"
-        if (try { pkg_evm_core.parse_block_response(blk_json)? }) is .Ok(.Some(h)) {
+        let blk_json = "{\"number\":\"0x1406f40\",\"hash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"parentHash\":\"0x2222222222222222222222222222222222222222222222222222222222222222\",\"timestamp\":\"0x67000000\",\"baseFeePerGas\":\"0x3b9aca00\"}"
+        if (try { pkg_evm_core.parse_block_result(blk_json)? }) is .Ok(.Some(h)) {
             acc = acc ^ h.number
         }
 
-        let logs_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"address\":\"0x00000000000014aA86C5d3c41765bb24e11bd701\",\"topics\":[\"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef\",\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"0x0000000000000000000000000000000000000000000000000000000000000002\",\"0x000000000000000000000000000000000000000000000000000000000000002a\"],\"data\":\"0x\",\"blockNumber\":\"0x1406f40\",\"blockHash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"transactionHash\":\"0x3333333333333333333333333333333333333333333333333333333333333333\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]}"
-        if (try { pkg_evm_core.parse_get_logs_response(logs_json)? }) is .Ok(logs) {
+        let logs_json = "[{\"address\":\"0x00000000000014aA86C5d3c41765bb24e11bd701\",\"topics\":[\"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef\",\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"0x0000000000000000000000000000000000000000000000000000000000000002\",\"0x000000000000000000000000000000000000000000000000000000000000002a\"],\"data\":\"0x\",\"blockNumber\":\"0x1406f40\",\"blockHash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"transactionHash\":\"0x3333333333333333333333333333333333333333333333333333333333333333\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]"
+        if (try { pkg_evm_core.parse_logs_result(logs_json)? }) is .Ok(logs) {
             acc = acc ^ logs.len().to_i64()
         }
 
@@ -94,7 +90,7 @@ pub fn run_pgo_self_train() -> u8 {
 
         // Exercise BlockStreamState
         let opts = pkg_db_stream.block_stream_defaults()
-        if (try { pkg_db_stream.init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(sel) }, opts, 1_000_000i64)? }) is .Ok(st) {
+        if (try { pkg_db_stream.init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(sel) }, .None, opts)? }) is .Ok(st) {
             if pkg_db_stream.plan_read(st, 135i64, opts) is .Some(w) {
                 acc = acc ^ (w.to - w.from)
             }
@@ -150,12 +146,12 @@ priv fn print_usage() needs { std.sys.Stdio } {
 }
 
 /// Runs `price-sync` daemon with in-process restart durability when running in its own
-/// dedicated container (`NO_RESTART != 1`).
+/// dedicated container.
 priv fn run_durable_price_sync_daemon(
     p_env: pkg_types.EnvMap,
     prefix: str,
     cancel: std.tasks.CancelToken,
-) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     let policy = load_supervisor_restart_policy(p_env)
     let failures: u32 = 0u32
     while !cancel.is_cancelled() {
@@ -165,38 +161,27 @@ priv fn run_durable_price_sync_daemon(
             return 0u8
         }
         let uptime_ms = std.num.max<i64>(0i64, (std.sys.Clock.now() / 1_000_000u64).to_i64() - started_ms)
-        let exit_st: std.sys.Exit = match res {
-            .Ok(()) => .Code { code: 0u8 },
-            .Err(e) => {
-                let red = pkg_types.redact_secrets(e.format(), p_env)
-                std.sys.Stdio.eprintln("${prefix}error: price-sync daemon failed: ${red}")
-                .Code { code: 1u8 }
-            }
+        if res is .Err(e) {
+            let red = pkg_types.redact_secrets(e.format(), p_env)
+            std.sys.Stdio.eprintln("${prefix}error: price-sync daemon failed: ${red}")
         }
-        match compute_restart_decision(exit_st, uptime_ms, failures, false, policy) {
-            .StopClean => return 0u8,
-            .StopFailed { exit_code } => return exit_code,
-            .Restart { next_failures, delay_ms } => {
-                failures = next_failures
-                std.sys.Stdio.eprintln(
-                    "${prefix}restarting price-sync daemon in ${delay_ms}ms (streak=${failures})"
-                )
-                if pkg_price_monitor.wait_cancel_or_ms(cancel, delay_ms) {
-                    return 0u8
-                }
-            }
+        let d = compute_restart_decision(uptime_ms, failures, policy)
+        failures = d.next_failures
+        std.sys.Stdio.eprintln("${prefix}restarting price-sync daemon in ${d.delay_ms}ms (streak=${failures})")
+        if pkg_price_monitor.wait_cancel_or_ms(cancel, d.delay_ms) {
+            return 0u8
         }
     }
     0u8
 }
 
 /// Runs `monitor` daemon with in-process restart durability when running in its own
-/// dedicated container (`NO_RESTART != 1`).
+/// dedicated container.
 priv fn run_durable_monitor_daemon(
     m_env: pkg_types.EnvMap,
     prefix: str,
     cancel: std.tasks.CancelToken,
-) -> u8 needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     let policy = load_supervisor_restart_policy(m_env)
     let failures: u32 = 0u32
     while !cancel.is_cancelled() {
@@ -206,26 +191,15 @@ priv fn run_durable_monitor_daemon(
             return 0u8
         }
         let uptime_ms = std.num.max<i64>(0i64, (std.sys.Clock.now() / 1_000_000u64).to_i64() - started_ms)
-        let exit_st: std.sys.Exit = match res {
-            .Ok(()) => .Code { code: 0u8 },
-            .Err(e) => {
-                let red = pkg_types.redact_secrets("${e}", m_env)
-                std.sys.Stdio.eprintln("${prefix}error: monitor daemon failed: ${red}")
-                .Code { code: 1u8 }
-            }
+        if res is .Err(e) {
+            let red = pkg_types.redact_secrets("${e}", m_env)
+            std.sys.Stdio.eprintln("${prefix}error: monitor daemon failed: ${red}")
         }
-        match compute_restart_decision(exit_st, uptime_ms, failures, false, policy) {
-            .StopClean => return 0u8,
-            .StopFailed { exit_code } => return exit_code,
-            .Restart { next_failures, delay_ms } => {
-                failures = next_failures
-                std.sys.Stdio.eprintln(
-                    "${prefix}restarting monitor daemon in ${delay_ms}ms (streak=${failures})"
-                )
-                if pkg_price_monitor.wait_cancel_or_ms(cancel, delay_ms) {
-                    return 0u8
-                }
-            }
+        let d = compute_restart_decision(uptime_ms, failures, policy)
+        failures = d.next_failures
+        std.sys.Stdio.eprintln("${prefix}restarting monitor daemon in ${d.delay_ms}ms (streak=${failures})")
+        if pkg_price_monitor.wait_cancel_or_ms(cancel, d.delay_ms) {
+            return 0u8
         }
     }
     0u8
@@ -239,23 +213,12 @@ priv fn run_worker_subcommand(
     prefix: str,
     cancel: std.tasks.CancelToken,
 ) -> u8 needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
-    if cmd == "evm" {
-        let res = try { run_evm_indexer(env, base_dir, cancel)? }
+    if pkg_types.NetworkType.parse(cmd) is .Some(network_type) {
+        let res = try { run_chain_worker(env, base_dir, network_type, cancel)? }
         if res is .Err(e) {
             if !cancel.is_cancelled() {
                 let red = pkg_types.redact_secrets("${e}", env)
-                std.sys.Stdio.eprintln("${prefix}error: EVM indexer failed: ${red}")
-                return 1u8
-            }
-        }
-        return 0u8
-    }
-    if cmd == "starknet" {
-        let res = try { run_starknet_indexer(env, base_dir, cancel)? }
-        if res is .Err(e) {
-            if !cancel.is_cancelled() {
-                let red = pkg_types.redact_secrets("${e}", env)
-                std.sys.Stdio.eprintln("${prefix}error: Starknet indexer failed: ${red}")
+                std.sys.Stdio.eprintln("${prefix}error: ${cmd} indexer failed: ${red}")
                 return 1u8
             }
         }

@@ -2,10 +2,7 @@
 /// envelope validation, retries of null blocks, and endpoint URL checks.
 namespace pkg_evm_core
 
-pub const DEFAULT_NULL_BLOCK_RETRY_COUNT: u64 = 5u64
-pub const DEFAULT_NULL_BLOCK_RETRY_DELAY_MS: u64 = 600u64
 pub const ALCHEMY_PAYG_MAX_LOG_RANGE: i64 = 10_000i64
-pub const WRONG_CHAIN_ID_PREFIX: str = "WRONG_CHAIN_ID: "
 
 @derive(Eq, Show)
 pub struct RawEvmLog {
@@ -22,141 +19,9 @@ pub struct RawEvmLog {
     pub removed: bool
 }
 
-pub fn RawEvmLog.clone_val(l: RawEvmLog) -> RawEvmLog {
-    let topics_out: Vec<uint.U256> = Vec.with_capacity(l.topics.len())
-    for i in 0u64..l.topics.len() {
-        topics_out.push(l.topics[i])
-    }
-    let data_out: Vec<u8> = Vec.with_capacity(l.data.len())
-    for i in 0u64..l.data.len() {
-        data_out.push(l.data[i])
-    }
-    RawEvmLog {
-        address: l.address,
-        topics: move topics_out,
-        data: move data_out,
-        block_hash_hex: l.block_hash_hex.clone(),
-        block_hash: l.block_hash,
-        block_number: l.block_number,
-        block_timestamp_sec: l.block_timestamp_sec,
-        transaction_hash: l.transaction_hash,
-        transaction_index: l.transaction_index,
-        log_index: l.log_index,
-        removed: l.removed,
-    }
-}
-
-@derive(Eq, Show)
-pub enum EvmBlockTag {
-    Latest
-    Finalized
-    Number(i64)
-}
-
-@derive(Copy, Eq, Show)
-pub struct NullBlockRetryConfig {
-    pub retry_count: u64 = 5u64
-    pub retry_delay_ms: u64 = 600u64
-}
-
-pub fn NullBlockRetryConfig.default() -> NullBlockRetryConfig {
-    NullBlockRetryConfig {
-        retry_count: DEFAULT_NULL_BLOCK_RETRY_COUNT,
-        retry_delay_ms: DEFAULT_NULL_BLOCK_RETRY_DELAY_MS,
-    }
-}
-
-@derive(Eq, Show)
-pub struct EvmRpcEndpoint {
-    pub url: str
-    pub label: str
-    pub null_block_retry: NullBlockRetryConfig = NullBlockRetryConfig {
-        retry_count: 5u64,
-        retry_delay_ms: 600u64,
-    }
-}
-
-pub fn is_wrong_chain_id_error(err: pkg_types.IndexerError) -> bool {
-    match err {
-        .Config(msg) => msg.starts_with(WRONG_CHAIN_ID_PREFIX),
-        _ => false,
-    }
-}
-
-pub fn wrong_chain_id_error(label: str, got: i64, expected: i64) -> pkg_types.IndexerError {
-    pkg_types.IndexerError.Config(
-        "${WRONG_CHAIN_ID_PREFIX}RPC endpoint ${label} returned chain ID ${got}, expected ${expected}"
-    )
-}
-
-pub fn rpc_origin_label(url: str) -> str {
-    match pkg_types.url_origin(url) {
-        .Some(orig) => orig,
-        .None => "<rpc url>",
-    }
-}
-
 // ---------------------------------------------------------------------------
 // URL validation
 // ---------------------------------------------------------------------------
-
-priv fn has_whitespace(s: str) -> bool {
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-            return true
-        }
-    }
-    false
-}
-
-pub fn require_single_rpc_url(value_opt: Option<str>, name: str) -> str fails { pkg_types.IndexerError } {
-    let .Some(raw) = value_opt else {
-        fail pkg_types.IndexerError.Config("Missing ${name}")
-    }
-    let url = pkg_types.trim_ws(raw)
-    if url.is_empty() {
-        fail pkg_types.IndexerError.Config("Missing ${name}")
-    }
-    if url.contains(",") || has_whitespace(url) {
-        fail pkg_types.IndexerError.Config(
-            "${name} must contain a single HTTP(S) RPC URL, not an endpoint list"
-        )
-    }
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        fail pkg_types.IndexerError.Config("${name} must contain an HTTP(S) RPC URL")
-    }
-    let .Some(_orig) = pkg_types.url_origin(url) else {
-        fail pkg_types.IndexerError.Config("${name} must contain a valid HTTP(S) RPC URL")
-    }
-    url
-}
-
-pub fn require_evm_rpc_urls(value_opt: Option<str>) -> Vec<str> fails { pkg_types.IndexerError } {
-    let raw = match value_opt {
-        .Some(s) => s,
-        .None => "",
-    }
-    let parts = raw.split(",")
-    if parts.len() == 1u64 && pkg_types.trim_ws(parts[0u64]).is_empty() {
-        fail pkg_types.IndexerError.Config("Missing EVM_RPC_URL")
-    }
-    let urls: Vec<str> = []
-    let seen: Map<str, bool> = Map.new<str, bool>()
-    for i in 0u64..parts.len() {
-        let trimmed = pkg_types.trim_ws(parts[i])
-        if trimmed.is_empty() {
-            fail pkg_types.IndexerError.Config("EVM_RPC_URL must not contain an empty entry")
-        }
-        let validated = require_single_rpc_url(.Some(trimmed), "EVM_RPC_URL")?
-        if seen.contains(validated) {
-            fail pkg_types.IndexerError.Config("EVM_RPC_URL lists an endpoint twice")
-        }
-        seen.insert(validated.clone(), true)
-        urls.push(move validated)
-    }
-    urls
-}
 
 priv fn ascii_lower_str(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
@@ -201,22 +66,13 @@ pub fn is_alchemy_rpc_url(url: str) -> bool {
         || host.ends_with(".alchemyapi.io")
 }
 
-pub fn assert_alchemy_log_range(urls: [str], range_blocks: i64, setting_name: str) fails { pkg_types.IndexerError } {
-    if range_blocks <= ALCHEMY_PAYG_MAX_LOG_RANGE {
-        return
-    }
-    for i in 0u64..urls.len() {
-        if is_alchemy_rpc_url(urls[i]) {
-            fail pkg_types.IndexerError.Config(
-                "${setting_name} (${range_blocks}) exceeds Alchemy's ${ALCHEMY_PAYG_MAX_LOG_RANGE}-block eth_getLogs limit"
-            )
-        }
+pub fn assert_alchemy_log_range(url: str, range_blocks: i64, setting_name: str) fails { pkg_types.IndexerError } {
+    if range_blocks > ALCHEMY_PAYG_MAX_LOG_RANGE && is_alchemy_rpc_url(url) {
+        fail pkg_types.IndexerError.Config(
+            "${setting_name} (${range_blocks}) exceeds Alchemy's ${ALCHEMY_PAYG_MAX_LOG_RANGE}-block eth_getLogs limit"
+        )
     }
 }
-
-// ---------------------------------------------------------------------------
-// JSON-RPC 2.0 Envelope validation
-// ---------------------------------------------------------------------------
 
 priv fn cur_is_null(cur: std.json.Cursor) -> bool {
     let tok = try { cur.as_null()? }
@@ -226,144 +82,12 @@ priv fn cur_is_null(cur: std.json.Cursor) -> bool {
     }
 }
 
-/// Validates JSON-RPC 2.0 response envelope (`jsonrpc == "2.0"`, `id == 1`, exactly one of `result`/`error`),
-/// returning a fresh cursor positioned at `result` or failing with `IndexerError.Rpc`.
-pub fn parse_rpc_envelope(body: str) -> std.json.Cursor fails { pkg_types.IndexerError } {
-    let root = std.json.Cursor.new(body)
-    let has_jsonrpc: bool = false
-    let jsonrpc_ok: bool = false
-    let has_id: bool = false
-    let id_ok: bool = false
-    let has_result: bool = false
-    let has_error: bool = false
-    let error_msg: Option<str> = .None
-
-    while true {
-        let f_opt = try { root.next_field()? } catch {
-            e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC envelope: ${e}"),
-        }
-        let .Some(f) = f_opt else { break }
-        let k = try { f.key_str()? } catch {
-            e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC envelope key: ${e}"),
-        }
-        if k == "jsonrpc" {
-            has_jsonrpc = true
-            let ver = try { f.value.as_str()? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request"),
-            }
-            jsonrpc_ok = ver == "2.0"
-        } else if k == "id" {
-            has_id = true
-            let id_v = try { f.value.as_i64()? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request"),
-            }
-            id_ok = id_v == 1i64
-        } else if k == "result" {
-            has_result = true
-        } else if k == "error" {
-            has_error = true
-            let err_code_ok: bool = false
-            let err_msg_ok: bool = false
-            let err_code: i64 = 0i64
-            let err_message: str = ""
-            while true {
-                let ef_opt = try { f.value.next_field()? } catch {
-                    _e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error"),
-                }
-                let .Some(ef) = ef_opt else { break }
-                let ek = try { ef.key_str()? } catch {
-                    _e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error"),
-                }
-                if ek == "code" {
-                    let c = try { ef.value.as_i64()? } catch {
-                        _e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error code or message"),
-                    }
-                    err_code = c
-                    err_code_ok = true
-                } else if ek == "message" {
-                    let m = try { ef.value.as_str()? } catch {
-                        _e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error code or message"),
-                    }
-                    err_message = m
-                    err_msg_ok = true
-                }
-            }
-            if !err_code_ok || !err_msg_ok {
-                fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error code or message")
-            }
-            error_msg = .Some("[${err_code}] ${err_message}")
-        }
-    }
-
-    if !has_jsonrpc || !jsonrpc_ok || !has_id || !id_ok {
-        fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request")
-    }
-    if has_result == has_error {
-        fail pkg_types.IndexerError.Rpc("JSON-RPC response must contain exactly one result or error")
-    }
-    if error_msg is .Some(em) {
-        fail pkg_types.IndexerError.Rpc("JSON-RPC error: ${em}")
-    }
-    let fresh = std.json.Cursor.new(body)
-    try { fresh.field("result")? } catch {
-        e => fail pkg_types.IndexerError.Rpc("JSON-RPC response missing result: ${e}"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// JSON-RPC request builders (using `std.json.Writer` where helpful / clean escaping)
-// ---------------------------------------------------------------------------
-
-pub fn build_chain_id_request() -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}"
-}
-
-pub fn build_get_block_by_number_request(tag: EvmBlockTag) -> str fails { pkg_types.IndexerError } {
-    let tag_json: str = match tag {
-        .Latest => "\"latest\"",
-        .Finalized => "\"finalized\"",
-        .Number(n) => {
-            let hx = format_rpc_block_hex(n)?
-            "\"${hx}\""
-        }
-    }
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[${tag_json},false]}"
-}
-
-pub fn build_get_logs_request(
-    from_block: i64,
-    to_block: i64,
-    addresses: [abi.Address20],
-) -> str fails { pkg_types.IndexerError } {
-    let from_hex = format_rpc_block_hex(from_block)?
-    let to_hex = format_rpc_block_hex(to_block)?
-    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getLogs\",\"params\":[{\"fromBlock\":\"${from_hex}\",\"toBlock\":\"${to_hex}\",\"address\":["
-    for i in 0u64..addresses.len() {
-        if i > 0u64 {
-            out.push(",")
-        }
-        out.push("\"")
-        out.push(addresses[i].to_hex_lower())
-        out.push("\"")
-    }
-    out.push("]}]}")
-    out
-}
-
 // ---------------------------------------------------------------------------
 // JSON-RPC result parsers
 // ---------------------------------------------------------------------------
 
-pub fn parse_chain_id_response(body: str) -> i64 fails { pkg_types.IndexerError } {
-    let res = parse_rpc_envelope(body)?
-    let hx = try { res.as_str()? } catch {
-        e => fail pkg_types.IndexerError.Rpc("eth_chainId result must be hex string: ${e}"),
-    }
-    parse_rpc_i64_hex(hx)?
-}
-
-pub fn parse_block_response(body: str) -> Option<pkg_types.ChainHead> fails { pkg_types.IndexerError } {
-    let res = parse_rpc_envelope(body)?
+pub fn parse_block_result(raw: str) -> Option<pkg_types.ChainHead> fails { pkg_types.IndexerError } {
+    let res = std.json.Cursor.new(raw)
     if cur_is_null(res) {
         return .None
     }
@@ -448,8 +172,8 @@ pub fn parse_block_response(body: str) -> Option<pkg_types.ChainHead> fails { pk
     })
 }
 
-pub fn parse_get_logs_response(body: str) -> Vec<RawEvmLog> fails { pkg_types.IndexerError } {
-    let res = parse_rpc_envelope(body)?
+pub fn parse_logs_result(raw: str) -> Vec<RawEvmLog> fails { pkg_types.IndexerError } {
+    let res = std.json.Cursor.new(raw)
     let logs: Vec<RawEvmLog> = []
     while true {
         let elem_opt = try { res.next_elem()? } catch {
@@ -459,6 +183,7 @@ pub fn parse_get_logs_response(body: str) -> Vec<RawEvmLog> fails { pkg_types.In
 
         let addr_opt: Option<str> = .None
         let topics: Vec<uint.U256> = []
+        let has_topics = false
         let data_opt: Option<str> = .None
         let block_hash_opt: Option<str> = .None
         let block_number_opt: Option<str> = .None
@@ -482,6 +207,7 @@ pub fn parse_get_logs_response(body: str) -> Vec<RawEvmLog> fails { pkg_types.In
                 }
                 addr_opt = .Some(move s)
             } else if k == "topics" {
+                has_topics = true
                 while true {
                     let t_opt = try { f.value.next_elem()? } catch {
                         e => fail pkg_types.IndexerError.Rpc("Invalid log.topics array: ${e}"),
@@ -540,6 +266,7 @@ pub fn parse_get_logs_response(body: str) -> Vec<RawEvmLog> fails { pkg_types.In
         }
 
         let .Some(addr_s) = addr_opt else { fail pkg_types.IndexerError.Rpc("log missing address") }
+        if !has_topics { fail pkg_types.IndexerError.Rpc("log missing topics") }
         let .Some(data_s) = data_opt else { fail pkg_types.IndexerError.Rpc("log missing data") }
         let .Some(bh_s) = block_hash_opt else { fail pkg_types.IndexerError.Rpc("log missing blockHash") }
         let .Some(bn_s) = block_number_opt else { fail pkg_types.IndexerError.Rpc("log missing blockNumber") }
@@ -580,188 +307,25 @@ pub fn parse_get_logs_response(body: str) -> Vec<RawEvmLog> fails { pkg_types.In
 }
 
 // ---------------------------------------------------------------------------
-// HTTP JSON-RPC execution
+// Requests
 // ---------------------------------------------------------------------------
 
-pub const EVM_RPC_MAX_RETRIES: u64 = 2u64
-pub const EVM_RPC_MAX_RESPONSE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
-
-priv fn is_retryable_evm_http_status(status: u16) -> bool {
-    status == 403u16
-        || status == 408u16
-        || status == 413u16
-        || status == 429u16
-        || status == 500u16
-        || status == 502u16
-        || status == 503u16
-        || status == 504u16
+pub fn evm_eth_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let raw = pkg_types.json_rpc_result(url, "eth_chainId", "[]")?
+    parse_rpc_i64_hex(pkg_types.json_rpc_str(raw, "eth_chainId")?)?
 }
 
-priv fn evm_retry_delay_ms(attempt: u64, retry_after_secs: Option<u64>) -> u64 {
-    let shift: u64 = if attempt > 4u64 { 4u64 } else { attempt }
-    let base_ms: u64 = 250u64 << shift
-    match retry_after_secs {
-        .Some(secs) => {
-            let hdr_ms: u64 = std.num.min<u64>(5_000u64, std.u64.saturating_mul(secs, 1_000u64))
-            std.num.max<u64>(base_ms, hdr_ms)
-        }
-        .None => base_ms,
+/// Absent when the provider answers `null`, as a replica that lags behind does.
+pub fn evm_get_block(
+    url: str,
+    tag: pkg_types.BlockTag,
+) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let tag_text: str = match tag {
+        .Latest => "latest",
+        .Finalized => "finalized",
+        .Number(n) => format_rpc_block_hex(n)?,
     }
-}
-
-priv fn is_retryable_evm_json_rpc_body(body: str) -> bool {
-    let root = std.json.Cursor.new(body)
-    let err_opt = try { root.opt_field("error")? } catch { _e => .None }
-    let .Some(err_cur) = err_opt else { return false }
-    let code_opt = try { err_cur.opt_field("code")? } catch { _e => .None }
-    let .Some(code_cur) = code_opt else { return false }
-    let code = try { code_cur.as_i64()? } catch { _e => return false }
-    code == -1i64 || code == -32005i64 || code == -32603i64 || code == 429i64
-}
-
-pub fn format_evm_http_status_err(status: u16, url: str, body_text: str) -> pkg_types.IndexerError {
-    let label = rpc_origin_label(url)
-    // Redact `url`, JSON-escaped `\/` form, and key-shaped path/query parts BEFORE truncating!
-    let redacted = pkg_types.redact_single_url_and_parts(body_text, url)
-    let preview = pkg_types.sanitize_http_error_preview(redacted, 200u64)
-    if preview.is_empty() {
-        pkg_types.IndexerError.Rpc("HTTP ${status} from ${label}")
-    } else {
-        pkg_types.IndexerError.Rpc("HTTP ${status} from ${label}: ${preview}")
-    }
-}
-
-pub fn evm_rpc_post(url: str, body: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    let timeout = http.ClientTimeout {
-        connect_ms: 10_000u64,
-        headers_ms: 30_000u64,
-        total_ms: 60_000u64,
-        idle_ms: 30_000u64,
-    }
-    let label = rpc_origin_label(url)
-    let attempt: u64 = 0u64
-    let force_curl_tls12 = false
-    while true {
-        if force_curl_tls12 {
-            let curl_res: Result<(u16, str), pkg_types.IndexerError> = try {
-                pkg_types.curl_tls12_json_post(url, body, label, 60_000u64)?
-            }
-            match curl_res {
-                .Err(ce) => {
-                    if attempt >= EVM_RPC_MAX_RETRIES {
-                        fail ce
-                    }
-                    let delay_ms = evm_retry_delay_ms(attempt, .None)
-                    std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
-                    attempt += 1u64
-                    continue
-                }
-                .Ok((c_status, c_text)) => {
-                    if c_status < 200u16 || c_status >= 300u16 {
-                        if is_retryable_evm_http_status(c_status) && attempt < EVM_RPC_MAX_RETRIES {
-                            let delay_ms = evm_retry_delay_ms(attempt, .None)
-                            std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
-                            attempt += 1u64
-                            continue
-                        }
-                        fail format_evm_http_status_err(c_status, url, c_text)
-                    }
-                    if is_retryable_evm_json_rpc_body(c_text) && attempt < EVM_RPC_MAX_RETRIES {
-                        let delay_ms = evm_retry_delay_ms(attempt, .None)
-                        std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
-                        attempt += 1u64
-                        continue
-                    }
-                    return c_text
-                }
-            }
-        }
-
-        let req = try {
-            http.ClientRequest.post(url)
-                .with_header("Accept", "application/json")?
-                .with_json_body(body)
-                .with_timeout(timeout)
-                .with_max_response_bytes(EVM_RPC_MAX_RESPONSE_BYTES)
-        } catch {
-            e => fail pkg_types.IndexerError.Rpc("Invalid request header on ${label}: ${e}"),
-        }
-        let resp_res = try { http.Client.execute(req)? }
-        match resp_res {
-            .Err(e) => {
-                let err_str = "${e}"
-                if pkg_types.is_tls12_server_hello_err(err_str) {
-                    force_curl_tls12 = true
-                    continue
-                }
-                if attempt >= EVM_RPC_MAX_RETRIES {
-                    fail pkg_types.IndexerError.Rpc("HTTP request failed on ${label}: ${e}")
-                }
-                let delay_ms = evm_retry_delay_ms(attempt, .None)
-                std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
-                attempt += 1u64
-                continue
-            }
-            .Ok(resp) => {
-                let retry_after = resp.retry_after_secs()
-                if !resp.is_ok() {
-                    if is_retryable_evm_http_status(resp.status) && attempt < EVM_RPC_MAX_RETRIES {
-                        let delay_ms = evm_retry_delay_ms(attempt, retry_after)
-                        std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
-                        attempt += 1u64
-                        continue
-                    }
-                    let err_body: str = try { std.text.from_utf8(resp.body)? } catch { _e => "" }
-                    fail format_evm_http_status_err(resp.status, url, err_body)
-                }
-                let text = try { std.text.from_utf8(resp.body)? } catch {
-                    _e => fail pkg_types.IndexerError.Rpc("Non-UTF-8 response body from ${label}"),
-                }
-                if is_retryable_evm_json_rpc_body(text) && attempt < EVM_RPC_MAX_RETRIES {
-                    let delay_ms = evm_retry_delay_ms(attempt, retry_after)
-                    std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
-                    attempt += 1u64
-                    continue
-                }
-                return text
-            }
-        }
-    }
-    ""
-}
-
-pub fn evm_eth_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    let body = evm_rpc_post(url, build_chain_id_request())?
-    parse_chain_id_response(body)?
-}
-
-/// Fetches a block by tag or number and
-/// retries when a lagging replica momentarily responds with `result: null`.
-pub fn evm_eth_get_block_by_number(
-    endpoint: EvmRpcEndpoint,
-    tag: EvmBlockTag,
-) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    let req_body = build_get_block_by_number_request(tag)?
-    let attempt: u64 = 0u64
-    let max_retries = endpoint.null_block_retry.retry_count
-    let delay_ms = endpoint.null_block_retry.retry_delay_ms
-    while true {
-        let resp_body = evm_rpc_post(endpoint.url, req_body)?
-        let parsed = parse_block_response(resp_body)?
-        if parsed is .Some(head) {
-            return .Some(head)
-        }
-        if attempt >= max_retries {
-            fail pkg_types.IndexerError.Rpc(
-                "eth_getBlockByNumber returned a null block after ${max_retries} retries on ${endpoint.label}"
-            )
-        }
-        if delay_ms > 0u64 {
-            std.sys.Clock.sleep(std.time.nanos(delay_ms * 1_000_000u64))
-        }
-        attempt += 1u64
-    }
-    .None
+    parse_block_result(pkg_types.json_rpc_result(url, "eth_getBlockByNumber", "[\"${tag_text}\",false]")?)?
 }
 
 pub fn evm_eth_get_logs(
@@ -769,8 +333,16 @@ pub fn evm_eth_get_logs(
     from_block: i64,
     to_block: i64,
     addresses: [abi.Address20],
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    let req_body = build_get_logs_request(from_block, to_block, addresses)?
-    let resp_body = evm_rpc_post(url, req_body)?
-    parse_get_logs_response(resp_body)?
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let from_hex = format_rpc_block_hex(from_block)?
+    let to_hex = format_rpc_block_hex(to_block)?
+    let params: str = "[{\"fromBlock\":\"${from_hex}\",\"toBlock\":\"${to_hex}\",\"address\":["
+    for i in 0u64..addresses.len() {
+        if i > 0u64 {
+            params.push(",")
+        }
+        params.push("\"${addresses[i].to_hex_lower()}\"")
+    }
+    params.push("]}]")
+    parse_logs_result(pkg_types.json_rpc_result(url, "eth_getLogs", params)?)?
 }

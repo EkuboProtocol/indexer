@@ -198,24 +198,6 @@ pub fn pg_rollback_quiet(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
     let _ = try c.simple_query("ROLLBACK")
 }
 
-pub fn pg_savepoint(mut c: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
-    try { let _ = c.simple_query("SAVEPOINT ${name}")? } catch {
-        e => fail IndexerError.Db("SAVEPOINT ${name} failed: ${e}"),
-    }
-}
-
-pub fn pg_release_savepoint(mut c: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
-    try { let _ = c.simple_query("RELEASE SAVEPOINT ${name}")? } catch {
-        e => fail IndexerError.Db("RELEASE SAVEPOINT ${name} failed: ${e}"),
-    }
-}
-
-pub fn pg_rollback_to_savepoint_quiet(mut c: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } {
-    if c.is_closed() { return }
-    let _ = try c.simple_query("ROLLBACK TO SAVEPOINT ${name}")
-    let _ = try c.simple_query("RELEASE SAVEPOINT ${name}")
-}
-
 // ---------------------------------------------------------------------------
 // UTC ISO-8601 `TIMESTAMPTZ` formatting & parsing (Howard Hinnant civil-from-days)
 // ---------------------------------------------------------------------------
@@ -367,22 +349,6 @@ pub fn param_numeric_i256(v: abi.I256) -> pg.Param {
     pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(v.to_dec_str())))
 }
 
-pub fn param_numeric_i128(v: abi.I128) -> pg.Param {
-    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(v.to_dec_str())))
-}
-
-pub fn param_numeric_u128(v: uint.U128) -> pg.Param {
-    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(std.text.show(v))))
-}
-
-pub fn param_numeric_i64(v: i64) -> pg.Param {
-    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(std.text.show(v))))
-}
-
-pub fn param_numeric_dec_str(dec: str) -> pg.Param {
-    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(dec)))
-}
-
 pub fn param_timestamptz_ms(epoch_ms: i64) -> pg.Param {
     pg.Param.ext(pg.TIMESTAMPTZ, false, .Some(std.bytes.of_str(format_iso8601_utc_ms(epoch_ms))))
 }
@@ -394,8 +360,13 @@ pub fn param_opt_timestamptz_ms(epoch_ms: Option<i64>) -> pg.Param {
     }
 }
 
+/// The last second of the year 9999.
+priv const MAX_TIMESTAMP_SEC: u64 = 253_402_300_799u64
+
+/// A time an event carries. Contracts accept any `uint64` where the time makes no difference, such
+/// as in the key of an order that does not exist, so times past the year 9999 are stored as its end.
 pub fn param_timestamptz_sec(epoch_sec: u64) -> pg.Param {
-    param_timestamptz_ms((epoch_sec * 1000u64).to_i64())
+    param_timestamptz_ms(std.num.min<u64>(epoch_sec, MAX_TIMESTAMP_SEC).to_i64() * 1000i64)
 }
 
 pub fn param_text_array(items: [str]) -> pg.Param {
@@ -416,10 +387,6 @@ pub fn param_i64_array(items: [i64]) -> pg.Param {
     }
     out.push_byte('}')
     pg.Param.ext(pg.INT8_ARRAY, false, .Some(out.into_vec()))
-}
-
-pub fn param_f64(v: f64) -> pg.Param {
-    pg.Param.ext(pg.FLOAT8, false, .Some(std.bytes.of_str(std.text.show(v))))
 }
 
 // Row cell extraction helpers
@@ -450,18 +417,6 @@ pub fn cell_req_i64(row: [Option<Vec<u8>>], idx: u64, label: str) -> i64 fails {
     let s = cell_req_str(row, idx, label)?
     try { pg.decode_i64(s)? } catch {
         e => fail IndexerError.Db("invalid i64 in ${label}: ${e}"),
-    }
-}
-
-pub fn cell_opt_i64(row: [Option<Vec<u8>>], idx: u64, label: str) -> Option<i64> fails { IndexerError } {
-    match cell_opt_str(row, idx, label)? {
-        .Some(s) => {
-            let v = try { pg.decode_i64(s)? } catch {
-                e => fail IndexerError.Db("invalid i64 in ${label}: ${e}"),
-            }
-            .Some(v)
-        }
-        .None => .None,
     }
 }
 

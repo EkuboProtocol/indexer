@@ -48,7 +48,7 @@ export interface ReorgFixture {
   env: Record<string, string>;
 }
 
-export interface FailoverFixture {
+export interface OutageFixture {
   chainId: bigint;
   startingCursor: number;
   blocks: Map<number, EvmBlock>;
@@ -104,7 +104,7 @@ function load<T>(name: string): T {
 export const loadScenarios = () => ({
   a: load<EvmFixture>("evm-all-events.json"),
   b: load<ReorgFixture>("evm-reorg.json"),
-  c: load<FailoverFixture>("evm-failover.json"),
+  c: load<OutageFixture>("evm-outage.json"),
   d: load<StarknetFixture>("starknet-all-events.json"),
 });
 

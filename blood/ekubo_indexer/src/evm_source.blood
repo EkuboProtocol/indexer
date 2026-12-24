@@ -1,0 +1,455 @@
+/// The EVM contracts being indexed: which logs to read, and what each block's logs write.
+namespace ekubo_indexer
+
+
+pub struct EvmIndexingBundle {
+    pub processors: Vec<pkg_evm_core.EvmProcessor>
+    pub v3_core_address: Option<abi.Address20>
+    pub mev_capture_v21_extension: Option<abi.Address20>
+    pub zsl_pin: Option<pkg_evm_addons.ZeroSeedLaunchPin>
+    pub limit_orders_cfg: pkg_evm_addons.LimitOrdersProcessorConfig
+}
+
+/// A version's addresses, or none when the network does not have that version. Setting only
+/// some of them is refused: treating the version as absent would drop its events unnoticed.
+pub fn load_evm_address_group(
+    env: pkg_types.EnvMap,
+    names: [str; 8],
+) -> Option<[abi.Address20; 8]> fails { pkg_types.IndexerError } {
+    let out: [abi.Address20; 8] = [abi.Address20.ZERO; 8]
+    let missing: Vec<str> = []
+    for i in 0u64..8u64 {
+        match pkg_types.load_optional_evm_address(env, names[i])? {
+            .Some(a) => out[i] = a,
+            .None => missing.push(names[i].clone()),
+        }
+    }
+    if missing.is_empty() {
+        return .Some(out)
+    }
+    if missing.len() < 8u64 {
+        let joined = std.text.join(missing, ", ")
+        fail pkg_types.IndexerError.Config("Set all of a contract version's addresses or none; missing: ${joined}")
+    }
+    .None
+}
+
+priv fn require_at_least_one_evm_address(
+    env: pkg_types.EnvMap,
+    label: str,
+    names: [str],
+) -> Vec<abi.Address20> fails { pkg_types.IndexerError } {
+    let out: Vec<abi.Address20> = []
+    for i in 0u64..names.len() {
+        if pkg_types.load_optional_evm_address(env, names[i])? is .Some(a) {
+            out.push(a)
+        }
+    }
+    if out.is_empty() {
+        let joined = std.text.join(clone_str_slice(names), ", ")
+        fail pkg_types.IndexerError.Config("Missing ${label}. Set at least one of: ${joined}")
+    }
+    out
+}
+
+priv fn clone_str_slice(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn push_processors(mut out: Vec<pkg_evm_core.EvmProcessor>, more: [pkg_evm_core.EvmProcessor]) {
+    for i in 0u64..more.len() {
+        out.push(more[i].clone())
+    }
+}
+
+pub fn build_evm_indexing(
+    env: pkg_types.EnvMap,
+    chain_id_opt: Option<i64>,
+) -> EvmIndexingBundle needs { std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let v2_names: [str; 8] = [
+        "MEV_CAPTURE_ADDRESS",
+        "CORE_ADDRESS",
+        "POSITIONS_ADDRESS",
+        "ORACLE_ADDRESS",
+        "TWAMM_ADDRESS",
+        "ORDERS_ADDRESS",
+        "INCENTIVES_ADDRESS",
+        "TOKEN_WRAPPER_FACTORY_ADDRESS",
+    ]
+    let v3_names: [str; 8] = [
+        "MEV_CAPTURE_V3_ADDRESS",
+        "BOOSTED_FEES_CONCENTRATED_V3_ADDRESS",
+        "BOOSTED_FEES_STABLESWAP_V3_ADDRESS",
+        "CORE_V3_ADDRESS",
+        "ORACLE_V3_ADDRESS",
+        "INCENTIVES_V3_ADDRESS",
+        "TOKEN_WRAPPER_FACTORY_V3_ADDRESS",
+        "AUCTIONS_V3_ADDRESS",
+    ]
+    let v2_addrs_opt = load_evm_address_group(env, v2_names)?
+    let v3_addrs_opt = load_evm_address_group(env, v3_names)?
+    if (v2_addrs_opt is .None) && (v3_addrs_opt is .None) {
+        fail pkg_types.IndexerError.Config("No config for either V2 or V3 contracts")
+    }
+
+    let positions_v3_configs = pkg_evm_core.parse_positions_protocol_fee_configs(
+        env.get("POSITIONS_V3_PROTOCOL_FEE_CONFIGS")
+    )? ?? []
+
+    let ve33_address = pkg_types.load_optional_evm_address(env, "VE33_V3_ADDRESS")?
+    let ve_token_address = pkg_types.load_optional_evm_address(env, "VE_TOKEN_V3_ADDRESS")?
+    let ve33_positions_address = pkg_types.load_optional_evm_address(env, "VE33_POSITIONS_V3_ADDRESS")?
+
+    let v3_core_opt: Option<abi.Address20> = match v3_addrs_opt {
+        .Some(a) => .Some(a[3u64]),
+        .None => .None,
+    }
+    let v3_mev1_opt: Option<abi.Address20> = match v3_addrs_opt {
+        .Some(a) => .Some(a[0u64]),
+        .None => .None,
+    }
+    let v2_mev1_opt: Option<abi.Address20> = match v2_addrs_opt {
+        .Some(a) => .Some(a[0u64]),
+        .None => .None,
+    }
+
+    // ZeroSeedLaunch pin resolution
+    let zsl_addr = pkg_types.load_optional_evm_address(env, "ZERO_SEED_LAUNCH_ADDRESS")?
+    let zsl_codehash: Option<uint.U256> = match env.get_non_empty("ZERO_SEED_LAUNCH_RUNTIME_CODEHASH") {
+        .None => .None,
+        .Some(raw_ch) => {
+            let .Some(u) = pkg_types.parse_hex_u256_strict(raw_ch) else {
+                fail pkg_types.IndexerError.Config("Invalid ZERO_SEED_LAUNCH_RUNTIME_CODEHASH: ${raw_ch}")
+            }
+            .Some(u)
+        }
+    }
+    let zsl_res = pkg_evm_addons.resolve_zero_seed_launch_pin(pkg_evm_addons.ZeroSeedLaunchEnv {
+        chain_id: chain_id_opt,
+        address: zsl_addr,
+        runtime_codehash: zsl_codehash,
+        core_address: v3_core_opt,
+        production: pkg_types.is_production(env),
+        pins: .None,
+    })?
+    for wi in 0u64..zsl_res.warnings.len() {
+        std.sys.Stdio.eprintln("warn: ${zsl_res.warnings[wi]}")
+    }
+    let zsl_pin = zsl_res.pin
+
+    // MEVCapture v2.1 resolution
+    let v21_raw = pkg_types.load_optional_evm_address(env, "MEV_CAPTURE_V21_V3_ADDRESS")?
+    let v21_ext = pkg_evm_addons.load_mev_capture_v21_address(v21_raw, [v2_mev1_opt, v3_mev1_opt])?
+    if (v21_ext is .Some(_)) && (v3_addrs_opt is .None) {
+        fail pkg_types.IndexerError.Config("MEV_CAPTURE_V21_V3_ADDRESS needs the V3 contracts to be configured")
+    }
+
+    // V3 LimitOrders resolution
+    let lo_addr = pkg_types.load_optional_evm_address(env, "LIMIT_ORDERS_V3_ADDRESS")?
+    let lom_addr = pkg_types.load_optional_evm_address(env, "LIMIT_ORDERS_MANAGER_V3_ADDRESS")?
+    if ((lo_addr is .Some(_)) || (lom_addr is .Some(_))) && (v3_addrs_opt is .None) {
+        fail pkg_types.IndexerError.Config(
+            "LIMIT_ORDERS_V3_ADDRESS and LIMIT_ORDERS_MANAGER_V3_ADDRESS need the V3 contracts to be configured"
+        )
+    }
+    let limit_orders_cfg = pkg_evm_addons.LimitOrdersProcessorConfig {
+        limit_orders_address: lo_addr,
+        limit_orders_manager_address: lom_addr,
+    }
+    pkg_evm_addons.validate_limit_orders_config(limit_orders_cfg)?
+
+    let processors: Vec<pkg_evm_core.EvmProcessor> = []
+    if v2_addrs_opt is .Some(v2) {
+        push_processors(mut processors, pkg_evm_core.create_log_processors_v2(pkg_evm_core.LogProcessorConfigV2 {
+            mev_capture_address: v2[0u64],
+            core_address: v2[1u64],
+            positions_address: v2[2u64],
+            oracle_address: v2[3u64],
+            twamm_address: v2[4u64],
+            orders_address: v2[5u64],
+            incentives_address: v2[6u64],
+            token_wrapper_factory_address: v2[7u64],
+        }))
+    }
+
+    if v3_addrs_opt is .Some(v3) {
+        let v3_core = v3[3u64]
+        let twamm_addrs = require_at_least_one_evm_address(
+            env,
+            "V3 TWAMM address",
+            ["TWAMM_V3_ADDRESS", "LEGACY_TWAMM_V3_ADDRESS"],
+        )?
+        let orders_addrs = require_at_least_one_evm_address(
+            env,
+            "V3 Orders address",
+            ["ORDERS_V3_ADDRESS", "LEGACY_ORDERS_V3_ADDRESS", "RECOMPILED_ORDERS_V3_ADDRESS"],
+        )?
+
+        let zsl_addrs: Vec<abi.Address20> = []
+        if zsl_pin is .Some(pin) {
+            zsl_addrs.push(pin.address)
+        }
+
+        push_processors(mut processors, pkg_evm_core.create_log_processors_v3(pkg_evm_core.LogProcessorConfigV3 {
+            mev_capture_address: v3[0u64],
+            mev_capture_v21_address: v21_ext,
+            boosted_fees_concentrated_address: v3[1u64],
+            boosted_fees_stableswap_address: v3[2u64],
+            core_address: v3_core,
+            oracle_address: v3[4u64],
+            twamm_addresses: move twamm_addrs,
+            orders_addresses: move orders_addrs,
+            incentives_address: v3[5u64],
+            token_wrapper_factory_address: v3[6u64],
+            auctions_address: .Some(v3[7u64]),
+            ve33_address,
+            ve_token_address,
+            ve33_positions_address,
+            zero_seed_launch_addresses: move zsl_addrs,
+            positions_contracts: move positions_v3_configs,
+        }))
+        if zsl_pin is .Some(pin) {
+            push_processors(mut processors, pkg_evm_addons.zero_seed_launch_processors(v3_core, pin)?)
+        }
+        if v21_ext is .Some(ext) {
+            processors.push(pkg_evm_addons.mev_capture_v21_processor(ext))
+        }
+        push_processors(mut processors, pkg_evm_addons.limit_orders_processors(limit_orders_cfg)?)
+    }
+
+    EvmIndexingBundle {
+        processors,
+        v3_core_address: v3_core_opt,
+        mev_capture_v21_extension: v21_ext,
+        zsl_pin,
+        limit_orders_cfg,
+    }
+}
+
+/// Counts total matched filter hits across all logs in an EVM block (`getPlannedEvents`).
+pub fn get_evm_planned_events(block: pkg_types.StreamEvmBlock) -> i32 {
+    let total: i32 = 0i32
+    for i in 0u64..block.logs.len() {
+        total += block.logs[i].filter_ids.len().to_i32()
+    }
+    total
+}
+
+/// Decodes every matched log in `block`. A log that nothing handles is an error, never skipped.
+pub fn dispatch_evm_block_ops(
+    bundle: EvmIndexingBundle,
+    block: pkg_types.StreamEvmBlock,
+) -> (Vec<pkg_types.DaoOp>, u64) fails { pkg_types.IndexerError } {
+    let ops: Vec<pkg_types.DaoOp> = []
+    let events_processed: u64 = 0u64
+    let block_number = block.header.number
+    for li in 0u64..block.logs.len() {
+        let log = block.logs[li]
+        let key = pkg_types.EventKey {
+            block_number,
+            transaction_index: log.transaction_index,
+            event_index: log.log_index,
+            emitter: log.address.to_u256(),
+            transaction_hash: log.transaction_hash,
+        }
+        for fi in 0u64..log.filter_ids.len() {
+            let fid = log.filter_ids[fi]
+            if fid == 0u32 || fid.to_u64() > bundle.processors.len() {
+                fail pkg_types.IndexerError.Validation("Invalid EVM filter id ${fid}")
+            }
+            events_processed += 1u64
+            let proc = bundle.processors[fid.to_u64() - 1u64]
+            match proc.kind {
+                .ZeroSeedLaunch => {
+                    let .Some(pin) = bundle.zsl_pin else {
+                        fail pkg_types.IndexerError.Config("Matched a ZeroSeedLaunch event without a configured pin")
+                    }
+                    let .Some(core) = bundle.v3_core_address else {
+                        fail pkg_types.IndexerError.Config("Matched a ZeroSeedLaunch event without V3 Core")
+                    }
+                    let .Some(op) = pkg_evm_addons.process_zero_seed_launch_log(pin, core, key, log)? else {
+                        fail pkg_types.IndexerError.Decode("Unhandled ZeroSeedLaunch log")
+                    }
+                    ops.push(move op)
+                }
+                .AnchorGateFailed => {
+                    let .Some(ext) = bundle.mev_capture_v21_extension else {
+                        fail pkg_types.IndexerError.Config("Matched a MEVCapture v2.1 event without the extension")
+                    }
+                    let .Some(core) = bundle.v3_core_address else {
+                        fail pkg_types.IndexerError.Config("Matched a MEVCapture v2.1 event without V3 Core")
+                    }
+                    ops.push(pkg_evm_addons.decode_anchor_gate_failed_log(ext, core, key, log)?)
+                }
+                .LimitOrders => {
+                    let .Some(op) = pkg_evm_addons.process_limit_orders_log(bundle.limit_orders_cfg, key, log)? else {
+                        fail pkg_types.IndexerError.Decode("Unhandled LimitOrders log")
+                    }
+                    ops.push(move op)
+                }
+                _ => {
+                    pkg_evm_core.decode_and_handle_into(proc, key, log, mut ops)?
+                }
+            }
+        }
+    }
+    (move ops, events_processed)
+}
+
+priv fn block_has_log_from(block: pkg_types.StreamEvmBlock, a: abi.Address20, b: abi.Address20) -> bool {
+    for i in 0u64..block.logs.len() {
+        let addr = block.logs[i].address
+        if addr == a || addr == b {
+            return true
+        }
+    }
+    false
+}
+
+pub fn record_mev_capture_v21_block_state(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    rpc_url: str,
+    extension: abi.Address20,
+    core_address: abi.Address20,
+    block_number: i64,
+    block_hash: uint.U256,
+    block_hash_hex: str,
+    registered_pools: [pkg_types.MevCaptureV21PoolRef],
+) needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let touched = pkg_db_stream.dao_get_mev_capture_v21_pools_touched_in_block(
+        mut conn,
+        chain_id,
+        extension.to_u256(),
+        core_address.to_u256(),
+        block_number,
+    )?
+    // Merge `registered_pools` and `touched` sorted/deduped by `pool_key_id`
+    let merged: Vec<pkg_types.MevCaptureV21PoolRef> = []
+    let seen = Map.new<i64, bool>()
+    for i in 0u64..registered_pools.len() {
+        let p = registered_pools[i]
+        if !seen.contains(p.pool_key_id) {
+            seen.insert(p.pool_key_id, true)
+            merged.push(p)
+        }
+    }
+    for i in 0u64..touched.len() {
+        let p = touched[i]
+        if !seen.contains(p.pool_key_id) {
+            seen.insert(p.pool_key_id, true)
+            merged.push(p)
+        }
+    }
+    if merged.is_empty() {
+        return
+    }
+
+    let _surcharges = pkg_db_stream.dao_insert_mev_capture_v21_swap_surcharges(
+        mut conn,
+        chain_id,
+        extension.to_u256(),
+        core_address.to_u256(),
+        block_number,
+    )?
+
+    if !pkg_db_stream.dao_has_mev_capture_v21_config(mut conn, chain_id, extension.to_u256())? {
+        let cfg = pkg_evm_addons.rpc_fetch_mev_capture_v21_config(rpc_url, extension, block_hash_hex)?
+        pkg_db_stream.dao_insert_mev_capture_v21_config(
+            mut conn,
+            chain_id,
+            extension.to_u256(),
+            block_number,
+            block_hash,
+            cfg,
+        )?
+    }
+
+    for i in 0u64..merged.len() {
+        let pool = merged[i]
+        let anchor = pkg_evm_addons.rpc_fetch_mev_capture_v21_anchor(
+            rpc_url,
+            extension,
+            pool.pool_id,
+            block_hash_hex,
+        )?
+        pkg_db_stream.dao_insert_mev_capture_v21_anchor_state(
+            mut conn,
+            chain_id,
+            pool.pool_key_id,
+            block_number,
+            block_hash,
+            anchor,
+        )?
+    }
+}
+
+/// Addresses that indexed launches announced, whose own events are watched.
+pub fn load_discovered(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    bundle: EvmIndexingBundle,
+) -> Set<abi.Address20> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let out = Set.new<abi.Address20>()
+    if pkg_evm_core.discovery_source(bundle.processors.view_of()) is .Some(source) {
+        let addresses = pkg_db_stream.dao_load_discovered_addresses(mut conn, chain_id, source)?
+        for i in 0u64..addresses.len() {
+            out.insert(addresses[i])
+        }
+    }
+    out
+}
+
+/// Writes everything `block` leads to, inside the block's transaction. `register_mev_pools` is set
+/// for the first block a worker writes, to pick up pools that were indexed before MEVCapture v2.1.
+pub fn write_evm_block_events(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    rpc_url: str,
+    bundle: EvmIndexingBundle,
+    block: pkg_types.StreamEvmBlock,
+    register_mev_pools: bool,
+) -> u64 needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let registered: Vec<pkg_types.MevCaptureV21PoolRef> = []
+    let .Some(ext) = bundle.mev_capture_v21_extension else {
+        return apply_evm_block_ops(mut conn, chain_id, bundle, block)?
+    }
+    let .Some(core) = bundle.v3_core_address else {
+        fail pkg_types.IndexerError.Config("MEVCapture v2.1 needs the V3 Core address")
+    }
+    if register_mev_pools {
+        registered = pkg_db_stream.dao_register_indexed_mev_capture_v21_pools(mut conn, chain_id, ext.to_u256(), core.to_u256())?
+    }
+    let events = apply_evm_block_ops(mut conn, chain_id, bundle, block)?
+    if !registered.is_empty() || block_has_log_from(block, core, ext) {
+        record_mev_capture_v21_block_state(
+            mut conn,
+            chain_id,
+            rpc_url,
+            ext,
+            core,
+            block.header.number,
+            block.header.hash,
+            block.header.hash_hex,
+            registered.view_of(),
+        )?
+    }
+    events
+}
+
+pub fn apply_evm_block_ops(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    bundle: EvmIndexingBundle,
+    block: pkg_types.StreamEvmBlock,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let (ops, events) = dispatch_evm_block_ops(bundle, block)?
+    for i in 0u64..ops.len() {
+        pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[i])?
+    }
+    events
+}

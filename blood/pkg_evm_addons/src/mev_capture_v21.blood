@@ -8,7 +8,7 @@ pub const MEV_CAPTURE_V21_MAX_FEE_LIMIT: u64 = 0x8000000000000000u64 // 1 << 63
 
 /// `keccak256("AnchorGateFailed(bytes32,uint8,uint8)")`
 pub fn anchor_gate_failed_topic() -> uint.U256 {
-    event_topic0("AnchorGateFailed(bytes32,uint8,uint8)")
+    pkg_evm_core.topic0_of("AnchorGateFailed(bytes32,uint8,uint8)")
 }
 
 /// Validates and returns the configured v2.1 extension address, refusing collisions
@@ -32,18 +32,8 @@ pub fn load_mev_capture_v21_address(
     .Some(addr)
 }
 
-pub fn mev_capture_v21_filters(extension: Option<abi.Address20>) -> Vec<EvmFilterDescriptor> {
-    let .Some(ext) = extension else {
-        return []
-    }
-    [
-        EvmFilterDescriptor {
-            address: ext,
-            topics: [.Some(anchor_gate_failed_topic())],
-            strict: false,
-            discovered_by: .None,
-        }
-    ]
+pub fn mev_capture_v21_processor(extension: abi.Address20) -> pkg_evm_core.EvmProcessor {
+    pkg_evm_core.make_topic0_proc(extension, anchor_gate_failed_topic(), .AnchorGateFailed)
 }
 
 // ---------------------------------------------------------------------------
@@ -98,19 +88,6 @@ pub fn encode_get_anchor_call(pool_id: uint.U256) -> Vec<u8> {
     out
 }
 
-pub fn encode_mev_capture_v21_config(config: pkg_types.MevCaptureV21ConfigData) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(8u64 * 32u64)
-    push_u64_word(mut out, config.half_life.to_u64())
-    push_u64_word(mut out, config.slope_k.to_u64())
-    push_u64_word(mut out, config.segment_exp.to_u64())
-    push_u64_word(mut out, config.segment_width_multiplier.to_u64())
-    push_u64_word(mut out, config.j_lin.to_u64())
-    push_u256_word(mut out, config.max_fee)
-    push_u64_word(mut out, config.clamp_ticks.to_u64())
-    push_u64_word(mut out, config.m_gate.to_u64())
-    out
-}
-
 /// Strictly decodes the 8-word static tuple returned by `MEVCaptureV21.getConfig()`.
 pub fn decode_mev_capture_v21_config(
     data: [u8],
@@ -139,29 +116,8 @@ pub fn decode_mev_capture_v21_config(
         clamp_ticks,
         m_gate,
     }
-    let reencoded = encode_mev_capture_v21_config(cfg)
-    if reencoded.len() != data.len() {
-        fail pkg_types.IndexerError.Decode("getConfig: non-canonical ABI encoding")
-    }
-    for i in 0u64..data.len() {
-        if reencoded[i] != data[i] {
-            fail pkg_types.IndexerError.Decode("getConfig: non-canonical ABI encoding")
-        }
-    }
     validate_mev_capture_v21_config(cfg)?
     cfg
-}
-
-pub fn encode_mev_capture_v21_anchor(anchor: pkg_types.MevCaptureV21AnchorData) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(7u64 * 32u64)
-    push_u64_word(mut out, anchor.last_update_time.to_u64())
-    push_u64_word(mut out, anchor.l_ref_time.to_u64())
-    push_u64_word(mut out, anchor.last_pos_time.to_u64())
-    push_u64_word(mut out, anchor.l_ref_bits.to_u64())
-    push_u64_word(mut out, anchor.snap_bits.to_u64())
-    push_u64_word(mut out, anchor.l_ref_raise_time.to_u64())
-    push_i64_word(mut out, anchor.anchor_x16)
-    out
 }
 
 /// Strictly decodes the 7-word return value of `MEVCaptureV21.getAnchor(bytes32)`.
@@ -181,7 +137,7 @@ pub fn decode_mev_capture_v21_anchor(
     let l_ref_raise_time = read_u32_word_strict(data, 5u64 * 32u64, "getAnchor.lRefRaiseTime")?.to_i64()
     let anchor_x16 = read_i64_word_strict(data, 6u64 * 32u64, "getAnchor.anchorX16")?
 
-    let anchor = pkg_types.MevCaptureV21AnchorData {
+    pkg_types.MevCaptureV21AnchorData {
         last_update_time,
         l_ref_time,
         last_pos_time,
@@ -190,13 +146,6 @@ pub fn decode_mev_capture_v21_anchor(
         l_ref_raise_time,
         anchor_x16,
     }
-    let reencoded = encode_mev_capture_v21_anchor(anchor)
-    for i in 0u64..data.len() {
-        if reencoded[i] != data[i] {
-            fail pkg_types.IndexerError.Decode("getAnchor: non-canonical ABI encoding")
-        }
-    }
-    anchor
 }
 
 /// Strictly decodes `AnchorGateFailed(bytes32 indexed poolId, uint8 lObs, uint8 eRef)`

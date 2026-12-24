@@ -48,6 +48,46 @@ priv fn make_raw_log(
 // 1. Verify EVERY single Solidity event topic0 hash against std.crypto.keccak256
 // ---------------------------------------------------------------------------
 
+priv const TOPIC_POOL_INITIALIZED_HEX: str = "0x5e4688b340694b7c7fd30047fd082117dc46e32acfbf81a44bb1fac0ae65154d"
+priv const TOPIC_V2_POSITION_UPDATED_HEX: str = "0xa2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c"
+priv const TOPIC_V2_POSITION_FEES_COLLECTED_HEX: str = "0xbb3992d83c721f12a8f32242e0d21c3613949c6a69d2a35deecdf6943a61c8b2"
+priv const TOPIC_PROTOCOL_FEES_WITHDRAWN_HEX: str = "0x8fc241308ffc17817e6a8c6a52a8f7cd4931dfca0c539fd35a630311c7e4c57b"
+priv const TOPIC_FEES_ACCUMULATED_HEX: str = "0xf7e050d866774820d81a86ca676f3afe7bc72603ee893f82e99c08fbde39af6c"
+priv const TOPIC_EXTENSION_REGISTERED_HEX: str = "0xec1256266e470abb868620c851f6bde2a3ff602549dcad318ab9ccfcb2977f14"
+priv const TOPIC_ERC721_TRANSFER_HEX: str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+priv const TOPIC_V2_ORDER_UPDATED_HEX: str = "0x7c8a7287149dd38ccf269c60c4074a91adb99a9df90bff524e1f75d3e99e1b0b"
+priv const TOPIC_V2_ORDER_PROCEEDS_WITHDRAWN_HEX: str = "0x7fce005f86d524b780c41f8bf45b002bef31a9d576e64498b27aedef4ff7220a"
+priv const TOPIC_INCENTIVES_FUNDED_HEX: str = "0x15cbc3785d6c225df42bdfaec854f81d0afcccdcefaeabef19179ed59d52f3d5"
+priv const TOPIC_INCENTIVES_REFUNDED_HEX: str = "0xd6206cb67c5fd50198d5d210338167aed7b5ec0c9ada8ca37adb3f74ea03395d"
+priv const TOPIC_TOKEN_WRAPPER_DEPLOYED_HEX: str = "0xd156160e7e47c8bdc4102917387c735d32cac065a445a0389a8952835f77478c"
+priv const TOPIC_V3_POSITION_UPDATED_HEX: str = "0x704b3ab4a76158ad4d66625a2a43be81edbffd24630e8fde5174e97035370a07"
+priv const TOPIC_V3_POSITION_FEES_COLLECTED_HEX: str = "0xd76ec32fbc3f07c70828b4f94343ee73279d0e8d4d2f28b018a4e67f37497753"
+priv const TOPIC_POOL_BOOSTED_HEX: str = "0x2e7673084df1be3c83415d000644819451eb77966bda2a98c67d31dee56ebe66"
+priv const TOPIC_AUCTION_COMPLETED_HEX: str = "0x2d50ec660e39ff48690ec5ef501c1df8110c6d30b38adfec2995a319358a130d"
+priv const TOPIC_AUCTION_FUNDS_ADDED_HEX: str = "0x5e903e9ddb719f1714bc8780c5156eec7492104d2dde2aa280310d4f7e8d0ce8"
+priv const TOPIC_BOOST_STARTED_HEX: str = "0x9e7c14ac24847369f48b68eb1f9f041ebe1f648093f9392c8991f929025d211b"
+priv const TOPIC_CREATOR_PROCEEDS_COLLECTED_HEX: str = "0xb75a46bbbb7e0009c4fdbf46dda025b371c337f652d7d0df1c4e7ceb437c07a9"
+priv const TOPIC_V3_ORDER_UPDATED_HEX: str = "0x8c8c473f31171bbd0f7702c5c4b1f7167c5f452722221d077b38fcf066624083"
+priv const TOPIC_V3_ORDER_PROCEEDS_WITHDRAWN_HEX: str = "0x31d26f11bb53cdacb84bf1c4daef5696f62c14d2eb3e05ec5679d62b24097b8e"
+priv const TOPIC_VE33_STAKE_CHANGED_HEX: str = "0xe30a8323d4882743c752c0b61e6da19a7e15afea9f3c981a1a086db1a6bffe59"
+priv const TOPIC_VE33_VOTE_WEIGHT_APPLIED_HEX: str = "0xc4004428c51fff8ba2e6eecd21dc7d2cfe349f256f2d98acb137a72d55de6960"
+priv const TOPIC_VE33_POOL_FEES_ACCOUNTED_HEX: str = "0x23ae092c9dd23f53abf5116513af892e1836000eca8f93733c03bb182be9b4d2"
+priv const TOPIC_VE33_POOL_FEES_CLAIMED_HEX: str = "0x26650f1483531e928b75354f3e8f908cbcc0d84f1d6d11a1c608155a7ce996ec"
+priv const TOPIC_VE33_EMISSIONS_SCHEDULED_HEX: str = "0xaad4f405839f8758804fbbf8981d213da9cfe9d0e0e7cdaac48718f26977eea2"
+priv const TOPIC_VE33_POOL_EMISSIONS_ACCRUED_HEX: str = "0x1c496d1d044c3c56bc013ba0ca2ea50152732330b9529be0368bad6f1d1f22e1"
+priv const TOPIC_VE33_REWARDS_CLAIMED_HEX: str = "0x8d77ba9053ca52d3ea8052b0f50c82694f9a09f4fde822c5c262becb2885183b"
+
+/// Decodes and handles a matched EVM log, returning all `DaoOp`s in exact execution order.
+priv fn decode_and_handle(
+    proc: EvmProcessor,
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+) -> Vec<pkg_types.DaoOp> fails { pkg_types.IndexerError } {
+    let ops: Vec<pkg_types.DaoOp> = []
+    decode_and_handle_into(proc, key, log, mut ops)?
+    ops
+}
+
 test "all V2 and V3 topic0 constants match std crypto keccak256" {
     assert abi.format_fixed_hex_32(topic0_of(SIG_POOL_INITIALIZED).to_be_bytes()) == TOPIC_POOL_INITIALIZED_HEX
     assert abi.format_fixed_hex_32(topic0_of(SIG_V2_POSITION_UPDATED).to_be_bytes()) == TOPIC_V2_POSITION_UPDATED_HEX
@@ -266,7 +306,7 @@ test "normalize v2 pool key handles concentrated and legacy stableswap" {
 // 5. Protocol fees and positions fee config
 // ---------------------------------------------------------------------------
 
-test "protocol fees compute fee and withdrawal delta without overflow" {
+test "protocol fees compute without overflow" {
     let half = EVM_POOL_FEE_DENOMINATOR.shr(1u64)
     assert compute_fee_default(uint.U256.ZERO, uint.U256.ZERO)? == uint.U256.ZERO
     assert compute_fee_default(uint.U256.ONE.shl(128u64), uint.U256.ZERO)? == uint.U256.ZERO
@@ -281,14 +321,6 @@ test "protocol fees compute fee and withdrawal delta without overflow" {
     let fee_eq = try { compute_fee_default(uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? }
     assert fee_eq is .Err(_)
 
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), half, uint.U256.ZERO, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.ZERO
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.ZERO, half, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.ZERO
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), half, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.from_u64(50u64)
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), uint.U256.ZERO, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.ZERO
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), half, uint.U256.from_u64(10u64), EVM_POOL_FEE_DENOMINATOR)? == uint.U256.from_u64(5u64)
-
-    let neg = try { calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(-1i64), uint.U256.ZERO, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? }
-    assert neg is .Err(_)
 }
 
 test "parse positions protocol fee configs handles valid and invalid entries" {
@@ -432,15 +464,7 @@ test "v3 processor deduplicates addresses and preserves filter id order" {
             PositionsContractProtocolFeeConfig { address: pos_other, swap_protocol_fee: uint.U256.ZERO, withdrawal_protocol_fee_divisor: uint.U256.ZERO },
             PositionsContractProtocolFeeConfig { address: pos_other, swap_protocol_fee: uint.U256.ZERO, withdrawal_protocol_fee_divisor: uint.U256.ZERO },
         ],
-        extra_zero_seed_launch_processors: [EvmProcessor { address: abi.Address20.with_last_byte(0xaa), discovered_by: .None, topics: [], strict: true, kind: .ExternalSlot { tag: "zsl" } }],
-        extra_mev_capture_v21_processors: [EvmProcessor { address: abi.Address20.with_last_byte(0xbb), discovered_by: .None, topics: [], strict: true, kind: .ExternalSlot { tag: "v21" } }],
-        extra_limit_orders_processors: [EvmProcessor { address: abi.Address20.with_last_byte(0xcc), discovered_by: .None, topics: [], strict: true, kind: .ExternalSlot { tag: "lo" } }],
     })
-    let filters = log_stream_filters(procs)
-    assert filters.len() == procs.len()
-    for i in 0u64..filters.len() {
-        assert filters[i].id == (i + 1u64).to_u32()
-    }
     let count_addr = 0u64
     let twamm_cnt = 0u64
     let orders_cnt = 0u64
@@ -458,11 +482,6 @@ test "v3 processor deduplicates addresses and preserves filter id order" {
     assert orders_cnt == 1u64
     assert ve_pos_cnt == 1u64
     assert pos_other_cnt == 1u64
-    // Last 3 filters are hook slots in exact order: zsl, v21, lo
-    let n = procs.len()
-    assert procs[n - 3u64].kind == .ExternalSlot { tag: "zsl" }
-    assert procs[n - 2u64].kind == .ExternalSlot { tag: "v21" }
-    assert procs[n - 1u64].kind == .ExternalSlot { tag: "lo" }
 }
 
 // ---------------------------------------------------------------------------
@@ -482,10 +501,10 @@ test "log stream discovers addresses before matching same transaction logs" {
         topic0: created,
         topic_index: 2u64,
     }
-    let filters: Vec<LogStreamFilter> = [
-        LogStreamFilter { id: 1u32, address: factory, topics: [.Some(created)], strict: false, discovered_by: .None },
-        LogStreamFilter { id: 2u32, address: factory, topics: [.Some(transfer)], strict: false, discovered_by: .Some(source) },
-        LogStreamFilter { id: 3u32, address: factory, topics: [.Some(approval)], strict: false, discovered_by: .Some(source) },
+    let filters: Vec<EvmProcessor> = [
+        EvmProcessor { address: factory, topics: [.Some(created)], strict: false, discovered_by: .None, kind: .Erc721Transfer },
+        EvmProcessor { address: factory, topics: [.Some(transfer)], strict: false, discovered_by: .Some(source), kind: .Erc721Transfer },
+        EvmProcessor { address: factory, topics: [.Some(approval)], strict: false, discovered_by: .Some(source), kind: .Erc721Transfer },
     ]
     let bh10 = uint.U256.from_u64(10u64)
     let bh11 = uint.U256.from_u64(11u64)
@@ -495,7 +514,9 @@ test "log stream discovers addresses before matching same transaction logs" {
         make_raw_log(10i64, 2i64, factory, [created, uint.U256.ONE, token.to_u256()], bh10),
         make_raw_log(11i64, 0i64, token, [approval, factory.to_u256(), factory.to_u256()], bh11),
     ]
-    let blocks = group_logs_by_block(logs, filters, DiscoveredAddresses.empty())?
+    let tokens = Set.new<abi.Address20>()
+    tokens.insert(token)
+    let blocks = group_logs_by_block(move logs, filters, tokens)?
     assert blocks.len() == 2u64
     assert blocks[0u64].header.number == 10i64
     assert blocks[0u64].logs.len() == 3u64
@@ -514,76 +535,28 @@ test "log stream discovers addresses before matching same transaction logs" {
         make_raw_log(10i64, 0i64, factory, [created], uint.U256.from_u64(10u64)),
         make_raw_log(10i64, 1i64, factory, [created], uint.U256.from_u64(99u64)),
     ]
-    let mixed = try { group_logs_by_block(bad_logs, filters, DiscoveredAddresses.empty())? }
+    let mixed = try { group_logs_by_block(move bad_logs, filters, Set.new<abi.Address20>())? }
     assert mixed is .Err(_)
 
-    // Index >= 65536 must fail closed
+    // An index that an event ID cannot hold must fail closed
     let bad_idx: Vec<RawEvmLog> = [
-        make_raw_log(10i64, 65_536i64, factory, [created], uint.U256.from_u64(10u64)),
+        make_raw_log(10i64, 4_294_967_296i64, factory, [created], uint.U256.from_u64(10u64)),
     ]
-    let ovf = try { group_logs_by_block(bad_idx, filters, DiscoveredAddresses.empty())? }
+    let ovf = try { group_logs_by_block(move bad_idx, filters, Set.new<abi.Address20>())? }
     assert ovf is .Err(_)
+
+    // A later log of an earlier transaction could share its event ID, so it must fail closed
+    let first = make_raw_log(10i64, 0i64, factory, [created], uint.U256.from_u64(10u64))
+    let second = make_raw_log(10i64, 1i64, factory, [created], uint.U256.from_u64(10u64))
+    first.transaction_index = 1i64
+    second.transaction_index = 0i64
+    let unordered = try { group_logs_by_block([first, second], filters, Set.new<abi.Address20>())? }
+    assert unordered is .Err(_)
 }
 
 // ---------------------------------------------------------------------------
-// 8. RPC envelope, URL validation, EIP-1898 eth_call, and StickyRpc offline tests
+// 8. RPC envelope, URL validation, EIP-1898 eth_call, and log decoding tests
 // ---------------------------------------------------------------------------
-
-test "evm rpc envelope and url validation" {
-    let urls = require_evm_rpc_urls(.Some("https://eth.example.com/a, https://eth.llamarpc.com/b"))?
-    assert urls.len() == 2u64
-    assert is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/secret") == true
-    assert is_alchemy_rpc_url("https://eth.llamarpc.com") == false
-    let alc_err = try { assert_alchemy_log_range(["https://eth-mainnet.g.alchemy.com/v2/abc"], 10_001i64, "GET_LOGS_RANGE_SIZE")? }
-    assert alc_err is .Err(_)
-
-    let bad_id = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x1\"}")? }
-    assert bad_id is .Err(_)
-    let both = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\",\"error\":{\"code\":-32000,\"message\":\"oops\"}}")? }
-    assert both is .Err(_)
-    let rpc_err = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32005,\"message\":\"limit\"}}")? }
-    assert rpc_err is .Err(_)
-    assert parse_chain_id_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")? == 4663i64
-}
-
-test "sticky rpc refuses wrong chain id and fails over on read error" {
-    let ep_a = StickyEndpoint {
-        label: "http://a.test",
-        url: "http://a.test/rpc",
-        suspect_log_count: 10_000u64,
-    }
-    let ep_b = StickyEndpoint {
-        label: "http://b.test",
-        url: "http://b.test/rpc",
-        suspect_log_count: 20_000u64,
-    }
-    let eps: Vec<StickyEndpoint> = [ep_a, ep_b]
-    let sticky = StickyRpc.new(move eps, StickyRpcOptions.defaults(4663i64), 1_000_000i64)?
-
-    // Wrong chainId must fail immediately
-    let wrong_res = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/rpc", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}")
-        try { sticky.start(1_000_000i64)? }
-    }
-    assert wrong_res is .Err(_)
-    match wrong_res {
-        .Err(e) => assert is_wrong_chain_id_error(e),
-        .Ok(_) => assert false,
-    }
-
-    // Valid startup & suspect log count check
-    let eps2: Vec<StickyEndpoint> = [
-        StickyEndpoint { label: "http://a.test", url: "http://a.test/a", suspect_log_count: 10_000u64 },
-        StickyEndpoint { label: "http://b.test", url: "http://b.test/b", suspect_log_count: 20_000u64 },
-    ]
-    let sticky2 = StickyRpc.new(move eps2, StickyRpcOptions.defaults(4663i64), 1_000_000i64)?
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
-        sticky2.start(1_000_000i64)?
-    }
-    assert sticky2.current_index() == 0u64
-    assert sticky2.current_suspect_log_count() == 10_000u64
-}
 
 test "strict abi address rejects non zero upper padding bytes" {
     let bad_word: [u8; 32] = [0u8; 32]
@@ -652,96 +625,23 @@ test "v2 core pool initialized emits mev capture pool key when extension matches
 }
 
 test "parse block and log responses" {
-    let block_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0xa\",\"hash\":\"0xABCDEF0000000000000000000000000000000000000000000000000000000001\",\"timestamp\":\"0x65f00000\",\"baseFeePerGas\":\"0x3b9aca00\"}}"
-    let .Some(head) = parse_block_response(block_json)? else { assert false; return }
+    let block_json = "{\"number\":\"0xa\",\"hash\":\"0xABCDEF0000000000000000000000000000000000000000000000000000000001\",\"timestamp\":\"0x65f00000\",\"baseFeePerGas\":\"0x3b9aca00\"}"
+    let .Some(head) = parse_block_result(block_json)? else { assert false; return }
     assert head.number == 10i64
     assert head.hash_hex == "0xabcdef0000000000000000000000000000000000000000000000000000000001"
     assert head.timestamp_ms == 0x65f00000i64 * 1000i64
     assert head.base_fee_per_gas == .Some(uint.U256.from_u64(1_000_000_000u64))
 
-    assert parse_block_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}")? is .None
+    assert parse_block_result("null")? is .None
 
-    let logs_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"topics\":[\"0x00000000000000000000000000000000000000000000000000000000000000bb\"],\"data\":\"0x1234\",\"blockHash\":\"0x000000000000000000000000000000000000000000000000000000000000000a\",\"blockNumber\":\"0xa\",\"blockTimestamp\":\"0x10\",\"transactionHash\":\"0x00000000000000000000000000000000000000000000000000000000000000cc\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]}"
-    let logs = parse_get_logs_response(logs_json)?
+    let logs_json = "[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"topics\":[\"0x00000000000000000000000000000000000000000000000000000000000000bb\"],\"data\":\"0x1234\",\"blockHash\":\"0x000000000000000000000000000000000000000000000000000000000000000a\",\"blockNumber\":\"0xa\",\"blockTimestamp\":\"0x10\",\"transactionHash\":\"0x00000000000000000000000000000000000000000000000000000000000000cc\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]"
+    let logs = parse_logs_result(logs_json)?
     assert logs.len() == 1u64
     assert logs[0u64].block_number == 10i64
     assert logs[0u64].block_timestamp_sec == .Some(16i64)
     assert logs[0u64].transaction_index == 1i64
     assert logs[0u64].log_index == 2i64
     assert logs[0u64].data == [0x12u8, 0x34u8]
-}
-
-test "sticky rpc stale head switch behind cursor reject and failback" {
-    let now_ms: i64 = 10_000_000i64
-    let fresh_ts_hex = abi.format_hex_u64(((now_ms - 5_000i64) / 1000i64).to_u64())
-    let fresh_head_a = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0x64\",\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000064\",\"timestamp\":\"${fresh_ts_hex}\"}}"
-    let ahead_head_b = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0xc8\",\"hash\":\"0x00000000000000000000000000000000000000000000000000000000000000c8\",\"timestamp\":\"${fresh_ts_hex}\"}}"
-
-    let eps: Vec<StickyEndpoint> = [
-        StickyEndpoint { label: "http://a.test", url: "http://a.test/a", suspect_log_count: 10_000u64 },
-        StickyEndpoint { label: "http://b.test", url: "http://b.test/b", suspect_log_count: 25_000u64 },
-    ]
-    let opts = StickyRpcOptions {
-        expected_chain_id: 4663i64,
-        stale_head_ms: 120_000i64,
-        failback_ms: 1_000i64,
-        probe_interval_ms: 30_000i64,
-    }
-    let sticky = StickyRpc.new(move eps, opts, now_ms)?
-    let stale_head = pkg_types.ChainHead {
-        number: 100i64,
-        hash_hex: "0x0000000000000000000000000000000000000000000000000000000000000064",
-        hash: uint.U256.from_u64(100u64),
-        timestamp_ms: now_ms - 200_000i64,
-        base_fee_per_gas: .None,
-    }
-
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
-        sticky.start(now_ms)?
-    }
-    assert sticky.current_index() == 0u64
-
-    // Pre-mark B verified (verification itself is tested separately against wrong & valid chainIds)
-    // because `Client.Stub` matches static routes by path rather than request body.
-    let _ = std.Vec.replace(mut sticky.verified, 1u64, true) ?? false
-
-    // Stale head -> switch to B (200 > 100)
-    let switched = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/b", 200u16, ahead_head_b)
-        sticky.before_tick(TickSignal {
-            cursor_block: 100i64,
-            last_read_failed: false,
-            last_head: .Some(stale_head.clone_val()),
-        }, now_ms)?
-    }
-    assert switched == true
-    assert sticky.current_index() == 1u64
-    assert sticky.current_suspect_log_count() == 25_000u64
-
-    // Failback probe when A is behind cursor (100 < 150) must stay on B
-    let stayed = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/a", 200u16, fresh_head_a.clone())
-        sticky.before_tick(TickSignal {
-            cursor_block: 150i64,
-            last_read_failed: false,
-            last_head: .None,
-        }, now_ms + 2_000i64)?
-    }
-    assert stayed == false
-    assert sticky.current_index() == 1u64
-
-    // Failback probe after cooldown when A >= cursor must switch back to A
-    let failed_back = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/a", 200u16, fresh_head_a)
-        sticky.before_tick(TickSignal {
-            cursor_block: 90i64,
-            last_read_failed: false,
-            last_head: .None,
-        }, now_ms + 40_000i64)?
-    }
-    assert failed_back == true
-    assert sticky.current_index() == 0u64
 }
 
 test "v3 positions protocol fee withholding and ve33 vote weight applied" {
@@ -904,38 +804,21 @@ test "v3 positions protocol fee withholding and ve33 vote weight applied" {
     assert deduped[1u64].address == other_addr
 }
 
-test "tls 1.2 curl fallback config escaping trailer parsing and error helpers" {
-    assert pkg_types.escape_curl_config_quoted("https://example.test/v1/abc\"def\\ghi\n") == "https://example.test/v1/abc\\\"def\\\\ghi\\n"
-    let parsed = pkg_types.parse_curl_status_trailer("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x38\"}\n__HTTP_STATUS__:200")
-    let .Some((code, body)) = parsed else { assert false; return }
-    assert code == 200u16
-    assert body == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x38\"}"
-
-    // Non-ASCII multibyte UTF-8 characters (`límite`, `…`, `日本語`, 4-byte emoji) right before the trailer MUST NOT trap!
-    let utf8_body = "{\"error\":\"límite excedido … 日本語 🚀\"}"
-    let parsed_utf8 = pkg_types.parse_curl_status_trailer("${utf8_body}\n__HTTP_STATUS__:429")
-    let .Some((u_code, u_body)) = parsed_utf8 else { assert false; return }
-    assert u_code == 429u16
-    assert u_body == utf8_body
-
-    assert pkg_types.parse_curl_status_trailer("no trailer límite … 🚀") is .None
-    assert pkg_types.is_tls12_server_hello_err("tls closed: Error.Alert { code: 0, at: Phase.ServerHello }") == true
-    assert pkg_types.is_tls12_server_hello_err("Error.Protocol { rule: ..., at: Phase.ServerHello }") == true
-    assert pkg_types.is_tls12_server_hello_err("connection refused") == false
+test "error previews are short and valid UTF-8" {
     assert pkg_types.sanitize_http_error_preview("  {\n  \"error\": \"Too Many Requests límite …\" \t }\n", 80u64) == "{ \"error\": \"Too Many Requests límite …\" }"
     // Truncating across multibyte UTF-8 boundaries must retreat to a valid codepoint boundary
     let trunc_utf8 = pkg_types.sanitize_http_error_preview("límite … 🚀🚀🚀🚀🚀🚀🚀", 14u64)
     assert trunc_utf8.ends_with("...")
     assert pkg_types.log_level_rank(pkg_types.EnvMap.empty()) == 2u8
 
-    // `format_evm_http_status_err` MUST redact URL, JSON-escaped `\/` URL, bare key-shaped tokens,
+    // `pkg_types.http_status_error` MUST redact URL, JSON-escaped `\/` URL, bare key-shaped tokens,
     // and query values BEFORE the 200-byte preview cut so a key straddling byte 200 never leaks!
     let secret_key = "SuperSecretApiKey9876543210ABCDEF"
     let q_secret = "QuerySecretToken1234567890XYZ"
     let rpc_url = "https://arb.provider.test/custom/${secret_key}?customParam=${q_secret}"
     let pad_185 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     let err_with_boundary_key = "${pad_185} url=https:\\/\\/arb.provider.test\\/custom\\/${secret_key}?customParam=${q_secret} bare=${secret_key} q=${q_secret}"
-    let formatted = format_evm_http_status_err(429u16, rpc_url, err_with_boundary_key)
+    let formatted = pkg_types.http_status_error(429u16, rpc_url, err_with_boundary_key)
     let f_str = "${formatted}"
     assert !f_str.contains(secret_key)
     assert !f_str.contains("SuperSecret")
@@ -948,7 +831,7 @@ test "non-array RPC records cannot advance an empty range" {
     for i in 0u64..invalid.len() {
         let value = invalid[i]
         let rejected = try {
-            let _ = parse_get_logs_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${value}}")?
+            let _ = parse_logs_result("${value}")?
             false
         } catch {
             pkg_types.IndexerError.Rpc(_) => true,
@@ -956,4 +839,30 @@ test "non-array RPC records cannot advance an empty range" {
         }
         assert rejected
     }
+}
+
+test "a log without topics is refused, not taken for a log that matches nothing" {
+    let hash = "0x1111111111111111111111111111111111111111111111111111111111111111"
+    let rest = "\"address\":\"0x0000000000000000000000000000000000000001\",\"data\":\"0x\",\"blockHash\":\"${hash}\",\"blockNumber\":\"0x1\",\"transactionHash\":\"${hash}\",\"transactionIndex\":\"0x0\",\"logIndex\":\"0x0\""
+    let with_topics = parse_logs_result("[{\"topics\":[],${rest}}]")?
+    assert with_topics.len() == 1u64
+    let without = try { parse_logs_result("[{${rest}}]")? }
+    assert without is .Err(_)
+}
+
+test "Alchemy ranges are capped" {
+    assert(is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/abc"))
+    assert(is_alchemy_rpc_url("https://alchemyapi.io/v2/abc"))
+    assert(!is_alchemy_rpc_url("https://rpc.example/v2/abc"))
+
+    let url = "https://eth-mainnet.g.alchemy.com/v2/abc"
+    let ok_cap = try { assert_alchemy_log_range(url, 10_000i64, "GET_LOGS_RANGE_SIZE")?; true } catch { _ => false }
+    assert(ok_cap)
+
+    let over_cap = false
+    let _ = try { assert_alchemy_log_range(url, 10_001i64, "GET_LOGS_RANGE_SIZE")? } catch {
+        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("10000")); over_cap = true }
+        _ => assert(false),
+    }
+    assert(over_cap)
 }

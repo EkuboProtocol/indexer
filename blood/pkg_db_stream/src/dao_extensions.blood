@@ -27,8 +27,8 @@ pub fn dao_insert_twamm_order_updated(
         pkg_types.param_numeric_u256(ev.salt),
         pkg_types.param_numeric_i256(delta0),
         pkg_types.param_numeric_i256(delta1),
-        pkg_types.param_timestamptz_sec(ev.order_key.start_time_sec),
-        pkg_types.param_timestamptz_sec(ev.order_key.end_time_sec),
+        pkg_types.param_timestamptz_sec(ev.start_time_sec),
+        pkg_types.param_timestamptz_sec(ev.end_time_sec),
         pkg_types.param_bool(ev.is_selling_token1),
     ]
     let sql = "INSERT INTO twamm_order_updates (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, sale_rate_delta0, sale_rate_delta1, start_time, end_time, is_selling_token1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $9, $10, $11, $12, $13, $14, $15)"
@@ -56,8 +56,8 @@ pub fn dao_insert_twamm_order_proceeds_withdrawn(
         pkg_types.param_numeric_u256(ev.salt),
         pkg_types.param_numeric_u256(amount0),
         pkg_types.param_numeric_u256(amount1),
-        pkg_types.param_timestamptz_sec(ev.order_key.start_time_sec),
-        pkg_types.param_timestamptz_sec(ev.order_key.end_time_sec),
+        pkg_types.param_timestamptz_sec(ev.start_time_sec),
+        pkg_types.param_timestamptz_sec(ev.end_time_sec),
         pkg_types.param_bool(ev.is_selling_token1),
     ]
     let sql = "INSERT INTO twamm_proceeds_withdrawals (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, amount0, amount1, start_time, end_time, is_selling_token1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $9, $10, $11, $12, $13, $14, $15)"
@@ -1103,70 +1103,12 @@ pub fn dao_insert_evm_limit_order_set_batch(
     insert_limit_order_level_deltas(mut conn, chain_id, key, event_id, ev.token0, ev.token1, ev.level_deltas)?
 }
 
-pub fn dao_load_limit_order_synced_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    emitter: uint.U256,
-) -> Option<i64> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_numeric_u256(emitter)]
-    let res = dao_query_checked(
-        mut conn,
-        "SELECT synced_block_number FROM limit_order_sync_state WHERE chain_id = $1 AND emitter = $2",
-        params,
-        "loadLimitOrderSyncedBlock",
-    )?
-    if res.rows.is_empty() {
-        return .None
-    }
-    .Some(pkg_types.cell_req_i64(res.rows[0u64], 0u64, "synced_block_number")?)
-}
-
-pub fn dao_upsert_limit_order_synced_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    emitter: uint.U256,
-    synced_block_number: i64,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 3] = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(emitter),
-        pkg_types.param_i64(synced_block_number),
-    ]
-    let _ = dao_exec_checked(
-        mut conn,
-        "INSERT INTO limit_order_sync_state (chain_id, emitter, synced_block_number) VALUES ($1, $2, $3) ON CONFLICT (chain_id, emitter) DO UPDATE SET synced_block_number = EXCLUDED.synced_block_number WHERE EXCLUDED.synced_block_number > limit_order_sync_state.synced_block_number",
-        params,
-        "upsertLimitOrderSyncedBlock",
-    )?
-}
-
-pub fn dao_advance_limit_order_synced_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    emitter: uint.U256,
-    synced_block_number: i64,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 3] = [
-        pkg_types.param_i64(synced_block_number),
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(emitter),
-    ]
-    let _ = dao_exec_checked(
-        mut conn,
-        "UPDATE limit_order_sync_state SET synced_block_number = $1 WHERE chain_id = $2 AND emitter = $3 AND synced_block_number < $1",
-        params,
-        "advanceLimitOrderSyncedBlock",
-    )?
-}
-
 // ---------------------------------------------------------------------------
 // ZeroSeedLaunch
 // ---------------------------------------------------------------------------
 
 priv struct ZeroSeedLaunchInfo {
     controller: uint.U256
-    token0: uint.U256
-    token1: uint.U256
     current_owner: Option<uint.U256>
 }
 
@@ -1203,7 +1145,7 @@ priv fn load_zero_seed_launch(
     let params: [pg.Param; 1] = [pkg_types.param_i64(pool_key_id)]
     let res = dao_query_checked(
         mut conn,
-        "SELECT c.controller, pk.token0, pk.token1, s.current_owner FROM zero_seed_launch_created c JOIN pool_keys pk USING (pool_key_id) JOIN zero_seed_launch_states s USING (pool_key_id) WHERE c.pool_key_id = $1",
+        "SELECT c.controller, s.current_owner FROM zero_seed_launch_created c JOIN zero_seed_launch_states s USING (pool_key_id) WHERE c.pool_key_id = $1",
         params,
         "zeroSeedLaunch",
     )?
@@ -1213,34 +1155,8 @@ priv fn load_zero_seed_launch(
     let row = res.rows[0u64]
     ZeroSeedLaunchInfo {
         controller: pkg_types.cell_req_u256(row, 0u64, "controller")?,
-        token0: pkg_types.cell_req_u256(row, 1u64, "token0")?,
-        token1: pkg_types.cell_req_u256(row, 2u64, "token1")?,
-        current_owner: pkg_types.cell_opt_u256(row, 3u64, "current_owner")?,
+        current_owner: pkg_types.cell_opt_u256(row, 1u64, "current_owner")?,
     }
-}
-
-priv fn zero_seed_launch_event_exists(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    table_name: str,
-    key: pkg_types.EventKey,
-) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 4] = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_i64(key.block_number),
-        pkg_types.param_i32(key.transaction_index),
-        pkg_types.param_i32(key.event_index),
-    ]
-    let res = dao_query_checked(
-        mut conn,
-        "SELECT EXISTS (SELECT 1 FROM ${table_name} WHERE chain_id = $1 AND block_number = $2 AND transaction_index = $3 AND event_index = $4) AS found",
-        params,
-        "zeroSeedLaunchEventExists",
-    )?
-    if res.rows.is_empty() {
-        return false
-    }
-    pkg_types.cell_req_bool(res.rows[0u64], 0u64, "found")?
 }
 
 priv fn zero_seed_launch_installed_supply(
@@ -1473,9 +1389,6 @@ pub fn dao_insert_zero_seed_launch_owner_changed_event(
     let launch = load_zero_seed_launch(mut conn, pool_key_id)?
     let expected_prev = launch.current_owner ?? uint.U256.ZERO
     if launch.controller != key.emitter || parsed.new_owner.is_zero() || parsed.previous_owner != expected_prev {
-        if zero_seed_launch_event_exists(mut conn, chain_id, "zero_seed_launch_owner_changed", key)? {
-            return
-        }
         let pid = abi.format_hex_u256(parsed.pool_id)
         fail pkg_types.IndexerError.Validation(
             "Refusing LaunchOwnerChanged for pool ${pid}: not the controller or not from the current owner"
@@ -1504,22 +1417,11 @@ pub fn dao_insert_zero_seed_launch_fees_paid_event(
     parsed: pkg_types.ZeroSeedLaunchFeesPaidInsert,
 ) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let pool_key_id = zero_seed_launch_pool_key_id(mut conn, chain_id, parsed.core_address, parsed.pool_id, parsed.extension)?
-    if zero_seed_launch_event_exists(mut conn, chain_id, "zero_seed_launch_fees_paid", key)? {
-        return
-    }
     let launch = load_zero_seed_launch(mut conn, pool_key_id)?
-    let owner_ok = match launch.current_owner {
-        .Some(cur) => parsed.owner == cur,
-        .None => false,
-    }
-    let is_sink = parsed.recipient.is_zero()
-        || parsed.recipient == parsed.core_address
-        || parsed.recipient == parsed.extension
-        || parsed.recipient == key.emitter
-        || parsed.recipient == launch.token0
-        || parsed.recipient == launch.token1
-    if launch.controller != key.emitter || !owner_ok || is_sink {
-        fail pkg_types.IndexerError.Validation("Refusing zero-seed payout by another owner or to a sink recipient")
+    // The periphery only pays the owner, and never to a sink. It sends the fees before it emits this,
+    // so a contract that owns the launch can have passed it on by now.
+    if launch.controller != key.emitter {
+        fail pkg_types.IndexerError.Validation("Refusing zero-seed payout by another controller")
     }
     let cparams: [pg.Param; 8] = [
         pkg_types.param_i64(chain_id),
@@ -1573,7 +1475,7 @@ pub fn dao_zero_seed_launch_catch_up_problem(
         pkg_types.param_numeric_u256(core_address),
         pkg_types.param_numeric_u256(extension),
     ]
-    let sql = "SELECT EXISTS (SELECT 1 FROM extension_registrations WHERE chain_id = $1 AND emitter = $2 AND pool_extension = $3) AS registered, (SELECT COUNT(*) FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $2 AND pk.pool_extension = $3 AND NOT EXISTS (SELECT 1 FROM zero_seed_launch_pool_keys z WHERE z.pool_key_id = pk.pool_key_id)) AS missing"
+    let sql = "SELECT EXISTS (SELECT 1 FROM extension_registrations WHERE chain_id = $1 AND emitter = $2 AND pool_extension = $3) AS registered, (SELECT COUNT(*) FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $2 AND pk.pool_extension = $3 AND EXISTS (SELECT 1 FROM pool_states s WHERE s.pool_key_id = pk.pool_key_id) AND NOT EXISTS (SELECT 1 FROM zero_seed_launch_pool_keys z WHERE z.pool_key_id = pk.pool_key_id)) AS missing"
     let res = dao_query_checked(mut conn, sql, params, "zeroSeedLaunchCatchUpProblem")?
     if res.rows.is_empty() {
         return .Some("Failed to check ZeroSeedLaunch registration state")
@@ -1797,7 +1699,7 @@ pub fn dao_insert_mev_capture_v21_anchor_state(
 }
 
 // ---------------------------------------------------------------------------
-// Starknet Launchy & Capture Journal
+// Starknet Launchy
 // ---------------------------------------------------------------------------
 
 priv fn launchy_fields_to_json(fields: [pkg_types.LaunchyField]) -> str {
@@ -1819,29 +1721,7 @@ priv fn launchy_field_opt(fields: [pkg_types.LaunchyField], key: str) -> Option<
     .None
 }
 
-pub fn dao_launchy_reward_factory(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    key: pkg_types.EventKey,
-    token_class: uint.U256,
-) -> Option<uint.U256> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 6] = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(key.emitter),
-        pkg_types.param_numeric_u256(token_class),
-        pkg_types.param_i64(key.block_number),
-        pkg_types.param_i32(key.transaction_index),
-        pkg_types.param_i32(key.event_index),
-    ]
-    let sql = "SELECT factory FROM starknet_launchy_events WHERE chain_id = $1 AND token = $2 AND token_class = $3 AND kind = 'created' AND (fields->>'deployed_class')::numeric = $3 AND event_id < compute_event_id($4, $5, $6)"
-    let res = dao_query_checked(mut conn, sql, params, "launchyRewardFactory")?
-    if res.rows.is_empty() {
-        return .None
-    }
-    .Some(pkg_types.cell_req_u256(res.rows[0u64], 0u64, "factory")?)
-}
-
-pub fn dao_has_ready_launchy_coverage(
+pub fn dao_has_launchy_coverage(
     mut conn: pg.Conn,
     chain_id: i64,
     core: uint.U256,
@@ -1849,29 +1729,48 @@ pub fn dao_has_ready_launchy_coverage(
     let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_numeric_u256(core)]
     let res = dao_query_checked(
         mut conn,
-        "SELECT ready FROM starknet_launchy_coverage_v1 WHERE chain_id = $1 AND core_address = $2",
+        "SELECT 1 FROM starknet_launchy_coverage WHERE chain_id = $1 AND core_address = $2",
         params,
-        "hasReadyLaunchyCoverage",
+        "hasLaunchyCoverage",
     )?
-    if res.rows.is_empty() {
-        return false
-    }
-    pkg_types.cell_req_bool(res.rows[0u64], 0u64, "ready")?
+    !res.rows.is_empty()
 }
 
-pub fn dao_has_ready_launchy_coverage_at_commit(
+/// Marks Launchy history as complete from its first block. Call it only for the block that takes
+/// the cursor past that first block. The block is stored even when empty, because coverage is
+/// anchored to it and falls with it in a rollback.
+pub fn dao_start_launchy_coverage(
     mut conn: pg.Conn,
     chain_id: i64,
     core: uint.U256,
-) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let lock_params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
-    let _ = dao_query_checked(
+    first_block: i64,
+    head: pkg_types.BlockHead,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let block_params: [pg.Param; 4] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(head.number),
+        pkg_types.param_numeric_u256(head.hash),
+        pkg_types.param_timestamptz_ms(head.time_ms),
+    ]
+    let _ = dao_exec_checked(
         mut conn,
-        "SELECT 1 FROM indexer_cursor WHERE chain_id = $1 FOR UPDATE",
-        lock_params,
-        "hasReadyLaunchyCoverageAtCommit(lock)",
+        "INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events) VALUES ($1, $2, $3, $4, 0) ON CONFLICT DO NOTHING",
+        block_params,
+        "startLaunchyCoverage(block)",
     )?
-    dao_has_ready_launchy_coverage(mut conn, chain_id, core)?
+    let params: [pg.Param; 5] = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_numeric_u256(core),
+        pkg_types.param_i64(first_block),
+        pkg_types.param_i64(head.number),
+        pkg_types.param_numeric_u256(head.hash),
+    ]
+    let _ = dao_exec_checked(
+        mut conn,
+        "INSERT INTO starknet_launchy_coverage (chain_id, core_address, from_block, anchor_block, through_block, through_hash) VALUES ($1, $2, $3, $4, $4, $5)",
+        params,
+        "startLaunchyCoverage",
+    )?
 }
 
 pub fn dao_advance_launchy_coverage(
@@ -1927,428 +1826,4 @@ pub fn dao_insert_launchy_event(
     ]
     let sql = "INSERT INTO starknet_launchy_events (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, factory, factory_class, kind, token, token_class, fields) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE $9 WHEN 'created' THEN COALESCE((SELECT (e.fields->>'class_hash')::numeric FROM starknet_launchy_events e WHERE e.chain_id = $1 AND e.factory = $7 AND e.token IS NULL AND e.kind = 'template' AND e.event_id < compute_event_id($2, $3, $4) ORDER BY e.event_id DESC LIMIT 1), $11) ELSE parent.token_class END, $12::jsonb || CASE WHEN $9 = 'launched' AND NOT (COALESCE((SELECT (e.fields->>'core')::numeric FROM starknet_launchy_events e WHERE e.chain_id = $1 AND e.factory = $7 AND e.token IS NULL AND e.kind = 'core' AND e.event_id < compute_event_id($2, $3, $4) ORDER BY e.event_id DESC LIMIT 1), $13) = $13 AND COALESCE((SELECT (e.fields->>'positions')::numeric FROM starknet_launchy_events e WHERE e.chain_id = $1 AND e.factory = $7 AND e.token IS NULL AND e.kind = 'positions' AND e.event_id < compute_event_id($2, $3, $4) ORDER BY e.event_id DESC LIMIT 1), $14) = $15::numeric) THEN '{\"route_model\":\"0\"}'::jsonb ELSE '{}'::jsonb END FROM (SELECT 1) seed LEFT JOIN LATERAL (SELECT e.token_class, e.fields FROM starknet_launchy_events e WHERE e.chain_id = $1 AND e.factory = $7 AND e.token = $10 AND e.event_id < compute_event_id($2, $3, $4) AND e.kind = CASE $9 WHEN 'claim' THEN 'launched' ELSE 'created' END AND e.kind IN ('created', 'launched')) parent ON $16 WHERE CASE $9 WHEN 'launched' THEN parent.token_class = $11 AND (parent.fields->>'deployed_class')::numeric = parent.token_class WHEN 'claim' THEN parent.token_class = $11 AND parent.fields->>'token0' = $17 AND parent.fields->>'token1' = $18 WHEN 'payout' THEN parent.token_class = $11 AND (parent.fields->>'deployed_class')::numeric = parent.token_class ELSE true END ON CONFLICT (chain_id, event_id) DO NOTHING"
     let _ = dao_exec_checked(mut conn, sql, params, "insertLaunchyEvent")?
-}
-
-/// Opens or resumes a Launchy capture window inside its own transaction.
-pub fn dao_open_launchy_capture(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    launchy_start: i64,
-    cursor: pkg_types.IndexerCursor,
-) -> Option<i64> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let .Some(unique_key) = cursor.unique_key else { return .None }
-    if cursor.order_key < launchy_start {
-        return .None
-    }
-    pkg_types.pg_begin(mut conn)?
-    let res_opt: Option<i64> = try {
-        try { let _ = conn.simple_query("SET LOCAL lock_timeout='250ms'")? } catch {
-            e => fail pkg_types.IndexerError.Db("SET LOCAL lock_timeout failed: ${e}"),
-        }
-        try { let _ = conn.simple_query("SET LOCAL statement_timeout='750ms'")? } catch {
-            e => fail pkg_types.IndexerError.Db("SET LOCAL statement_timeout failed: ${e}"),
-        }
-        let hparams: [pg.Param; 3] = [
-            pkg_types.param_i64(chain_id),
-            pkg_types.param_i64(cursor.order_key),
-            pkg_types.param_numeric_u256(unique_key),
-        ]
-        let head_res = dao_query_checked(
-            mut conn,
-            "SELECT head_block_time::text, fork_counter FROM indexer_cursor WHERE chain_id = $1 AND order_key = $2 AND unique_key = $3 AND head_block_number = order_key AND head_block_hash = unique_key FOR UPDATE",
-            hparams,
-            "openLaunchyCapture(head)",
-        )?
-        if head_res.rows.is_empty() {
-            .None
-        } else {
-            let head_time_opt = pkg_types.cell_opt_str(head_res.rows[0u64], 0u64, "head_block_time")?
-            let fork_counter = pkg_types.cell_req_i64(head_res.rows[0u64], 1u64, "fork_counter")?
-            match head_time_opt {
-                .None => .None,
-                .Some(head_time) => {
-                    let eparams: [pg.Param; 4] = [
-                        pkg_types.param_i64(chain_id),
-                        pkg_types.param_i64(cursor.order_key),
-                        pkg_types.param_numeric_u256(unique_key),
-                        pkg_types.param_i64(fork_counter),
-                    ]
-                    let existing = dao_query_checked(
-                        mut conn,
-                        "SELECT boundary FROM starknet_launchy_capture WHERE chain_id = $1 AND through_block = $2 AND through_hash = $3 AND fork_counter = $4",
-                        eparams,
-                        "openLaunchyCapture(existing)",
-                    )?
-                    if !existing.rows.is_empty() {
-                        .Some(pkg_types.cell_req_i64(existing.rows[0u64], 0u64, "boundary")?)
-                    } else {
-                        let bparams: [pg.Param; 4] = [
-                            pkg_types.param_i64(chain_id),
-                            pkg_types.param_i64(cursor.order_key),
-                            pkg_types.param_numeric_u256(unique_key),
-                            pkg_types.param_text(head_time),
-                        ]
-                        let _ = dao_exec_checked(
-                            mut conn,
-                            "INSERT INTO blocks(chain_id, block_number, block_hash, block_time, num_events) VALUES ($1, $2, $3, $4::timestamptz, 0) ON CONFLICT DO NOTHING",
-                            bparams,
-                            "openLaunchyCapture(block)",
-                        )?
-                        let oparams: [pg.Param; 5] = [
-                            pkg_types.param_i64(chain_id),
-                            pkg_types.param_i64(cursor.order_key),
-                            pkg_types.param_numeric_u256(unique_key),
-                            pkg_types.param_text(head_time),
-                            pkg_types.param_i64(fork_counter),
-                        ]
-                        let opened = dao_query_checked(
-                            mut conn,
-                            "INSERT INTO starknet_launchy_capture(chain_id, boundary, boundary_hash, through_block, through_hash, fork_counter) SELECT chain_id, block_number, block_hash, block_number, block_hash, $5 FROM blocks WHERE chain_id = $1 AND block_number = $2 AND block_hash = $3 AND block_time = $4::timestamptz ON CONFLICT(chain_id) DO UPDATE SET boundary = EXCLUDED.boundary, boundary_hash = EXCLUDED.boundary_hash, through_block = EXCLUDED.through_block, through_hash = EXCLUDED.through_hash, fork_counter = EXCLUDED.fork_counter RETURNING boundary",
-                            oparams,
-                            "openLaunchyCapture(open)",
-                        )?
-                        if opened.rows.is_empty() {
-                            fail pkg_types.IndexerError.Db("Conflicting Launchy capture anchor")
-                        }
-                        .Some(pkg_types.cell_req_i64(opened.rows[0u64], 0u64, "boundary")?)
-                    }
-                }
-            }
-        }
-    } catch {
-        e => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail e
-        }
-    }
-    pkg_types.pg_commit(mut conn)?
-    res_opt
-}
-
-priv fn serialize_starknet_logs_json(logs: [pkg_types.StreamStarknetEvent]) -> str {
-    let w = std.json.Writer.new()
-    w.begin_array()
-    for i in 0u64..logs.len() {
-        let ev = logs[i]
-        w.begin_object()
-        w.field_str("address", abi.format_hex_u256(ev.address))
-        w.key("keys")
-        w.begin_array()
-        for k in 0u64..ev.keys.len() {
-            w.str(abi.format_hex_u256(ev.keys[k]))
-        }
-        w.end_array()
-        w.key("data")
-        w.begin_array()
-        for d in 0u64..ev.data.len() {
-            w.str(abi.format_hex_u256(ev.data[d]))
-        }
-        w.end_array()
-        w.field_str("transactionHash", abi.format_hex_u256(ev.transaction_hash))
-        w.field_i64("transactionIndex", ev.transaction_index.to_i64())
-        w.field_i64("eventIndex", ev.event_index.to_i64())
-        w.key("filterIds")
-        w.begin_array()
-        for f in 0u64..ev.filter_ids.len() {
-            w.u64(ev.filter_ids[f].to_u64())
-        }
-        w.end_array()
-        w.end_object()
-    }
-    w.end_array()
-    w.finish()
-}
-
-/// Captures Launchy-related transactions from a Starknet block inside a `SAVEPOINT`,
-/// restoring `lock_timeout` and `statement_timeout` on success.
-pub fn dao_capture_launchy_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    previous: pkg_types.IndexerCursor,
-    block: pkg_types.StreamStarknetBlock,
-    ordinary_filters: u32,
-) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let .Some(prev_uk) = previous.unique_key else { return false }
-    let sp = "launchy_capture_sp"
-    pkg_types.pg_savepoint(mut conn, sp)?
-    let ok = try {
-        let old_res = dao_query_checked(
-            mut conn,
-            "SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement",
-            [],
-            "captureLaunchyBlock(settings)",
-        )?
-        let old_lock = pkg_types.cell_req_str(old_res.rows[0u64], 0u64, "lock")?
-        let old_stmt = pkg_types.cell_req_str(old_res.rows[0u64], 1u64, "statement")?
-        let _ = dao_query_checked(
-            mut conn,
-            "SELECT set_config('lock_timeout','250ms',true), set_config('statement_timeout','750ms',true)",
-            [],
-            "captureLaunchyBlock(set_timeouts)",
-        )?
-        let adv_params: [pg.Param; 5] = [
-            pkg_types.param_i64(block.header.number),
-            pkg_types.param_numeric_u256(block.header.hash),
-            pkg_types.param_i64(chain_id),
-            pkg_types.param_i64(previous.order_key),
-            pkg_types.param_numeric_u256(prev_uk),
-        ]
-        let adv = dao_query_checked(
-            mut conn,
-            "UPDATE starknet_launchy_capture c SET through_block = $1, through_hash = $2 FROM indexer_cursor i WHERE c.chain_id = $3 AND i.chain_id = c.chain_id AND i.fork_counter = c.fork_counter AND i.order_key = c.through_block AND i.unique_key = c.through_hash AND c.through_block = $4 AND c.through_hash = $5 AND c.through_block < $1 RETURNING 1",
-            adv_params,
-            "captureLaunchyBlock(advance)",
-        )?
-        if adv.rows.is_empty() {
-            fail pkg_types.IndexerError.Db("Capture cursor or fork changed")
-        }
-        let tx_set = Set.new<i32>()
-        for i in 0u64..block.logs.len() {
-            let fids = block.logs[i].filter_ids
-            for j in 0u64..fids.len() {
-                if fids[j] > ordinary_filters {
-                    let _ = tx_set.insert(block.logs[i].transaction_index)
-                    break
-                }
-            }
-        }
-        if tx_set.len() > 0u64 {
-            let filtered: Vec<pkg_types.StreamStarknetEvent> = []
-            for i in 0u64..block.logs.len() {
-                if tx_set.contains(block.logs[i].transaction_index) {
-                    filtered.push(block.logs[i].clone())
-                }
-            }
-            let logs_json = serialize_starknet_logs_json(filtered)
-            let iparams: [pg.Param; 3] = [
-                pkg_types.param_i64(chain_id),
-                pkg_types.param_i64(block.header.number),
-                pkg_types.param_jsonb(logs_json),
-            ]
-            let _ = dao_exec_checked(
-                mut conn,
-                "INSERT INTO starknet_launchy_capture_blocks(chain_id, block_number, logs) VALUES ($1, $2, $3)",
-                iparams,
-                "captureLaunchyBlock(insert)",
-            )?
-        }
-        let restore_params: [pg.Param; 2] = [
-            pkg_types.param_text(old_lock),
-            pkg_types.param_text(old_stmt),
-        ]
-        let _ = dao_query_checked(
-            mut conn,
-            "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)",
-            restore_params,
-            "captureLaunchyBlock(restore_timeouts)",
-        )?
-        true
-    } catch {
-        e => {
-            pkg_types.pg_rollback_to_savepoint_quiet(mut conn, sp)
-            fail e
-        }
-    }
-    pkg_types.pg_release_savepoint(mut conn, sp)?
-    ok
-}
-
-/// Seeds Launchy coverage from an operator-pinned `LAUNCHY_STARTUP_PLAN` JSON artifact.
-pub fn dao_seed_launchy_startup(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    core_address: uint.U256,
-    launchy_start: i64,
-    cutoff_number: i64,
-    cutoff_hash: uint.U256,
-    cutoff_time_sec: i64,
-    staged_through: i64,
-    fork_str: str,
-    plan_json_str: str,
-    cursor: pkg_types.IndexerCursor,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let .Some(cur_uk) = cursor.unique_key else {
-        fail pkg_types.IndexerError.Validation("Launchy startup plan does not cover the exact writer cursor")
-    }
-    if cursor.order_key != cutoff_number || cur_uk != cutoff_hash {
-        fail pkg_types.IndexerError.Validation("Launchy startup plan does not cover the exact writer cursor")
-    }
-    pkg_types.pg_begin(mut conn)?
-    let tx_res: Result<(), pkg_types.IndexerError> = try {
-        try { let _ = conn.simple_query("SET LOCAL lock_timeout = '250ms'")? } catch {
-            e => fail pkg_types.IndexerError.Db("SET LOCAL lock_timeout failed: ${e}"),
-        }
-        try { let _ = conn.simple_query("SET LOCAL statement_timeout = '750ms'")? } catch {
-            e => fail pkg_types.IndexerError.Db("SET LOCAL statement_timeout failed: ${e}"),
-        }
-
-        // Validate batches budget & boundaries directly against the parsed JSONB plan
-        let budget_sql = "WITH plan AS (SELECT $1::jsonb AS doc), batches AS (SELECT (b->>'number')::bigint AS bnum, b->'rows' AS rows_arr, jsonb_array_length(b->'rows') AS rlen FROM plan, jsonb_array_elements(plan.doc->'batches') AS b), rows_all AS (SELECT b.bnum, (r->>'block_number')::bigint AS r_bnum FROM batches b, jsonb_array_elements(b.rows_arr) AS r) SELECT COALESCE((SELECT sum(rlen)::bigint FROM batches), 0), COALESCE((SELECT sum(rlen)::bigint FROM batches WHERE bnum > $2), 0), EXISTS(SELECT 1 FROM batches WHERE bnum < $3 OR bnum > $4 OR rlen = 0) OR EXISTS(SELECT 1 FROM rows_all WHERE r_bnum IS DISTINCT FROM bnum)"
-        let bres = dao_query_checked(
-            mut conn,
-            budget_sql,
-            [
-                pkg_types.param_jsonb(plan_json_str),
-                pkg_types.param_i64(staged_through),
-                pkg_types.param_i64(launchy_start),
-                pkg_types.param_i64(cutoff_number),
-            ],
-            "seedLaunchyStartup(validate)",
-        )?
-        let total_rows = pkg_types.cell_req_i64(bres.rows[0u64], 0u64, "total_rows")?
-        let tail_rows = pkg_types.cell_req_i64(bres.rows[0u64], 1u64, "tail_rows")?
-        let out_of_bounds = pkg_types.cell_req_bool(bres.rows[0u64], 2u64, "out_of_bounds")?
-        if total_rows > 10_000i64 || tail_rows > 100i64 {
-            fail pkg_types.IndexerError.Validation("Launchy startup plan exceeds the overlap budget")
-        }
-        if out_of_bounds {
-            fail pkg_types.IndexerError.Validation("Launchy startup plan includes rows outside its boundary")
-        }
-
-        // Pin writer cursor & fork_counter FOR UPDATE
-        let pin_res = dao_query_checked(
-            mut conn,
-            "SELECT 1 FROM indexer_cursor WHERE chain_id = $1 AND order_key = $2 AND unique_key = $3 AND head_block_number = order_key AND head_block_hash = unique_key AND fork_counter = $4::numeric FOR UPDATE",
-            [
-                pkg_types.param_i64(chain_id),
-                pkg_types.param_i64(cursor.order_key),
-                pkg_types.param_numeric_u256(cutoff_hash),
-                pkg_types.param_text(fork_str),
-            ],
-            "seedLaunchyStartup(pin)",
-        )?
-        if pin_res.rows.is_empty() {
-            fail pkg_types.IndexerError.Validation("Launchy startup fork or cursor changed")
-        }
-
-        // Parse batches `(number, hash, time)` losslessly in Blood (`uint.U256.parse` accepts both `0x` hex & decimal)
-        let pcur = std.json.Cursor.new(plan_json_str)
-        let b_arr = try { pcur.field("batches")? } catch {
-            e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan batches: ${e}"),
-        }
-        let batch_nums: Vec<i64> = []
-        let batch_hashes: Vec<uint.U256> = []
-        let batch_times_ms: Vec<i64> = []
-        while true {
-            let bel_opt = try { b_arr.next_elem()? } catch {
-                e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup batch element: ${e}"),
-            }
-            let .Some(bel) = bel_opt else { break }
-            let bnum = try { bel.field("number")?.as_i64()? } catch {
-                e => fail pkg_types.IndexerError.Validation("Invalid Launchy batch.number: ${e}"),
-            }
-            let bhash_raw = try { bel.field("hash")?.as_str()? } catch {
-                e => fail pkg_types.IndexerError.Validation("Invalid Launchy batch.hash: ${e}"),
-            }
-            let bhash = try { uint.U256.parse(bhash_raw)? } catch {
-                _e => fail pkg_types.IndexerError.Validation("Invalid Launchy batch.hash felt: ${bhash_raw}"),
-            }
-            let btime_sec = try { bel.field("time")?.as_i64()? } catch {
-                e => fail pkg_types.IndexerError.Validation("Invalid Launchy batch.time: ${e}"),
-            }
-            batch_nums.push(bnum)
-            batch_hashes.push(bhash)
-            batch_times_ms.push(btime_sec * 1_000i64)
-        }
-
-        // Insert tail parent blocks (for batches > stagedThrough)
-        for bi in 0u64..batch_nums.len() {
-            if batch_nums[bi] > staged_through {
-                let _ = dao_exec_checked(
-                    mut conn,
-                    "INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events) VALUES ($1, $2, $3, $4, 0) ON CONFLICT DO NOTHING",
-                    [
-                        pkg_types.param_i64(chain_id),
-                        pkg_types.param_i64(batch_nums[bi]),
-                        pkg_types.param_numeric_u256(batch_hashes[bi]),
-                        pkg_types.param_timestamptz_ms(batch_times_ms[bi]),
-                    ],
-                    "seedLaunchyStartup(tail_blocks)",
-                )?
-            }
-        }
-        let tail_events_sql = "INSERT INTO starknet_launchy_events (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, factory, factory_class, kind, token, token_class, fields) SELECT $1, e.* FROM jsonb_array_elements($2::jsonb->'batches') AS b, jsonb_to_recordset(b->'rows') AS e(block_number bigint, transaction_index int, event_index int, transaction_hash numeric, emitter numeric, factory numeric, factory_class numeric, kind text, token numeric, token_class numeric, fields jsonb) WHERE (b->>'number')::bigint > $3 ON CONFLICT (chain_id, event_id) DO NOTHING"
-        let _ = dao_exec_checked(
-            mut conn,
-            tail_events_sql,
-            [
-                pkg_types.param_i64(chain_id),
-                pkg_types.param_jsonb(plan_json_str),
-                pkg_types.param_i64(staged_through),
-            ],
-            "seedLaunchyStartup(tail_events)",
-        )?
-
-        // Verify every parent block in `batches` matches `(block_number, block_hash, block_time)`
-        for bi in 0u64..batch_nums.len() {
-            let pchk = dao_query_checked(
-                mut conn,
-                "SELECT 1 FROM blocks WHERE chain_id = $1 AND block_number = $2 AND block_hash = $3 AND block_time = $4",
-                [
-                    pkg_types.param_i64(chain_id),
-                    pkg_types.param_i64(batch_nums[bi]),
-                    pkg_types.param_numeric_u256(batch_hashes[bi]),
-                    pkg_types.param_timestamptz_ms(batch_times_ms[bi]),
-                ],
-                "seedLaunchyStartup(verify_parent)",
-            )?
-            if pchk.rows.is_empty() {
-                fail pkg_types.IndexerError.Validation("Launchy startup parent mismatch")
-            }
-        }
-
-        // Verify startup history rows match plan exactly
-        let diff_sql = "WITH expected AS MATERIALIZED (SELECT e.* FROM jsonb_array_elements($2::jsonb->'batches') AS b, jsonb_to_recordset(b->'rows') AS e(block_number bigint, transaction_index int, event_index int, transaction_hash numeric, emitter numeric, factory numeric, factory_class numeric, kind text, token numeric, token_class numeric, fields jsonb)), actual AS MATERIALIZED (SELECT block_number, transaction_index, event_index, transaction_hash, emitter, factory, factory_class, kind, token, token_class, fields FROM starknet_launchy_events WHERE chain_id = $1 AND block_number BETWEEN $3 AND $4) SELECT 1 FROM ((SELECT * FROM expected EXCEPT SELECT * FROM actual) UNION ALL (SELECT * FROM actual EXCEPT SELECT * FROM expected)) AS diff LIMIT 1"
-        let diff_res = dao_query_checked(
-            mut conn,
-            diff_sql,
-            [
-                pkg_types.param_i64(chain_id),
-                pkg_types.param_jsonb(plan_json_str),
-                pkg_types.param_i64(launchy_start),
-                pkg_types.param_i64(cutoff_number),
-            ],
-            "seedLaunchyStartup(verify)",
-        )?
-        if !diff_res.rows.is_empty() {
-            fail pkg_types.IndexerError.Validation("Launchy startup rows differ from the verified artifact")
-        }
-
-        // Publish coverage anchored at cutoff
-        let cutoff_ts_ms = cutoff_time_sec * 1_000i64
-        let _ = dao_exec_checked(
-            mut conn,
-            "INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events) VALUES ($1, $2, $3, $4, 0) ON CONFLICT DO NOTHING",
-            [
-                pkg_types.param_i64(chain_id),
-                pkg_types.param_i64(cutoff_number),
-                pkg_types.param_numeric_u256(cutoff_hash),
-                pkg_types.param_timestamptz_ms(cutoff_ts_ms),
-            ],
-            "seedLaunchyStartup(cutoff_block)",
-        )?
-        let cov_res = dao_query_checked(
-            mut conn,
-            "INSERT INTO starknet_launchy_coverage (chain_id, core_address, from_block, anchor_block, through_block, through_hash) SELECT b.chain_id, $2, $3, b.block_number, b.block_number, b.block_hash FROM blocks b WHERE b.chain_id = $1 AND b.block_number = $4 AND b.block_hash = $5 AND b.block_time = $6 ON CONFLICT (chain_id, core_address) DO UPDATE SET anchor_block = EXCLUDED.anchor_block, through_block = EXCLUDED.through_block, through_hash = EXCLUDED.through_hash RETURNING 1",
-            [
-                pkg_types.param_i64(chain_id),
-                pkg_types.param_numeric_u256(core_address),
-                pkg_types.param_i64(launchy_start),
-                pkg_types.param_i64(cutoff_number),
-                pkg_types.param_numeric_u256(cutoff_hash),
-                pkg_types.param_timestamptz_ms(cutoff_ts_ms),
-            ],
-            "seedLaunchyStartup(publish)",
-        )?
-        if cov_res.rows.is_empty() {
-            fail pkg_types.IndexerError.Validation("Launchy startup anchor mismatch")
-        }
-    }
-    match tx_res {
-        .Ok(()) => pkg_types.pg_commit(mut conn)?,
-        .Err(e) => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail e
-        }
-    }
 }

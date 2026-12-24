@@ -1,0 +1,693 @@
+/// The one loop that indexes a chain, EVM or Starknet.
+///
+/// The cursor is the last block whose events are all committed, together with its hash. Each step
+/// reads the events of the blocks after it up to an end block, and accepts them only when
+///
+/// 1. the read was complete (a response that may have been cut off is refused),
+/// 2. the end block had the same hash before and after the read, and
+/// 3. the cursor's block still had the cursor's hash after the read.
+///
+/// A block hash commits to all of its ancestors, so the events are then exactly those between two
+/// blocks of one chain. Every block is written in a transaction that also moves the cursor, and
+/// only if the stored cursor is still the one the block was read after. When the cursor's block
+/// was replaced, `recover` moves back to the newest indexed block that is still on the chain.
+namespace ekubo_indexer
+
+pub const FINALITY_REFRESH_MS: i64 = 300_000i64
+pub const PROVIDER_OUTAGE_BUDGET_MS: i64 = 600_000i64
+
+pub enum ChainContracts {
+    Evm(EvmIndexingBundle)
+    Starknet(StarknetIndexing)
+}
+
+/// A worker's settings, all checked before anything is contacted.
+pub struct WorkerConfig {
+    pub env: pkg_types.EnvMap
+    pub network_type: pkg_types.NetworkType
+    pub chain_id: i64
+    pub pg_url: str
+    pub starting_block: i64
+    pub max_reorg_depth: Option<i64>
+    pub no_blocks_timeout_ms: i64
+    pub stream: pkg_db_stream.BlockStreamOptions
+    pub contracts: ChainContracts
+    pub rpc: ChainRpc
+    pub limit_orders_deploy_block: i64
+    pub ui_multiplier: Option<pkg_evm_addons.UiMultiplierConfig>
+}
+
+pub fn load_worker_config(
+    host_env: pkg_types.EnvMap,
+    base_dir: str,
+    network_type: pkg_types.NetworkType,
+) -> WorkerConfig needs { std.sys.Fs, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let env = host_env.clone_map()
+    pkg_types.require_deployed_rpc_url(network_type, env)?
+    pkg_types.load_config(mut env, base_dir, .Some(network_type))
+    let required: [str; 3] = ["NETWORK", "PG_CONNECTION_STRING", "STARTING_CURSOR_BLOCK_NUMBER"]
+    for i in 0u64..required.len() {
+        if env.get_non_empty(required[i]) is .None {
+            fail pkg_types.IndexerError.Config("Missing ${required[i]}")
+        }
+    }
+    let chain_id = pkg_types.parse_chain_id(env.get("CHAIN_ID") ?? "")?
+    let starting_block = pkg_types.env_non_negative_i64(env, "STARTING_CURSOR_BLOCK_NUMBER", 0i64)?
+    let rpc = load_chain_rpc(env, network_type, chain_id)?
+    let range_blocks = pkg_types.env_positive_i64(env, "GET_LOGS_RANGE_SIZE", match network_type {
+        .Evm => 1_000i64,
+        .Starknet => 500i64,
+    })?
+    let deploy_block = starting_block
+    let ui_multiplier: Option<pkg_evm_addons.UiMultiplierConfig> = .None
+    let contracts: ChainContracts = match network_type {
+        .Evm => {
+            pkg_evm_core.assert_alchemy_log_range(rpc.url, range_blocks, "GET_LOGS_RANGE_SIZE")?
+            let override_block: Option<i64> = match env.get_non_empty("LIMIT_ORDERS_DEPLOY_BLOCK") {
+                .None => .None,
+                .Some(_) => .Some(pkg_types.env_non_negative_i64(env, "LIMIT_ORDERS_DEPLOY_BLOCK", 0i64)?),
+            }
+            deploy_block = pkg_evm_addons.resolve_limit_orders_deploy_block(chain_id, override_block, starting_block)?
+            ui_multiplier = pkg_evm_addons.load_ui_multiplier_refresher_config(env)?
+            .Evm(build_evm_indexing(env, .Some(chain_id))?)
+        }
+        .Starknet => .Starknet(build_starknet_indexing(env, chain_id)?),
+    }
+    let _ = pkg_types.load_postgres_tls_pem(env)?
+    WorkerConfig {
+        network_type,
+        chain_id,
+        pg_url: env.get("PG_CONNECTION_STRING") ?? "",
+        starting_block,
+        max_reorg_depth: pkg_db_stream.parse_max_reorg_depth(env.get("MAX_REORG_DEPTH"))?,
+        no_blocks_timeout_ms: pkg_types.env_non_negative_i64(env, "NO_BLOCKS_TIMEOUT_MS", 0i64)?,
+        stream: pkg_db_stream.BlockStreamOptions {
+            poll_interval_ms: pkg_types.env_positive_i64(env, "POLL_INTERVAL_MS", 2_000i64)?,
+            max_poll_interval_ms: pkg_types.env_positive_i64(env, "MAX_POLL_INTERVAL_MS", 30_000i64)?,
+            quiet_polls_before_backoff: pkg_types.env_positive_i64(env, "QUIET_POLLS_BEFORE_BACKOFF", 30i64)?,
+            max_log_range_blocks: range_blocks,
+            finalized_refresh_interval_ms: FINALITY_REFRESH_MS,
+            provider_outage_budget_ms: PROVIDER_OUTAGE_BUDGET_MS,
+        },
+        contracts,
+        rpc,
+        limit_orders_deploy_block: deploy_block,
+        ui_multiplier,
+        env,
+    }
+}
+
+/// Runs a chain's worker until it is cancelled or cannot go on. It holds the chain's advisory lock,
+/// so only one worker ever moves a cursor.
+pub fn run_chain_worker(
+    host_env: pkg_types.EnvMap,
+    base_dir: str,
+    network_type: pkg_types.NetworkType,
+    cancel: std.tasks.CancelToken,
+) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let cfg = load_worker_config(host_env, base_dir, network_type)?
+    let wtag = worker_log_tag(cfg.env, cfg.chain_id)
+    let conn = pkg_types.connect_postgres_for_env(cfg.pg_url, cfg.env, "indexer-${cfg.chain_id}")?
+    let watchdog = NoBlocksWatchdog.new()
+    defer watchdog.release()
+    let result: Result<(), pkg_types.IndexerError> = .Ok(())
+    let locked = try { acquire_chain_lock(mut conn, cfg.chain_id, wtag, cancel)? } catch {
+        e => {
+            result = .Err(e)
+            false
+        }
+    }
+    if locked {
+        scope {
+            let stop = std.tasks.scope_token()
+            let watchdog_task = fork {
+                run_no_blocks_watchdog_loop(watchdog, cfg.no_blocks_timeout_ms, wtag, stop)
+            }
+            let ui_task = fork {
+                run_ui_multiplier_refresher(cfg, wtag, stop)
+            }
+            result = try { index_chain(mut conn, cfg, wtag, watchdog, cancel)? }
+            std.tasks.CancelToken.cancel(stop)
+            let _ = std.tasks.Task.join_ok<()>(move ui_task)
+            let _ = std.tasks.Task.join_ok<()>(move watchdog_task)
+        }
+        if !conn.is_closed() {
+            let _ = try pkg_db_stream.dao_release_lock(mut conn, cfg.chain_id)
+        }
+    }
+    pg.Conn.close(move conn)
+    if result is .Err(e) {
+        fail e
+    }
+}
+
+/// Keeps token UI multipliers current. They come from contract state, not events, so a failure
+/// only delays them until the next cycle.
+priv fn run_ui_multiplier_refresher(
+    cfg: WorkerConfig,
+    wtag: str,
+    stop: std.tasks.CancelToken,
+) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(ui) = cfg.ui_multiplier else { return }
+    let absent_probed = Map.new<str, i64>()
+    while !stop.is_cancelled() {
+        let refreshed: Result<(), pkg_types.IndexerError> = try {
+            let conn = pkg_types.connect_postgres_for_env(cfg.pg_url, cfg.env, "ui-multiplier-refresher")?
+            let cycle: Result<(), pkg_types.IndexerError> = try {
+                pkg_evm_addons.run_ui_multiplier_refresh_cycle_cancellable(
+                    mut conn,
+                    cfg.chain_id,
+                    cfg.rpc.url,
+                    ui,
+                    mut absent_probed,
+                    pkg_price_monitor.now_epoch_ms(),
+                    .Some(stop),
+                )?
+            }
+            pg.Conn.close(move conn)
+            if cycle is .Err(e) {
+                fail e
+            }
+        }
+        if refreshed is .Err(e) {
+            if !stop.is_cancelled() {
+                log_worker_warn(wtag, "Token UI multiplier refresh failed: ${e}", cfg.env)
+            }
+        }
+        if pkg_price_monitor.wait_cancel_or_ms(stop, ui.interval_ms) {
+            return
+        }
+    }
+}
+
+struct ChainWorker {
+    cfg: WorkerConfig
+    wtag: str
+    rpc: ChainRpc
+    state: pkg_db_stream.BlockStreamState
+    /// Announced addresses, exactly as the database holds them at the cursor (EVM).
+    discovered: Set<abi.Address20>
+    limit_orders_behind: bool
+    mev_pools_registered: bool = false
+    /// The head last seen while behind it. Good enough to plan ranges that end beneath it.
+    distant_head: Option<pkg_types.ChainHead> = .None
+}
+
+priv fn index_chain(
+    mut conn: pg.Conn,
+    cfg: WorkerConfig,
+    wtag: str,
+    watchdog: NoBlocksWatchdog,
+    cancel: std.tasks.CancelToken,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let (cursor, fresh) = pkg_db_stream.open_cursor(mut conn, cfg.chain_id, cfg.starting_block)?
+    log_worker_info(
+        wtag,
+        "Starting ${cfg.network_type.as_str()} indexer at cursor block ${cursor.order_key} (fresh=${fresh}, rpc=${cfg.rpc.label})",
+        cfg.env,
+    )
+    check_history_started_early_enough(mut conn, cfg, cursor.order_key, wtag)?
+    let finalized = pkg_db_stream.dao_load_finalized_cursor(mut conn, cfg.chain_id)?
+    let w = ChainWorker {
+        cfg: cfg.clone(),
+        wtag: wtag.clone(),
+        rpc: cfg.rpc.clone(),
+        state: pkg_db_stream.init_stream_state(cursor, finalized, cfg.stream)?,
+        discovered: Set.new<abi.Address20>(),
+        limit_orders_behind: cfg.network_type == .Evm,
+    }
+    w.load_discovered(mut conn)?
+    watchdog.touch(pkg_price_monitor.now_epoch_ms())
+    while !cancel.is_cancelled() {
+        w.state.reading = .None
+        let step: Result<i64, pkg_types.IndexerError> = try { w.step(mut conn, watchdog)? }
+        let wait_ms = match step {
+            .Ok(ms) => ms,
+            .Err(e) => w.wait_after_failure(mut conn, move e)?,
+        }
+        if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) {
+            return
+        }
+    }
+}
+
+/// Some contracts need their whole history. Indexing must not go on past a missed start.
+priv fn check_history_started_early_enough(
+    mut conn: pg.Conn,
+    cfg: WorkerConfig,
+    cursor_block: i64,
+    wtag: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    match cfg.contracts {
+        .Evm(bundle) => {
+            let .Some(pin) = bundle.zsl_pin else { return }
+            let .Some(core) = bundle.v3_core_address else { return }
+            if pkg_db_stream.dao_zero_seed_launch_catch_up_problem(
+                mut conn,
+                cfg.chain_id,
+                core.to_u256(),
+                pin.address.to_u256(),
+                pin.deployment_block,
+                cursor_block + 1i64,
+            )? is .Some(problem) {
+                fail pkg_types.IndexerError.Validation(problem)
+            }
+        }
+        .Starknet(indexing) => {
+            if indexing.launchy_enabled && cursor_block >= pkg_starknet.LAUNCHY_START
+                && !pkg_db_stream.dao_has_launchy_coverage(mut conn, cfg.chain_id, pkg_starknet.LAUNCHY_CORE)?
+            {
+                log_worker_warn(
+                    wtag,
+                    "Launchy history is not proven complete, so its pools stay hidden; reset the cursor below block ${pkg_starknet.LAUNCHY_START} to index it again",
+                    cfg.env,
+                )
+            }
+        }
+    }
+}
+
+/// Does the next piece of work and returns how long to wait before the one after it.
+priv fn ChainWorker.step(
+    mut w: ChainWorker,
+    mut conn: pg.Conn,
+    watchdog: NoBlocksWatchdog,
+) -> i64 needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let opts = w.cfg.stream
+    if w.state.cursor.unique_key is .None {
+        w.recover(mut conn)?
+        return 0i64
+    }
+    if w.limit_orders_behind {
+        w.limit_orders_behind = w.catch_up_limit_orders(mut conn, watchdog)?
+        return 0i64
+    }
+
+    let head = match w.distant_head {
+        .Some(seen) => seen.clone_val(),
+        .None => w.rpc.block(.Latest)?,
+    }
+    w.distant_head = .None
+    if pkg_db_stream.at_head(w.state, head) {
+        pkg_db_stream.record_progress(mut w.state)
+        w.refresh_finality(mut conn)?
+        w.state.quiet_polls += 1i64
+        return pkg_db_stream.poll_interval_for(w.state, opts)
+    }
+    if head.number == w.state.cursor.order_key {
+        w.recover(mut conn)?
+        return opts.poll_interval_ms
+    }
+    let .Some(range) = pkg_db_stream.plan_read(w.state, head.number, opts) else {
+        // A replica that lags behind the cursor says nothing about it.
+        return pkg_db_stream.poll_interval_for(w.state, opts)
+    }
+
+    if w.cfg.contracts is .Starknet(_) {
+        // Launchy coverage starts at the end of a range and falls with that block in a rollback.
+        // Ending one exactly here makes any rollback that deep start it again.
+        if range.from <= pkg_starknet.LAUNCHY_START && pkg_starknet.LAUNCHY_START < range.to {
+            range.to = pkg_starknet.LAUNCHY_START
+        }
+    }
+    w.state.reading = .Some(range)
+    let end = if range.to == head.number { head } else { w.rpc.block(.Number(range.to))? }
+    let discovered = w.discovered.clone()
+    let blocks = w.read_range(range, end, mut discovered)?
+    let headers = w.complete_headers(blocks.view_of(), end)?
+    pkg_db_stream.validate_range_headers(headers.view_of(), range.from, end)?
+    let first = if headers.is_empty() { end } else { headers[0u64] }
+    let cursor_hash = match pkg_db_stream.cursor_hash_named_by(w.state, first) {
+        .Some(parent) => parent,
+        .None => w.rpc.block(.Number(w.state.cursor.order_key))?.hash,
+    }
+    if w.rpc.block(.Number(end.number))?.hash != end.hash {
+        fail pkg_types.IndexerError.StaleSnapshot("Block ${end.number} was replaced during the read")
+    }
+    if w.state.cursor.unique_key != .Some(cursor_hash) {
+        w.recover(mut conn)?
+        return opts.poll_interval_ms
+    }
+    w.state.reading = .None
+
+    // Every block with events, then the end of the range, so that the cursor covers all of it.
+    let quiet = blocks.is_empty()
+    let i = 0u64
+    for block in move blocks {
+        w.write_block(mut conn, watchdog, headers[i], .Some(block))?
+        i += 1u64
+    }
+    if w.state.cursor.order_key < end.number {
+        w.write_block(mut conn, watchdog, end, .None)?
+    }
+    w.discovered = move discovered
+
+    if range.to < head.number {
+        if range.to + opts.max_log_range_blocks < head.number {
+            w.distant_head = .Some(head)
+        }
+        return 0i64
+    }
+    w.refresh_finality(mut conn)?
+    w.state.quiet_polls = if quiet { w.state.quiet_polls + 1i64 } else { 0i64 }
+    pkg_db_stream.poll_interval_for(w.state, opts)
+}
+
+/// Decides whether a failed step can be tried again, and after how long. Anything but a provider's
+/// failure ends the worker: the supervisor starts a new one from what the database holds.
+priv fn ChainWorker.wait_after_failure(
+    mut w: ChainWorker,
+    mut conn: pg.Conn,
+    move e: pkg_types.IndexerError,
+) -> i64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    if conn.is_closed() {
+        fail e
+    }
+    // Blocks before the failed one may be committed, along with addresses they announced.
+    w.load_discovered(mut conn)?
+    if e is .StaleSnapshot(_) {
+        if !pkg_db_stream.record_stale_snapshot(mut w.state) {
+            fail e
+        }
+        log_worker_warn(w.wtag, "The chain changed during a read after block ${w.state.cursor.order_key}; retrying: ${e}", w.cfg.env)
+        return w.cfg.stream.poll_interval_ms
+    }
+    if !((e is .Rpc(_)) || (e is .Decode(_)) || (e is .Timeout(_))) {
+        fail e
+    }
+    let delay = pkg_db_stream.backoff_after_read_failure(
+        mut w.state,
+        w.cfg.stream,
+        pkg_price_monitor.now_epoch_ms(),
+        pkg_types.redact_secrets("${e}", w.cfg.env),
+    )?
+    pkg_db_stream.shorten_failed_range(mut w.state)
+    log_worker_warn(w.wtag, "Read failed after block ${w.state.cursor.order_key} (retrying in ${delay}ms): ${e}", w.cfg.env)
+    delay
+}
+
+priv fn ChainWorker.load_discovered(
+    mut w: ChainWorker,
+    mut conn: pg.Conn,
+) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    if w.cfg.contracts is .Evm(bundle) {
+        w.discovered = load_discovered(mut conn, w.cfg.chain_id, bundle)?
+    }
+}
+
+/// Moves the cursor back to the newest indexed block that is still on the chain, and deletes what
+/// was indexed above it. A new or reset cursor gets its hash the same way.
+priv fn ChainWorker.recover(
+    mut w: ChainWorker,
+    mut conn: pg.Conn,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let cursor = w.state.cursor
+    if cursor.unique_key is .Some(hash) {
+        // One answer of a replica on another fork must not delete anything.
+        if w.rpc.block(.Number(cursor.order_key))?.hash == hash {
+            fail pkg_types.IndexerError.StaleSnapshot("The provider disagrees with itself about block ${cursor.order_key}")
+        }
+    }
+    let finalized_block: Option<i64> = match w.state.finalized {
+        .Some(f) => .Some(f.order_key),
+        .None => .None,
+    }
+    let before = if cursor.unique_key is .None { cursor.order_key + 1i64 } else { cursor.order_key }
+    while true {
+        pkg_db_stream.check_recovery_walk_allowed(cursor, before, finalized_block, w.cfg.max_reorg_depth)?
+        let stored = pkg_db_stream.dao_load_previous_block_cursor(mut conn, w.cfg.chain_id, before)?
+        let candidate = pkg_db_stream.recovery_candidate(before, stored, w.state.finalized, w.cfg.starting_block)
+        let landing = w.rpc.block(.Number(candidate.order_key))?
+        if (candidate.unique_key is .Some(_)) && candidate.unique_key != .Some(landing.hash) {
+            before = candidate.order_key
+            continue
+        }
+        if cursor.unique_key is .Some(_) {
+            log_worker_warn(w.wtag, "Block ${cursor.order_key} was replaced; rolling back to block ${landing.number}", w.cfg.env)
+        }
+        // Nothing stored proves that history read beneath the starting block is on this chain.
+        let unproven = candidate.unique_key is .None
+        let landed = pkg_db_stream.rollback_cursor(mut conn, w.cfg.chain_id, cursor, landing, unproven, w.cfg.max_reorg_depth)?
+        pkg_db_stream.rollback_to(mut w.state, landed)
+        w.mev_pools_registered = false
+        if unproven {
+            w.limit_orders_behind = w.cfg.network_type == .Evm
+        }
+        w.load_discovered(mut conn)?
+        return
+    }
+}
+
+/// Finality only bounds later recoveries, so a failed read can wait for the next turn.
+priv fn ChainWorker.refresh_finality(
+    mut w: ChainWorker,
+    mut conn: pg.Conn,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    if !pkg_db_stream.finality_refresh_due(mut w.state, w.cfg.stream, pkg_price_monitor.now_epoch_ms()) {
+        return
+    }
+    let accepted: Option<pkg_types.IndexerCursor> = try {
+        let seen = w.rpc.block(.Finalized)?
+        let confirmed = w.rpc.block(.Number(seen.number))?
+        let cursor_after = w.rpc.block(.Number(w.state.cursor.order_key))?
+        pkg_db_stream.accept_finalized(mut w.state, seen, confirmed, cursor_after)
+    } catch {
+        _e => .None
+    }
+    if accepted is .Some(finalized) {
+        pkg_db_stream.dao_update_finalized_cursor(mut conn, w.cfg.chain_id, w.state.cursor, finalized)?
+        log_worker_info(w.wtag, "Finalized cursor block ${finalized.order_key}", w.cfg.env)
+    }
+}
+
+enum ChainBlock {
+    Evm(pkg_types.StreamEvmBlock)
+    Starknet(pkg_types.StreamStarknetBlock)
+}
+
+priv fn ChainWorker.read_range(
+    w: ChainWorker,
+    range: pkg_db_stream.StreamWindow,
+    end: pkg_types.ChainHead,
+    mut discovered: Set<abi.Address20>,
+) -> Vec<ChainBlock> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    let out: Vec<ChainBlock> = []
+    match w.cfg.contracts {
+        .Evm(bundle) => {
+            let blocks = pkg_evm_core.read_evm_range(
+                w.rpc.url,
+                bundle.processors.view_of(),
+                range.from,
+                range.to,
+                mut discovered,
+            )?
+            for block in move blocks {
+                out.push(.Evm(block))
+            }
+        }
+        .Starknet(indexing) => {
+            let blocks = pkg_starknet.read_starknet_range(
+                w.rpc.url,
+                indexing.filters.view_of(),
+                range.from,
+                range.to,
+                end.hash_hex,
+            )?
+            for block in move blocks {
+                out.push(.Starknet(block))
+            }
+        }
+    }
+    out
+}
+
+/// The full headers of `blocks`. Events name their block's number and hash, but not always its
+/// time. `end` ties them to its ancestry, so a header is read only to learn the time.
+priv fn ChainWorker.complete_headers(
+    w: ChainWorker,
+    blocks: [ChainBlock],
+    end: pkg_types.ChainHead,
+) -> Vec<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let named: Vec<pkg_types.ChainHead> = Vec.with_capacity(blocks.len())
+    let untimed: Vec<i64> = []
+    for i in 0u64..blocks.len() {
+        named.push(match blocks[i] {
+            .Evm(b) => b.header.clone_val(),
+            .Starknet(b) => b.header.clone_val(),
+        })
+        if named[i].number != end.number && named[i].timestamp_ms <= 0i64 {
+            untimed.push(named[i].number)
+        }
+    }
+    let read = w.rpc.headers(untimed.view_of())?
+    let next_read: u64 = 0u64
+    let out: Vec<pkg_types.ChainHead> = Vec.with_capacity(blocks.len())
+    for i in 0u64..named.len() {
+        let full = named[i].clone_val()
+        if named[i].number == end.number {
+            full = end.clone_val()
+        } else if named[i].timestamp_ms <= 0i64 {
+            full = read[next_read].clone_val()
+            next_read += 1u64
+        }
+        if full.hash != named[i].hash {
+            fail pkg_types.IndexerError.StaleSnapshot(
+                "Block ${full.number} was replaced during the read (${named[i].hash_hex}, then ${full.hash_hex})"
+            )
+        }
+        out.push(move full)
+    }
+    out
+}
+
+/// Commits one block: its events, what they lead to, and the cursor on it. `block` is absent for a
+/// block without events.
+priv fn ChainWorker.write_block(
+    mut w: ChainWorker,
+    mut conn: pg.Conn,
+    watchdog: NoBlocksWatchdog,
+    header: pkg_types.ChainHead,
+    block: Option<ChainBlock>,
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let started_ms = pkg_price_monitor.now_epoch_ms()
+    let chain_id = w.cfg.chain_id
+    let previous = w.state.cursor
+    let cursor = pkg_types.IndexerCursor { order_key: header.number, unique_key: .Some(header.hash) }
+    let head = header.to_block_head()
+    let events: u64 = 0u64
+    pkg_types.pg_begin(mut conn)?
+    try {
+        match w.cfg.contracts {
+            .Evm(bundle) => {
+                if block is .Some(.Evm(b)) {
+                    pkg_db_stream.dao_insert_block(mut conn, chain_id, head, get_evm_planned_events(b))?
+                    events = write_evm_block_events(mut conn, chain_id, w.rpc.url, bundle, b, !w.mev_pools_registered)?
+                }
+                pkg_evm_addons.write_limit_orders_sync_state(
+                    mut conn,
+                    chain_id,
+                    pkg_evm_addons.configured_limit_orders_emitters(bundle.limit_orders_cfg).view_of(),
+                    head.number,
+                )?
+            }
+            .Starknet(indexing) => {
+                if block is .Some(.Starknet(b)) {
+                    pkg_db_stream.dao_insert_block(mut conn, chain_id, head, pkg_starknet.get_planned_events(b).to_i32())?
+                    events = write_starknet_block_events(mut conn, chain_id, w.rpc.url, indexing, b)?
+                }
+                if indexing.launchy_enabled {
+                    advance_launchy(mut conn, chain_id, previous, head)?
+                }
+            }
+        }
+        pkg_db_stream.dao_write_cursor(mut conn, chain_id, cursor, previous, .Some(head))?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            // Reading the same event again would not change what it says.
+            if e is .Decode(msg) {
+                fail pkg_types.IndexerError.Validation("Block ${header.number}: ${msg}")
+            }
+            fail e
+        }
+    }
+    pkg_types.pg_commit(mut conn)?
+    w.state.cursor = cursor
+    pkg_db_stream.record_progress(mut w.state)
+    watchdog.touch(pkg_price_monitor.now_epoch_ms())
+    if block is .Some(_) {
+        w.mev_pools_registered = true
+    }
+    if events > 0u64 || pkg_types.should_log_debug(w.cfg.env) {
+        let now_ms = pkg_price_monitor.now_epoch_ms()
+        log_worker_info(
+            w.wtag,
+            "Indexed block ${header.number} (evts=${events}, lag=${std.num.max<i64>(0i64, now_ms - header.timestamp_ms)}ms, took=${now_ms - started_ms}ms)",
+            w.cfg.env,
+        )
+    }
+}
+
+/// Reads and commits one range of limit order history that is missing beneath the cursor, because
+/// the contracts were configured after the cursor had passed them. Returns whether more may be.
+///
+/// The cursor has to be canonical both before and after the read. That puts the events on its
+/// chain, and keeps blocks of another fork out of `blocks`.
+priv fn ChainWorker.catch_up_limit_orders(
+    mut w: ChainWorker,
+    mut conn: pg.Conn,
+    watchdog: NoBlocksWatchdog,
+) -> bool needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let .Evm(bundle) = w.cfg.contracts else { return false }
+    let chain_id = w.cfg.chain_id
+    let cursor = w.state.cursor
+    let emitters = pkg_evm_addons.configured_limit_orders_emitters(bundle.limit_orders_cfg)
+    let synced = pkg_evm_addons.load_limit_orders_sync_entries(mut conn, chain_id, emitters.view_of())?
+    let range_blocks = w.cfg.stream.max_log_range_blocks
+    let .Some(plan) = pkg_evm_addons.next_limit_orders_chunk_plan(
+        synced.view_of(),
+        w.cfg.limit_orders_deploy_block,
+        cursor.order_key,
+        range_blocks,
+    ) else {
+        return false
+    }
+    let to = plan.chunk_end
+    if w.state.range_cap is .Some(cap) {
+        if cap >= plan.chunk_start && cap < to {
+            to = cap
+        }
+    }
+    let end = w.rpc.block(.Number(cursor.order_key))?
+    if cursor.unique_key != .Some(end.hash) {
+        w.recover(mut conn)?
+        return true
+    }
+    w.state.reading = .Some(pkg_db_stream.StreamWindow { from: plan.chunk_start, to })
+    log_worker_info(w.wtag, "LimitOrders catch-up reading blocks ${plan.chunk_start}..${to} of ${cursor.order_key}", w.cfg.env)
+    let missing = bundle.clone()
+    missing.processors = []
+    for i in 0u64..bundle.processors.len() {
+        if plan.active_emitters.contains(bundle.processors[i].address) {
+            missing.processors.push(bundle.processors[i].clone())
+        }
+    }
+    let discovered = Set.new<abi.Address20>()
+    let found = pkg_evm_core.read_evm_range(
+        w.rpc.url,
+        missing.processors.view_of(),
+        plan.chunk_start,
+        to,
+        mut discovered,
+    )?
+    let blocks: Vec<ChainBlock> = []
+    for i in 0u64..found.len() {
+        blocks.push(.Evm(found[i].clone()))
+    }
+    let headers = w.complete_headers(blocks.view_of(), end)?
+    if w.rpc.block(.Number(cursor.order_key))?.hash != end.hash {
+        fail pkg_types.IndexerError.StaleSnapshot("Cursor block ${cursor.order_key} was replaced during the LimitOrders catch-up")
+    }
+    w.state.reading = .None
+
+    pkg_types.pg_begin(mut conn)?
+    try {
+        for i in 0u64..found.len() {
+            pkg_db_stream.dao_insert_block_if_absent(mut conn, chain_id, headers[i].to_block_head(), get_evm_planned_events(found[i]))?
+            let _ = apply_evm_block_ops(mut conn, chain_id, missing, found[i])?
+        }
+        pkg_evm_addons.write_limit_orders_sync_state(mut conn, chain_id, plan.active_emitters.view_of(), to)?
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            if e is .Decode(msg) {
+                fail pkg_types.IndexerError.Validation(msg.clone())
+            }
+            fail e
+        }
+    }
+    pkg_types.pg_commit(mut conn)?
+    pkg_db_stream.record_progress(mut w.state)
+    watchdog.touch(pkg_price_monitor.now_epoch_ms())
+    true
+}

@@ -163,7 +163,6 @@ test "rollback guard refusal message and depth checks" {
         to_block: .Some(0i64),
         depth: 1000i64,
         finalized_block: .None,
-        failed_finalized_block: .None,
         max_reorg_depth: .Some(64i64),
     }
     let expected = "Refusing rollback (exceeds_max_reorg_depth) from block 1000 to block 0, depth at least 1000; finalized block unknown, MAX_REORG_DEPTH 64. Nothing was deleted. Check the RPC endpoint before any manual recovery."
@@ -171,14 +170,14 @@ test "rollback guard refusal message and depth checks" {
 
     let cursor = pkg_types.IndexerCursor { order_key: 1000i64, unique_key: .Some(u256_of(1000u64)) }
     let ok = try {
-        assert_rollback_depth_allowed(1i64, cursor, 0i64, .None)?
-        assert_rollback_depth_allowed(1i64, cursor, 936i64, .Some(64i64))?
+        assert_rollback_depth_allowed(cursor, 0i64, .None)?
+        assert_rollback_depth_allowed(cursor, 936i64, .Some(64i64))?
         true
     } catch { _ => false }
     assert(ok)
 
     let refused = false
-    let _ = try { assert_rollback_depth_allowed(1i64, cursor, 935i64, .Some(64i64))? } catch {
+    let _ = try { assert_rollback_depth_allowed(cursor, 935i64, .Some(64i64))? } catch {
         pkg_types.IndexerError.RollbackRefused(msg) => {
             assert(msg.contains("exceeds_max_reorg_depth"))
             assert(msg.contains("depth at least 65"))
@@ -189,7 +188,7 @@ test "rollback guard refusal message and depth checks" {
     assert(refused)
 
     let fin_refused = false
-    let _ = try { check_recovery_walk_allowed(1i64, cursor, 900i64, .Some(900i64), .None)? } catch {
+    let _ = try { check_recovery_walk_allowed(cursor, 900i64, .Some(900i64), .None)? } catch {
         pkg_types.IndexerError.RollbackRefused(msg) => {
             assert(msg.contains("finalized_history_not_canonical"))
             fin_refused = true
@@ -199,7 +198,7 @@ test "rollback guard refusal message and depth checks" {
     assert(fin_refused)
 
     let before_above_ok = try {
-        check_recovery_walk_allowed(1i64, cursor, 1001i64, .Some(900i64), .Some(1i64))?
+        check_recovery_walk_allowed(cursor, 1001i64, .Some(900i64), .Some(1i64))?
         true
     } catch { _ => false }
     assert(before_above_ok)
@@ -208,51 +207,6 @@ test "rollback guard refusal message and depth checks" {
 // ---------------------------------------------------------------------------
 // Stream endpoints & RPC records
 // ---------------------------------------------------------------------------
-
-test "stream endpoints validation and alchemy cap" {
-    let single = require_starknet_rpc_url(.Some(" https://rpc.example/v2/key "))?
-    assert(single == "https://rpc.example/v2/key")
-
-    let list = require_evm_rpc_urls(.Some("https://a.example/v2/k, https://b.example/?dkey=d"))?
-    assert(list.len() == 2u64)
-    assert(list[0u64] == "https://a.example/v2/k")
-    assert(list[1u64] == "https://b.example/?dkey=d")
-
-    let dup_failed = false
-    let _ = try { require_evm_rpc_urls(.Some("https://a.example,https://a.example"))? } catch {
-        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("twice")); dup_failed = true; let empty: Vec<str> = []; empty }
-        _ => { assert(false); let empty: Vec<str> = []; empty }
-    }
-    assert(dup_failed)
-
-    let secret_url = "wss://rpc.example/secret-token-123"
-    let leaked = false
-    let scheme_failed = false
-    let _ = try { require_starknet_rpc_url(.Some(secret_url))? } catch {
-        pkg_types.IndexerError.Config(msg) => {
-            scheme_failed = true
-            if msg.contains("secret-token-123") { leaked = true }
-            ""
-        }
-        _ => { assert(false); "" }
-    }
-    assert(scheme_failed && !leaked)
-
-    assert(is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/abc"))
-    assert(is_alchemy_rpc_url("https://alchemyapi.io/v2/abc"))
-    assert(!is_alchemy_rpc_url("https://rpc.example/v2/abc"))
-
-    let alchemy_urls: Vec<str> = ["https://eth-mainnet.g.alchemy.com/v2/abc"]
-    let ok_cap = try { assert_alchemy_log_range(alchemy_urls, 10_000i64, "GET_LOGS_RANGE_SIZE")?; true } catch { _ => false }
-    assert(ok_cap)
-
-    let over_cap = false
-    let _ = try { assert_alchemy_log_range(alchemy_urls, 10_001i64, "GET_LOGS_RANGE_SIZE")? } catch {
-        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("10000")); over_cap = true }
-        _ => assert(false),
-    }
-    assert(over_cap)
-}
 
 test "rpc record validation and representable index" {
     let idx0 = pkg_types.require_representable_index(0i64, 10i64, "log index")?
@@ -265,6 +219,20 @@ test "rpc record validation and representable index" {
         _ => 0i32
     }
     assert(bad_idx)
+
+    // A log index may carry into the bits of the transaction index, but not past 32 bits.
+    let log_indices: [(i64, i32, bool); 5] = [
+        (0i64, 0i32, true),
+        (70_000i64, 3i32, true),
+        (65_535i64, 65_535i32, true),
+        (65_536i64, 65_535i32, false),
+        (-1i64, 0i32, false),
+    ]
+    for i in 0u64..log_indices.len() {
+        let (log_index, transaction_index, fits) = log_indices[i]
+        let checked = try { pkg_types.require_representable_log_index(log_index, transaction_index, 10i64)? }
+        assert((checked is .Ok(_)) == fits)
+    }
 
     let seen_tok = Set.new<str>()
     let tok_ok = try {
@@ -307,22 +275,31 @@ test "rpc record validation and representable index" {
 
 test "each range starts right after the cursor and stops at the head, span or failed end" {
     let opts = BlockStreamOptions { max_log_range_blocks: 10i64 }
-    let st = init_stream_state(cursor_at(100i64), opts, 0i64)?
+    let st = init_stream_state(cursor_at(100i64), .None, opts)?
     assert(plan_read(st, 105i64, opts) == .Some(StreamWindow { from: 101i64, to: 105i64 }))
     assert(plan_read(st, 500i64, opts) == .Some(StreamWindow { from: 101i64, to: 110i64 }))
     // A lagging replica: wait rather than read or roll back
     assert(plan_read(st, 99i64, opts) is .None)
-    // Head at the cursor: an empty range, so only the hash is checked
-    assert(plan_read(st, 100i64, opts) == .Some(StreamWindow { from: 101i64, to: 100i64 }))
+    assert(plan_read(st, 100i64, opts) is .None)
 
-    record_range_failure_cap(mut st, 104i64)
-    assert(plan_read(st, 500i64, opts) == .Some(StreamWindow { from: 101i64, to: 104i64 }))
-    finish_tick(mut st, mk_head(104i64, 104u64, 0i64))
-    assert(plan_read(st, 500i64, opts) == .Some(StreamWindow { from: 105i64, to: 114i64 }))
+    // Each failure halves the range, down to a single block, and a success restores it
+    let ends: [i64; 5] = [105i64, 103i64, 102i64, 101i64, 101i64]
+    for i in 0u64..ends.len() {
+        st.reading = plan_read(st, 500i64, opts)
+        shorten_failed_range(mut st)
+        assert(plan_read(st, 500i64, opts) == .Some(StreamWindow { from: 101i64, to: ends[i] }))
+    }
+    record_progress(mut st)
+    st.cursor = cursor_at(101i64)
+    assert(plan_read(st, 500i64, opts) == .Some(StreamWindow { from: 102i64, to: 111i64 }))
+    // A failure outside a range read has no range to shorten
+    st.reading = .None
+    shorten_failed_range(mut st)
+    assert(st.range_cap is .None)
 }
 
 test "the cursor is checked by hash, not height, and by the parent when the head is next" {
-    let st = init_stream_state(cursor_at(100i64), block_stream_defaults(), 0i64)?
+    let st = init_stream_state(cursor_at(100i64), .None, block_stream_defaults())?
     assert(at_head(st, mk_head(100i64, 100u64, 0i64)))
     assert(!at_head(st, mk_head(100i64, 999u64, 0i64)))
     assert(cursor_hash_named_by(st, mk_head(101i64, 101u64, 0i64)) == .Some(u256_of(100u64)))
@@ -330,9 +307,24 @@ test "the cursor is checked by hash, not height, and by the parent when the head
     assert(cursor_hash_named_by(st, mk_head(102i64, 102u64, 0i64)) is .None)
 }
 
+test "the end of a range must follow the events read right beneath it" {
+    let end = mk_head(105i64, 105u64, 0i64)
+    let cases: [(i64, u64, bool); 4] = [
+        (104i64, 104u64, true),
+        (104i64, 999u64, false),
+        (103i64, 999u64, true),
+        (106i64, 106u64, false),
+    ]
+    for i in 0u64..cases.len() {
+        let (number, hash, valid) = cases[i]
+        let checked = try { validate_range_headers([mk_head(number, hash, 0i64)], 101i64, end)? }
+        assert((checked is .Ok(_)) == valid)
+    }
+}
+
 test "block stream poll interval backoff" {
     let opts = BlockStreamOptions { quiet_polls_before_backoff: 3i64 }
-    let st = init_stream_state(cursor_at(10i64), opts, 0i64)?
+    let st = init_stream_state(cursor_at(10i64), .None, opts)?
     assert(poll_interval_for(st, opts) == 2_000i64)
     st.quiet_polls = 4i64
     assert(poll_interval_for(st, opts) == 4_000i64)
@@ -343,14 +335,6 @@ test "block stream poll interval backoff" {
     assert(poll_interval_for(st, BlockStreamOptions { max_poll_interval_ms: 5i64 }) == 2_000i64)
 }
 
-test "an empty end block is recorded only when no event block already moved the cursor there" {
-    let st = init_stream_state(cursor_at(98i64), block_stream_defaults(), 0i64)?
-    let anchor = mk_head(102i64, 102u64, 4_000i64)
-    assert(tail_empty_head(st, .Some(99i64), anchor) is .Some(_))
-    assert(tail_empty_head(st, .None, anchor) is .Some(_))
-    assert(tail_empty_head(st, .Some(102i64), anchor) is .None)
-}
-
 test "block stream outage backoff stale snapshots and recovery helpers" {
     let opts = BlockStreamOptions {
         poll_interval_ms: 10i64,
@@ -358,33 +342,29 @@ test "block stream outage backoff stale snapshots and recovery helpers" {
         quiet_polls_before_backoff: 5i64,
         max_log_range_blocks: 100i64,
         finalized_refresh_interval_ms: 10i64,
-        heartbeat_interval_ms: 100i64,
         provider_outage_budget_ms: 100i64,
     }
-    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 50i64, unique_key: .None }, opts, 0i64)?
-    let d1 = try { backoff_after_read_failure(mut st, opts, false, 1_000i64, "503")? } catch { _ => 0i64 }
-    let d2 = try { backoff_after_read_failure(mut st, opts, false, 1_010i64, "503")? } catch { _ => 0i64 }
-    let d3 = try { backoff_after_read_failure(mut st, opts, false, 1_030i64, "503")? } catch { _ => 0i64 }
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 50i64, unique_key: .None }, .None, opts)?
+    let d1 = try { backoff_after_read_failure(mut st, opts, 1_000i64, "503")? } catch { _ => 0i64 }
+    let d2 = try { backoff_after_read_failure(mut st, opts, 1_010i64, "503")? } catch { _ => 0i64 }
+    let d3 = try { backoff_after_read_failure(mut st, opts, 1_030i64, "503")? } catch { _ => 0i64 }
     assert(d1 == 10i64 && d2 == 20i64 && d3 == 40i64)
 
-    record_range_failure_cap(mut st, 90i64)
-    record_range_failure_cap(mut st, 80i64)
-    record_range_failure_cap(mut st, 95i64)
-    assert(st.range_cap == .Some(80i64))
-    on_endpoint_switched(mut st)
-    assert(st.range_cap is .None)
-    assert(!st.last_read_failed)
+    st.reading = .Some(StreamWindow { from: 51i64, to: 90i64 })
+    shorten_failed_range(mut st)
+    assert(st.range_cap == .Some(70i64))
     assert(st.failed_reads == 3u64)
 
     // Outage budget exceeded fails Timeout
     let timed_out = false
-    let _ = try { backoff_after_read_failure(mut st, opts, false, 1_200i64, "503")? } catch {
+    let _ = try { backoff_after_read_failure(mut st, opts, 1_200i64, "503")? } catch {
         pkg_types.IndexerError.Timeout(_) => { timed_out = true; 0i64 }
         _ => 0i64
     }
     assert(timed_out)
 
-    clear_read_failures(mut st)
+    record_progress(mut st)
+    assert(st.range_cap is .None)
     assert(st.failed_reads == 0u64)
     assert(st.failing_since_ms is .None)
 
@@ -393,24 +373,23 @@ test "block stream outage backoff stale snapshots and recovery helpers" {
         assert(record_stale_snapshot(mut st))
     }
     assert(!record_stale_snapshot(mut st))
-    clear_stale_snapshots(mut st)
+    record_progress(mut st)
     assert(st.stale_snapshots == 0u64)
-
-    // A candidate counts only if its hash is still on the chain being read
-    let cand = cursor_at(20i64)
-    assert(verify_recovery_candidate(cand, .Some(mk_head(20i64, 20u64, 1_000i64)), 1000i64)? == .Some(cand))
-    assert(verify_recovery_candidate(cand, .Some(mk_head(20i64, 999u64, 1_000i64)), 1000i64)? is .None)
 }
 
-test "recovery tries the stored and finalized blocks from the highest down" {
+test "recovery tries the stored and finalized blocks from the highest down, then the start" {
     let stored: Option<pkg_types.IndexerCursor> = .Some(cursor_at(20i64))
     let fin: Option<pkg_types.IndexerCursor> = .Some(cursor_at(960i64))
-    assert(higher_recovery_candidate(1000i64, stored, fin) == fin)
-    assert(higher_recovery_candidate(1000i64, .None, fin) == fin)
-    assert(higher_recovery_candidate(1000i64, .Some(cursor_at(980i64)), fin) == .Some(cursor_at(980i64)))
+    assert(recovery_candidate(1000i64, stored, fin, 5i64) == cursor_at(960i64))
+    assert(recovery_candidate(1000i64, .None, fin, 5i64) == cursor_at(960i64))
+    assert(recovery_candidate(1000i64, .Some(cursor_at(980i64)), fin, 5i64) == cursor_at(980i64))
     // Once the finalized block failed to verify, the walk continues beneath it
-    assert(higher_recovery_candidate(960i64, stored, fin) == stored)
-    assert(higher_recovery_candidate(1000i64, stored, .None) == stored)
+    assert(recovery_candidate(960i64, stored, fin, 5i64) == cursor_at(20i64))
+    assert(recovery_candidate(1000i64, stored, .None, 5i64) == cursor_at(20i64))
+    // Nothing indexed: start over, but never above the block that was replaced
+    assert(recovery_candidate(20i64, .None, .None, 5i64) == pkg_types.IndexerCursor { order_key: 5i64, unique_key: .None })
+    assert(recovery_candidate(5i64, .None, .None, 5i64) == pkg_types.IndexerCursor { order_key: 4i64, unique_key: .None })
+    assert(recovery_candidate(0i64, .None, .None, 5i64) == pkg_types.IndexerCursor { order_key: 0i64, unique_key: .None })
 }
 
 test "run_migrations disables worker io_timeout_ms during slow DDL and restores it afterwards" {
@@ -521,7 +500,7 @@ test "run_migrations disables worker io_timeout_ms during slow DDL and restores 
                 let conn = pg.connect(cfg)?
                 defer conn.close()
                 assert(conn.io_timeout_ms() == 100u64)
-                let applied = run_migrations_quiet(mut conn, tmp_dir)?
+                let applied = run_migrations(mut conn, tmp_dir)?
                 assert(applied == 1u64)
                 // Caller's worker io_timeout_ms is restored after migrations finish!
                 assert(conn.io_timeout_ms() == 100u64)
@@ -536,11 +515,12 @@ test "run_migrations disables worker io_timeout_ms during slow DDL and restores 
 }
 
 test "rolling back moves the cursor and drops hints and finality above it" {
-    let st = init_stream_state(cursor_at(1000i64), block_stream_defaults(), 0i64)?
+    let st = init_stream_state(cursor_at(1000i64), .None, block_stream_defaults())?
     st.finalized = .Some(cursor_at(900i64))
-    record_range_failure_cap(mut st, 1010i64)
+    st.reading = .Some(StreamWindow { from: 1001i64, to: 1010i64 })
+    shorten_failed_range(mut st)
     rollback_to(mut st, cursor_at(950i64))
-    assert(st.cursor_block == 950i64 && st.cursor_hash == .Some(u256_of(950u64)))
+    assert(st.cursor == cursor_at(950i64))
     assert(st.range_cap is .None)
     assert(st.finalized == .Some(cursor_at(900i64)))
     rollback_to(mut st, cursor_at(899i64))
@@ -549,46 +529,41 @@ test "rolling back moves the cursor and drops hints and finality above it" {
 
 test "finality is read once per interval and only for a verified cursor" {
     let opts = block_stream_defaults()
-    let st = init_stream_state(cursor_at(100i64), opts, 0i64)?
+    let st = init_stream_state(cursor_at(100i64), .None, opts)?
     assert(finality_refresh_due(mut st, opts, 1_000_000i64))
     assert(!finality_refresh_due(mut st, opts, 1_299_999i64))
     assert(finality_refresh_due(mut st, opts, 1_300_000i64))
-    let unhashed = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .None }, opts, 0i64)?
+    let unhashed = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .None }, .None, opts)?
     assert(!finality_refresh_due(mut unhashed, opts, 1_000_000i64))
 }
 
 test "finality from another fork is not adopted" {
     // The tag names 103 on fork B while the cursor sits at 105 on fork A
-    let st = init_stream_state(cursor_at(105i64), block_stream_defaults(), 0i64)?
+    let st = init_stream_state(cursor_at(105i64), .None, block_stream_defaults())?
     let seen = mk_head(103i64, 203u64, 2_000i64)
     let on_a = mk_head(105i64, 105u64, 3_000i64)
     let on_b = mk_head(105i64, 205u64, 3_000i64)
     // Still reading fork A: the numbered block disagrees with the tag
-    assert(accept_finalized(mut st, seen, .Some(mk_head(103i64, 103u64, 2_000i64)), .Some(on_a.clone_val())) is .None)
+    assert(accept_finalized(mut st, seen, mk_head(103i64, 103u64, 2_000i64), on_a.clone_val()) is .None)
     // Moved to fork B: the cursor no longer verifies
-    assert(accept_finalized(mut st, seen, .Some(seen.clone_val()), .Some(on_b.clone_val())) is .None)
-    assert(accept_finalized(mut st, seen, .Some(seen.clone_val()), .None) is .None)
-    assert(accept_finalized(mut st, seen, .None, .Some(on_a)) is .None)
+    assert(accept_finalized(mut st, seen, seen.clone_val(), on_b.clone_val()) is .None)
     assert(st.finalized is .None)
 
-    rollback_to(mut st, cursor_at(100i64))
-    finish_tick(mut st, on_b)
+    st.cursor = pkg_types.IndexerCursor { order_key: 105i64, unique_key: .Some(on_b.hash) }
     let expected: Option<pkg_types.IndexerCursor> = .Some(pkg_types.IndexerCursor { order_key: 103i64, unique_key: .Some(seen.hash) })
-    assert(accept_finalized(mut st, seen, .Some(seen.clone_val()), .Some(on_b.clone_val())) == expected)
+    assert(accept_finalized(mut st, seen, seen.clone_val(), on_b.clone_val()) == expected)
     assert(st.finalized == expected)
     // Not news the second time, and never backwards
-    assert(accept_finalized(mut st, seen, .Some(seen.clone_val()), .Some(on_b.clone_val())) is .None)
+    assert(accept_finalized(mut st, seen, seen.clone_val(), on_b.clone_val()) is .None)
     let older = mk_head(90i64, 90u64, 1_000i64)
-    assert(accept_finalized(mut st, older, .Some(older.clone_val()), .Some(on_b)) is .None)
+    assert(accept_finalized(mut st, older, older.clone_val(), on_b) is .None)
 }
 
 test "a chain final at its head finalizes the cursor itself" {
-    let st = init_stream_state(cursor_at(105i64), block_stream_defaults(), 0i64)?
+    let st = init_stream_state(cursor_at(105i64), .None, block_stream_defaults())?
     let ahead = mk_head(107i64, 107u64, 2_000i64)
     let tip = mk_head(105i64, 105u64, 1_000i64)
-    // A replica on the cursor's fork that lacks 107 cannot tell whether 107 descends from it
-    assert(accept_finalized(mut st, ahead, .None, .Some(tip.clone_val())) is .None)
-    assert(accept_finalized(mut st, ahead, .Some(mk_head(107i64, 207u64, 2_000i64)), .Some(tip.clone_val())) is .None)
+    assert(accept_finalized(mut st, ahead, mk_head(107i64, 207u64, 2_000i64), tip.clone_val()) is .None)
     assert(st.finalized is .None)
-    assert(accept_finalized(mut st, ahead, .Some(ahead.clone_val()), .Some(tip)) == .Some(cursor_at(105i64)))
+    assert(accept_finalized(mut st, ahead, ahead.clone_val(), tip) == .Some(cursor_at(105i64)))
 }

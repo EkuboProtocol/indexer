@@ -1,0 +1,113 @@
+/// A chain's one RPC endpoint. Everything a range is checked against has to come from the provider
+/// that served it, so there is no second one to fall back to.
+namespace ekubo_indexer
+
+/// A lagging replica answers `null` for a block it does not have yet. Asking again costs much less
+/// than reading the whole range again.
+pub const NULL_BLOCK_RETRIES: u64 = 5u64
+pub const NULL_BLOCK_RETRY_DELAY_MS: u64 = 600u64
+pub const HEADER_READS_AT_ONCE: u64 = 8u64
+
+@derive(Eq, Show)
+pub struct ChainRpc {
+    pub network_type: pkg_types.NetworkType
+    pub chain_id: i64
+    pub url: str
+    /// Safe to log: origin only, never the path or query that hold a key.
+    pub label: str
+    /// Whether the endpoint has been seen to serve the right chain.
+    pub verified: bool = false
+}
+
+/// The configured endpoint, checked but not yet contacted.
+pub fn load_chain_rpc(
+    env: pkg_types.EnvMap,
+    network_type: pkg_types.NetworkType,
+    chain_id: i64,
+) -> ChainRpc fails { pkg_types.IndexerError } {
+    let name = match network_type {
+        .Evm => "EVM_RPC_URL",
+        .Starknet => "STARKNET_RPC_URL",
+    }
+    let url = pkg_types.require_rpc_url(env.get(name), name)?
+    ChainRpc { network_type, chain_id, label: pkg_types.rpc_origin_label(url), url }
+}
+
+/// Reads a block header. A numbered read returns that number or fails. The endpoint has to prove
+/// its chain before anything it says is used.
+pub fn ChainRpc.block(
+    mut rpc: ChainRpc,
+    tag: pkg_types.BlockTag,
+) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    if !rpc.verified {
+        let served = match rpc.network_type {
+            .Evm => pkg_evm_core.evm_eth_chain_id(rpc.url)?,
+            .Starknet => pkg_starknet.starknet_chain_id(rpc.url)?,
+        }
+        if served != rpc.chain_id {
+            fail pkg_types.IndexerError.Config("RPC endpoint ${rpc.label} serves chain ID ${served}, expected ${rpc.chain_id}")
+        }
+        rpc.verified = true
+    }
+    read_block(rpc.network_type, rpc.url, rpc.label, tag)?
+}
+
+priv fn read_block(
+    network_type: pkg_types.NetworkType,
+    url: str,
+    label: str,
+    tag: pkg_types.BlockTag,
+) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    // Only a numbered block that was seen before is worth waiting for.
+    let retries = if tag is .Number(_) { NULL_BLOCK_RETRIES } else { 0u64 }
+    for attempt in 0u64..(retries + 1u64) {
+        if attempt > 0u64 {
+            std.sys.Clock.sleep(std.time.nanos(NULL_BLOCK_RETRY_DELAY_MS * 1_000_000u64))
+        }
+        let found = match network_type {
+            .Evm => pkg_evm_core.evm_get_block(url, tag)?,
+            .Starknet => pkg_starknet.starknet_get_block(url, tag)?,
+        }
+        let .Some(head) = found else { continue }
+        if tag is .Number(wanted) {
+            if head.number != wanted {
+                fail pkg_types.IndexerError.Rpc("${label} returned block ${head.number} instead of ${wanted}")
+            }
+        }
+        return head
+    }
+    fail pkg_types.IndexerError.Rpc("${label} does not have block ${tag}")
+}
+
+/// Reads the headers of `numbers`, a few at a time.
+pub fn ChainRpc.headers(
+    rpc: ChainRpc,
+    numbers: [i64],
+) -> Vec<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let url = rpc.url.clone()
+    let label = rpc.label.clone()
+    let network_type = rpc.network_type
+    let out: Vec<pkg_types.ChainHead> = Vec.with_capacity(numbers.len())
+    while out.len() < numbers.len() {
+        let from = out.len()
+        let to = std.num.min<u64>(from + HEADER_READS_AT_ONCE, numbers.len())
+        let failure: Option<pkg_types.IndexerError> = .None
+        scope {
+            let reads: Vec<std.tasks.Task<pkg_types.ChainHead, pkg_types.IndexerError>> = []
+            for i in from..to {
+                let number = numbers[i]
+                reads.push(fork { read_block(network_type, url, label, .Number(number))? })
+            }
+            for read in move reads {
+                match std.tasks.Task.join(move read) {
+                    .Ok(head) => out.push(head),
+                    .Err(e) => failure = .Some(e),
+                }
+            }
+        }
+        if failure is .Some(e) {
+            fail e
+        }
+    }
+    out
+}

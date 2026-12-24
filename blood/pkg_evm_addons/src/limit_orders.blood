@@ -7,11 +7,8 @@ pub const MAX_LIMIT_ORDER_LEVEL: i32 = 887228i32
 priv const TAKE_LOG_BYTES: u64 = 104u64
 priv const SET_BATCH_HEADER_BYTES: u64 = 60u64
 priv const SET_BATCH_OP_BYTES: u64 = 96u64
-priv const SET_BATCH_FOOTER_BYTES: u64 = 32u64
 priv const SET_BATCH_BASE_BYTES: u64 = 92u64
 
-pub const ALCHEMY_PAYG_MAX_LOG_RANGE: i64 = 10_000i64
-pub const MAX_ADDRESSES_PER_GET_LOGS: u64 = 1_000u64
 
 // TAKE_PARAMS_MASK = 0xffffffffffffffffffffffffffffffff00000000000000000003ffffffffffff
 priv const TAKE_PARAMS_MASK: uint.U256 = uint.U256.from_limbs([
@@ -47,7 +44,7 @@ priv const MASK_UINT112: uint.U256 = uint.U256.from_limbs([
 
 /// `keccak256("Transfer(address,address,uint256)")`
 pub fn limit_orders_manager_transfer_topic() -> uint.U256 {
-    event_topic0("Transfer(address,address,uint256)")
+    pkg_evm_core.topic0_of("Transfer(address,address,uint256)")
 }
 
 @derive(Eq, Show)
@@ -60,27 +57,6 @@ pub enum ParsedLimitOrdersLog {
 pub struct LimitOrdersProcessorConfig {
     pub limit_orders_address: Option<abi.Address20> = .None
     pub limit_orders_manager_address: Option<abi.Address20> = .None
-}
-
-@derive(Copy, Eq, Show)
-pub struct LimitOrdersCatchUpConfig {
-    pub chain_id: i64
-    pub limit_orders_address: Option<abi.Address20> = .None
-    pub limit_orders_manager_address: Option<abi.Address20> = .None
-    pub get_logs_range_size: i64
-    pub suspect_log_count: u64 = 10_000u64
-    pub starting_cursor_block_number: i64
-    pub deploy_block_override: Option<i64> = .None
-    pub initialized_fresh_cursor: bool = false
-}
-
-@derive(Copy, Eq, Show)
-pub struct LimitOrdersCatchUpResult {
-    pub deploy_block: i64
-    pub target_block: i64
-    pub chunks_processed: u64
-    pub blocks_with_events: u64
-    pub events_processed: u64
 }
 
 @derive(Eq, Show)
@@ -163,7 +139,7 @@ priv fn parse_take_log(data: [u8]) -> pkg_types.EvmLimitOrderTakeInsert fails { 
     require_valid_level(limit_lvl_i32, "take limitLevel")?
 
     let update_word = read_u256_be(data, 72u64, "PoolBalanceUpdate")?
-    let (delta0, delta1) = parse_pool_balance_update_word(update_word)
+    let (delta0, delta1) = pkg_evm_core.parse_pool_balance_update(update_word.to_be_bytes())
 
     let is_exact_out = amount_i256.is_negative()
     let increasing = is_exact_out != is_token1
@@ -290,7 +266,7 @@ priv fn parse_set_batch_log(
 
     let footer_offset = SET_BATCH_HEADER_BYTES + SET_BATCH_OP_BYTES * operations_count
     let update_word = read_u256_be(data, footer_offset, "PoolBalanceUpdate")?
-    let (delta0, delta1) = parse_pool_balance_update_word(update_word)
+    let (delta0, delta1) = pkg_evm_core.parse_pool_balance_update(update_word.to_be_bytes())
     let level_deltas = collect_operation_deltas(operations.view_of())
 
     pkg_types.EvmLimitOrderSetBatchInsert {
@@ -317,15 +293,6 @@ pub fn parse_limit_orders_log(data: [u8]) -> ParsedLimitOrdersLog fails { pkg_ty
         return .SetBatch(parse_set_batch_log(data, ops_count)?)
     }
     fail pkg_types.IndexerError.Decode("Unexpected LimitOrders log byte length: ${byte_length}")
-}
-
-/// Decodes a `0x`-prefixed hex LimitOrders log payload into `ParsedLimitOrdersLog`.
-pub fn parse_limit_orders_log_hex(data_hex: str) -> ParsedLimitOrdersLog fails { pkg_types.IndexerError } {
-    if data_hex.len() <= 2u64 {
-        fail pkg_types.IndexerError.Decode("Invalid LimitOrders log hex data: ${data_hex}")
-    }
-    let bs = parse_hex_bytes_strict(data_hex, "LimitOrders log")?
-    parse_limit_orders_log(bs.view_of())?
 }
 
 /// Parses a LimitOrders log payload straight into its `pkg_types.DaoOp`.
@@ -361,8 +328,8 @@ pub fn decode_limit_orders_manager_transfer(
             "LimitOrdersManager.Transfer expects empty data, got ${log.data.len()} bytes"
         )
     }
-    let from_addr = address_from_topic_u256_strict(log.topics[1u64], "Transfer.from")?
-    let to_addr = address_from_topic_u256_strict(log.topics[2u64], "Transfer.to")?
+    let from_addr = address_from_topic(log.topics[1u64], "Transfer.from")?
+    let to_addr = address_from_topic(log.topics[2u64], "Transfer.to")?
     let id = log.topics[3u64]
     .NonfungibleTokenTransfer {
         key,
@@ -372,98 +339,6 @@ pub fn decode_limit_orders_manager_transfer(
             to_addr: to_addr.to_u256(),
         },
     }
-}
-
-// ---------------------------------------------------------------------------
-// Encoders
-// ---------------------------------------------------------------------------
-
-priv const MASK_UINT128: uint.U256 = uint.U256.from_limbs([
-    0xffffffffffffffffu64,
-    0xffffffffffffffffu64,
-    0u64,
-    0u64,
-])
-
-@overflow(wrap)
-priv fn i32_low_24(v: i32) -> uint.U256 {
-    let u: u64 = v.to_i64().to_u64() & 0xffffffu64
-    uint.U256.from_u64(u)
-}
-
-pub fn encode_pool_balance_update_word(delta0: abi.I256, delta1: abi.I256) -> uint.U256 {
-    let d0 = delta0.raw.bit_and(MASK_UINT128).shl(128u64)
-    let d1 = delta1.raw.bit_and(MASK_UINT128)
-    d0.bit_or(d1)
-}
-
-pub fn encode_limit_order_take_log(
-    token0: abi.Address20,
-    token1: abi.Address20,
-    amount: abi.I256,
-    consume_all: bool,
-    is_token1: bool,
-    start_level: i32,
-    limit_level: i32,
-    delta0: abi.I256,
-    delta1: abi.I256,
-) -> Vec<u8> {
-    let params = amount.raw.bit_and(MASK_UINT128).shl(128u64)
-        .bit_or(if consume_all { uint.U256.ONE.shl(49u64) } else { uint.U256.ZERO })
-        .bit_or(if is_token1 { uint.U256.ONE.shl(48u64) } else { uint.U256.ZERO })
-        .bit_or(i32_low_24(start_level).shl(24u64))
-        .bit_or(i32_low_24(limit_level))
-    let update = encode_pool_balance_update_word(delta0, delta1)
-    let out: Vec<u8> = Vec.with_capacity(TAKE_LOG_BYTES)
-    push_address_20(mut out, token0)
-    push_address_20(mut out, token1)
-    push_u256_word(mut out, params)
-    push_u256_word(mut out, update)
-    out
-}
-
-@derive(Copy, Eq, Show)
-pub struct LimitOrderSetOpInput {
-    pub salt: uint.U256
-    pub is_token1: bool
-    pub level: i32
-    pub size: uint.U256
-    pub placed: bool
-    pub previous_level: i32
-    pub removed: uint.U256
-    pub filled: uint.U256
-}
-
-pub fn encode_limit_order_set_batch_log(
-    owner: abi.Address20,
-    token0: abi.Address20,
-    token1: abi.Address20,
-    operations: [LimitOrderSetOpInput],
-    delta0: abi.I256,
-    delta1: abi.I256,
-) -> Vec<u8> fails { pkg_types.IndexerError } {
-    if operations.is_empty() {
-        fail pkg_types.IndexerError.Validation("SetBatch log requires at least one operation")
-    }
-    let out: Vec<u8> = Vec.with_capacity(SET_BATCH_BASE_BYTES + operations.len() * SET_BATCH_OP_BYTES)
-    push_address_20(mut out, owner)
-    push_address_20(mut out, token0)
-    push_address_20(mut out, token1)
-    for i in 0u64..operations.len() {
-        let op = operations[i]
-        let params = (if op.is_token1 { uint.U256.ONE.shl(136u64) } else { uint.U256.ZERO })
-            .bit_or(i32_low_24(op.level).shl(112u64))
-            .bit_or(op.size.bit_and(MASK_UINT112))
-        let result = (if op.placed { uint.U256.ONE.shl(248u64) } else { uint.U256.ZERO })
-            .bit_or(i32_low_24(op.previous_level).shl(224u64))
-            .bit_or(op.removed.bit_and(MASK_UINT112).shl(112u64))
-            .bit_or(op.filled.bit_and(MASK_UINT112))
-        push_u256_word(mut out, op.salt)
-        push_u256_word(mut out, params)
-        push_u256_word(mut out, result)
-    }
-    push_u256_word(mut out, encode_pool_balance_update_word(delta0, delta1))
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -483,25 +358,14 @@ pub fn validate_limit_orders_config(cfg: LimitOrdersProcessorConfig) fails { pkg
     }
 }
 
-pub fn limit_orders_filters(cfg: LimitOrdersProcessorConfig) -> Vec<EvmFilterDescriptor> fails { pkg_types.IndexerError } {
+pub fn limit_orders_processors(cfg: LimitOrdersProcessorConfig) -> Vec<pkg_evm_core.EvmProcessor> fails { pkg_types.IndexerError } {
     validate_limit_orders_config(cfg)?
-    let out: Vec<EvmFilterDescriptor> = []
-    if cfg.limit_orders_address is .Some(lo) {
-        out.push(EvmFilterDescriptor {
-            address: lo,
-            topics: [],
-            strict: true,
-            discovered_by: .None,
-        })
+    let out: Vec<pkg_evm_core.EvmProcessor> = []
+    if cfg.limit_orders_address is .Some(orders) {
+        out.push(pkg_evm_core.make_topicless_proc(orders, .LimitOrders))
     }
-    if cfg.limit_orders_manager_address is .Some(mgr) {
-        let t0: Vec<Option<uint.U256>> = [.Some(limit_orders_manager_transfer_topic())]
-        out.push(EvmFilterDescriptor {
-            address: mgr,
-            topics: move t0,
-            strict: false,
-            discovered_by: .None,
-        })
+    if cfg.limit_orders_manager_address is .Some(manager) {
+        out.push(pkg_evm_core.make_topic0_proc(manager, limit_orders_manager_transfer_topic(), .LimitOrders))
     }
     out
 }
@@ -548,13 +412,14 @@ pub fn limit_orders_deploy_block_for_chain(chain_id: i64) -> Option<i64> {
 }
 
 pub fn configured_limit_orders_emitters(cfg: LimitOrdersProcessorConfig) -> Vec<abi.Address20> {
-    let .Some(lo) = cfg.limit_orders_address else {
-        return []
+    let out: Vec<abi.Address20> = []
+    if cfg.limit_orders_address is .Some(orders) {
+        out.push(orders)
     }
-    match cfg.limit_orders_manager_address {
-        .Some(mgr) => [lo, mgr],
-        .None => [lo],
+    if cfg.limit_orders_manager_address is .Some(manager) {
+        out.push(manager)
     }
+    out
 }
 
 pub fn resolve_limit_orders_deploy_block(
@@ -577,19 +442,6 @@ pub fn resolve_limit_orders_deploy_block(
         )
     }
     starting_cursor_block_number
-}
-
-pub fn resolve_limit_orders_catch_up_chunk_size(get_logs_range_size: i64) -> i64 fails { pkg_types.IndexerError } {
-    if get_logs_range_size <= 0i64 {
-        fail pkg_types.IndexerError.Config(
-            "getLogsRangeSize must be a positive integer, got ${get_logs_range_size}"
-        )
-    }
-    if get_logs_range_size < ALCHEMY_PAYG_MAX_LOG_RANGE {
-        get_logs_range_size
-    } else {
-        ALCHEMY_PAYG_MAX_LOG_RANGE
-    }
 }
 
 pub fn next_limit_orders_chunk_plan(
@@ -643,816 +495,57 @@ pub fn next_limit_orders_chunk_plan(
     .Some(LimitOrdersChunkPlan { chunk_start, chunk_end, active_emitters: move active })
 }
 
-/// Binary searches `[low_block, high_block]` via `eth_getCode` to find the first block
-/// where `address` has non-empty runtime bytecode.
-pub fn discover_contract_deploy_block_binary_search(
-    rpc_url: str,
-    address: abi.Address20,
-    low_block: i64,
-    high_block: i64,
-) -> i64 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    if low_block < 0i64 || high_block < low_block {
-        fail pkg_types.IndexerError.Validation("Invalid binary search range [${low_block}, ${high_block}]")
-    }
-    let high_code = rpc_eth_get_code(rpc_url, address, high_block)?
-    if high_code.is_empty() {
-        fail pkg_types.IndexerError.Rpc("Contract ${address.to_checksum()} has no code at block ${high_block}")
-    }
-    let low_code = rpc_eth_get_code(rpc_url, address, low_block)?
-    if !low_code.is_empty() {
-        return low_block
-    }
-    let lo = low_block
-    let hi = high_block
-    while lo + 1i64 < hi {
-        let mid = lo + (hi - lo) / 2i64
-        let mid_code = rpc_eth_get_code(rpc_url, address, mid)?
-        if mid_code.is_empty() {
-            lo = mid
-        } else {
-            hi = mid
-        }
-    }
-    hi
-}
-
-// ---------------------------------------------------------------------------
-// JSON-RPC block & log fetching helpers for catch-up
-// ---------------------------------------------------------------------------
-
-pub const LIMIT_ORDERS_NULL_BLOCK_MAX_RETRIES: u64 = 5u64
-pub const LIMIT_ORDERS_NULL_BLOCK_RETRY_DELAY_MS: u64 = 600u64
-
-pub fn parse_block_by_number_json(
-    val: std.json.Value,
-    block_number: i64,
-) -> Option<pkg_types.ChainHead> fails { pkg_types.IndexerError } {
-    if val is .Null {
-        return .None
-    }
-    let num_str = match json_get_field(val, "number") {
-        .Some(v) => match json_as_str(v) {
-            .Some(s) => s,
-            .None => return .None,
-        },
-        .None => return .None,
-    }
-    let hash_str = match json_get_field(val, "hash") {
-        .Some(v) => match json_as_str(v) {
-            .Some(s) => s,
-            .None => return .None,
-        },
-        .None => return .None,
-    }
-    let ts_str = match json_get_field(val, "timestamp") {
-        .Some(v) => match json_as_str(v) {
-            .Some(s) => s,
-            .None => fail pkg_types.IndexerError.Rpc("Block ${block_number} missing timestamp"),
-        },
-        .None => fail pkg_types.IndexerError.Rpc("Block ${block_number} missing timestamp"),
-    }
-    let num = parse_hex_u64_any(num_str, "block.number")?.to_i64()
-    let hash = parse_hex_u256_exact_32(hash_str, "block.hash")?
-    let ts_sec = parse_hex_u64_any(ts_str, "block.timestamp")?
-    let base_fee: Option<uint.U256> = match json_get_field(val, "baseFeePerGas") {
-        .Some(bf) => match json_as_str(bf) {
-            .Some(s) => .Some(parse_hex_u256_any(s, "block.baseFeePerGas")?),
-            .None => .None,
-        },
-        .None => .None,
-    }
-    .Some(pkg_types.ChainHead {
-        number: num,
-        hash_hex: hex_word_64(hash),
-        hash,
-        timestamp_ms: (ts_sec * 1000u64).to_i64(),
-        base_fee_per_gas: base_fee,
-    })
-}
-
-/// Fetches a numbered block and retries a `null` block response
-/// up to `max_retries` times with `retry_delay_ms` delay, and fails closed if still `null` so a
-/// lagging RPC replica can never be misinterpreted as a reorg/non-canonical cursor.
-pub fn rpc_fetch_block_by_number_with_retry(
-    rpc_url: str,
-    block_number: i64,
-    max_retries: u64,
-    retry_delay_ms: u64,
-) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    if block_number < 0i64 {
-        fail pkg_types.IndexerError.Validation("block_number must be non-negative, got ${block_number}")
-    }
-    let block_hex = hex_u64_minimal(block_number.to_u64())
-    let params = "[\"${block_hex}\",false]"
-    let attempt: u64 = 0u64
-    while true {
-        let val = json_rpc_post(rpc_url, "eth_getBlockByNumber", params)?
-        if parse_block_by_number_json(val, block_number)? is .Some(head) {
-            return head
-        }
-        if attempt >= max_retries {
-            fail pkg_types.IndexerError.Rpc(
-                "eth_getBlockByNumber(${block_hex}) returned a null block after ${max_retries} retries"
-            )
-        }
-        if retry_delay_ms > 0u64 {
-            std.sys.Clock.sleep(std.time.nanos(retry_delay_ms * 1_000_000u64))
-        }
-        attempt += 1u64
-    }
-    fail pkg_types.IndexerError.Rpc("unreachable")
-}
-
-pub fn rpc_fetch_block_by_number(
-    rpc_url: str,
-    block_number: i64,
-) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    .Some(rpc_fetch_block_by_number_with_retry(
-        rpc_url,
-        block_number,
-        LIMIT_ORDERS_NULL_BLOCK_MAX_RETRIES,
-        LIMIT_ORDERS_NULL_BLOCK_RETRY_DELAY_MS,
-    )?)
-}
-
-priv fn parse_raw_evm_log_json(item: std.json.Value) -> RawEvmLog fails { pkg_types.IndexerError } {
-    let addr_str = match json_get_field(item, "address") {
-        .Some(v) => json_as_str(v) ?? "",
-        .None => "",
-    }
-    let address = match abi.Address20.parse_relaxed(addr_str) {
-        .Some(a) => a,
-        .None => fail pkg_types.IndexerError.Rpc("Invalid log address: ${addr_str}"),
-    }
-    let topics: Vec<uint.U256> = []
-    match json_get_field(item, "topics") {
-        .Some(.List(ts)) => {
-            for i in 0u64..ts.len() {
-                match json_as_str(ts[i]) {
-                    .Some(s) => topics.push(parse_hex_u256_exact_32(s, "log.topic")?),
-                    .None => fail pkg_types.IndexerError.Rpc("Non-string log topic"),
-                }
-            }
-        }
-        _ => fail pkg_types.IndexerError.Rpc("Log missing topics array"),
-    }
-    let data_str = match json_get_field(item, "data") {
-        .Some(v) => json_as_str(v) ?? "0x",
-        .None => "0x",
-    }
-    let data = parse_hex_bytes_strict(data_str, "log.data")?
-    let bhash_str = match json_get_field(item, "blockHash") {
-        .Some(v) => json_as_str(v) ?? "",
-        .None => "",
-    }
-    let block_hash = parse_hex_u256_exact_32(bhash_str, "log.blockHash")?
-    let bnum_str = match json_get_field(item, "blockNumber") {
-        .Some(v) => json_as_str(v) ?? "",
-        .None => "",
-    }
-    let block_number = parse_hex_u64_any(bnum_str, "log.blockNumber")?.to_i64()
-    let block_timestamp_sec: Option<u64> = match json_get_field(item, "blockTimestamp") {
-        .Some(v) => match json_as_str(v) {
-            .Some(s) => .Some(parse_hex_u64_any(s, "log.blockTimestamp")?),
-            .None => .None,
-        },
-        .None => .None,
-    }
-    let thash_str = match json_get_field(item, "transactionHash") {
-        .Some(v) => json_as_str(v) ?? "",
-        .None => "",
-    }
-    let transaction_hash = parse_hex_u256_exact_32(thash_str, "log.transactionHash")?
-    let tidx_str = match json_get_field(item, "transactionIndex") {
-        .Some(v) => json_as_str(v) ?? "",
-        .None => "",
-    }
-    let lidx_str = match json_get_field(item, "logIndex") {
-        .Some(v) => json_as_str(v) ?? "",
-        .None => "",
-    }
-    let raw_tidx = parse_hex_u64_any(tidx_str, "log.transactionIndex")?
-    let raw_lidx = parse_hex_u64_any(lidx_str, "log.logIndex")?
-    if raw_tidx >= 65_536u64 {
-        fail pkg_types.IndexerError.Validation(
-            "Block ${block_number} contains an event at transaction index ${raw_tidx} >= 65536"
-        )
-    }
-    if raw_lidx >= 65_536u64 {
-        fail pkg_types.IndexerError.Validation(
-            "Block ${block_number} contains an event at log index ${raw_lidx} >= 65536"
-        )
-    }
-    let transaction_index = raw_tidx.to_i32()
-    let log_index = raw_lidx.to_i32()
-    let removed = match json_get_field(item, "removed") {
-        .Some(.Bool(b)) => b,
-        _ => false,
-    }
-    RawEvmLog {
-        address,
-        topics: move topics,
-        data: move data,
-        block_hash,
-        block_hash_hex: hex_word_64(block_hash),
-        block_number,
-        block_timestamp_sec,
-        transaction_hash,
-        transaction_index,
-        log_index,
-        removed,
-    }
-}
-
-priv fn build_address_array_json(addresses: [abi.Address20]) -> str {
-    let out = std.bytes.Bytes.with_capacity(addresses.len() * 45u64 + 2u64)
-    out.push_byte('[')
-    for i in 0u64..addresses.len() {
-        if i > 0u64 { out.push_byte(',') }
-        out.push_byte('"')
-        out.push_str(addresses[i].to_hex_lower())
-        out.push_byte('"')
-    }
-    out.push_byte(']')
-    out.into_str_lossy()
-}
-
-/// Fetches logs, bisecting sequentially when the
-/// response count lands exactly on `suspect_log_count`.
-pub fn rpc_fetch_logs_checked(
-    rpc_url: str,
-    from_block: i64,
-    to_block: i64,
-    addresses: [abi.Address20],
-    suspect_log_count: u64,
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    if from_block < 0i64 || to_block < from_block {
-        fail pkg_types.IndexerError.Validation("Invalid eth_getLogs range ${from_block}..${to_block}")
-    }
-    let from_hex = hex_u64_minimal(from_block.to_u64())
-    let to_hex = hex_u64_minimal(to_block.to_u64())
-    let addr_json = build_address_array_json(addresses)
-    let params = "[{\"fromBlock\":\"${from_hex}\",\"toBlock\":\"${to_hex}\",\"address\":${addr_json}}]"
-    let val = try { json_rpc_post(rpc_url, "eth_getLogs", params)? } catch {
-        e => {
-            let span = to_block - from_block + 1i64
-            fail pkg_types.IndexerError.Rpc(
-                "eth_getLogs failed for blocks ${from_block}..${to_block} (${span} blocks, ${addresses.len()} addresses). If this is the provider refusing the span rather than a transient fault, lower GET_LOGS_RANGE_SIZE. Cause: ${e}"
-            )
-        }
-    }
-    let raw_items = match val {
-        .List(xs) => xs,
-        _ => fail pkg_types.IndexerError.Rpc("eth_getLogs returned non-array result"),
-    }
-    if raw_items.len() != suspect_log_count {
-        let out: Vec<RawEvmLog> = Vec.with_capacity(raw_items.len())
-        for i in 0u64..raw_items.len() {
-            out.push(parse_raw_evm_log_json(raw_items[i])?)
-        }
-        return out
-    }
-    if from_block == to_block {
-        fail pkg_types.IndexerError.Rpc(
-            "eth_getLogs returned exactly ${raw_items.len()} logs for single block ${from_block}, matching SUSPECT_LOG_COUNT"
-        )
-    }
-    let middle = from_block + (to_block - from_block) / 2i64
-    let left = rpc_fetch_logs_checked(rpc_url, from_block, middle, addresses, suspect_log_count)?
-    let right = rpc_fetch_logs_checked(rpc_url, middle + 1i64, to_block, addresses, suspect_log_count)?
-    for i in 0u64..right.len() {
-        left.push(right[i].clone())
-    }
-    left
-}
-
-pub fn rpc_fetch_logs_for_addresses(
-    rpc_url: str,
-    from_block: i64,
-    to_block: i64,
-    addresses: [abi.Address20],
-    suspect_log_count: u64,
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    let logs: Vec<RawEvmLog> = []
-    let i: u64 = 0u64
-    while i < addresses.len() {
-        let end = std.num.min<u64>(i + MAX_ADDRESSES_PER_GET_LOGS, addresses.len())
-        let slice_addrs: Vec<abi.Address20> = Vec.with_capacity(end - i)
-        for j in i..end {
-            slice_addrs.push(addresses[j])
-        }
-        let batch = rpc_fetch_logs_checked(rpc_url, from_block, to_block, slice_addrs.view_of(), suspect_log_count)?
-        for j in 0u64..batch.len() {
-            let lg = batch[j].clone()
-            if lg.block_number < from_block || lg.block_number > to_block {
-                fail pkg_types.IndexerError.Rpc(
-                    "eth_getLogs returned log at block ${lg.block_number} outside [${from_block}, ${to_block}]"
-                )
-            }
-            if lg.removed {
-                fail pkg_types.IndexerError.Rpc("eth_getLogs returned a removed log in a numbered range")
-            }
-            logs.push(move lg)
-        }
-        i = end
-    }
-    logs
-}
-
-pub fn log_matches_filter(log: RawEvmLog, filter: EvmFilterDescriptor) -> bool {
-    if log.address != filter.address {
-        return false
-    }
-    if filter.strict {
-        if log.topics.len() != filter.topics.len() {
-            return false
-        }
-    } else if log.topics.len() < filter.topics.len() {
-        return false
-    }
-    for i in 0u64..filter.topics.len() {
-        if filter.topics[i] is .Some(expected) {
-            if log.topics[i] != expected {
-                return false
-            }
-        }
-    }
-    true
-}
-
-priv fn insert_sorted_stream_log(mut logs: Vec<pkg_types.StreamEvmLog>, move item: pkg_types.StreamEvmLog) {
-    let idx = logs.len()
-    while idx > 0u64 && logs[idx - 1u64].log_index > item.log_index {
-        idx -= 1u64
-    }
-    logs.push(move item)
-    let j = logs.len() - 1u64
-    while j > idx {
-        let tmp = logs[j].clone()
-        logs[j] = logs[j - 1u64].clone()
-        logs[j - 1u64] = move tmp
-        j -= 1u64
-    }
-}
-
-/// Groups raw logs matching `filters` into ascending-block `StreamEvmBlock` records,
-/// failing closed on out-of-range indices, mixed block hashes, or duplicate log indices.
-pub fn group_raw_logs_by_block(
-    raw_logs: [RawEvmLog],
-    filters: [EvmFilterDescriptor],
-) -> Vec<pkg_types.StreamEvmBlock> fails { pkg_types.IndexerError } {
-    let blocks: Vec<pkg_types.StreamEvmBlock> = []
-    let seen = Map.new<str, uint.U256>()
-    for i in 0u64..raw_logs.len() {
-        let lg = raw_logs[i]
-        if lg.removed { continue }
-        let matched: Vec<u32> = []
-        for fi in 0u64..filters.len() {
-            if log_matches_filter(lg, filters[fi]) {
-                matched.push((fi + 1u64).to_u32())
-            }
-        }
-        if matched.is_empty() { continue }
-
-        if lg.block_number < 0i64 {
-            fail pkg_types.IndexerError.Rpc("Invalid event block number ${lg.block_number}")
-        }
-        if lg.transaction_index < 0i32 || lg.transaction_index >= 65_536i32 {
-            fail pkg_types.IndexerError.Validation("Invalid transaction_index ${lg.transaction_index}")
-        }
-        if lg.log_index < 0i32 || lg.log_index >= 65_536i32 {
-            fail pkg_types.IndexerError.Validation("Invalid log_index ${lg.log_index}")
-        }
-        let blk_key = "block:${lg.block_number}"
-        if seen.get_view(blk_key) is .Some(held_hash) {
-            if held_hash != lg.block_hash {
-                fail pkg_types.IndexerError.Rpc("Mixed block hashes for block ${lg.block_number}")
-            }
-        } else {
-            seen.insert(move blk_key, lg.block_hash)
-        }
-        let ev_key = "${lg.block_number}:${lg.log_index}"
-        if seen.contains(ev_key) {
-            fail pkg_types.IndexerError.Rpc("Duplicate event position ${ev_key}")
-        }
-        seen.insert(move ev_key, lg.block_hash)
-
-        let stream_log = pkg_types.StreamEvmLog {
-            address: lg.address,
-            topics: lg.topics.clone(),
-            data: lg.data.clone(),
-            transaction_hash: lg.transaction_hash,
-            transaction_index: lg.transaction_index,
-            log_index: lg.log_index,
-            filter_ids: move matched,
-        }
-
-        let found_idx: Option<u64> = .None
-        for bi in 0u64..blocks.len() {
-            if blocks[bi].header.number == lg.block_number {
-                found_idx = .Some(bi)
-                break
-            }
-        }
-        match found_idx {
-            .Some(bi) => {
-                insert_sorted_stream_log(mut blocks[bi].logs, move stream_log)
-            }
-            .None => {
-                let ts_ms: i64 = match lg.block_timestamp_sec {
-                    .Some(s) => (s * 1000u64).to_i64(),
-                    .None => 0i64,
-                }
-                let blk = pkg_types.StreamEvmBlock {
-                    header: pkg_types.ChainHead {
-                        number: lg.block_number,
-                        hash_hex: lg.block_hash_hex.clone(),
-                        hash: lg.block_hash,
-                        timestamp_ms: ts_ms,
-                        base_fee_per_gas: .None,
-                    },
-                    logs: [move stream_log],
-                }
-                let ins = blocks.len()
-                blocks.push(move blk)
-                let j = blocks.len() - 1u64
-                while j > 0u64 && blocks[j - 1u64].header.number > blocks[j].header.number {
-                    let tmp = blocks[j].clone()
-                    blocks[j] = blocks[j - 1u64].clone()
-                    blocks[j - 1u64] = move tmp
-                    j -= 1u64
-                }
-                let _ = ins
-            }
-        }
-    }
-    blocks
-}
-
 // ---------------------------------------------------------------------------
 // PostgreSQL sync-state helpers
 // ---------------------------------------------------------------------------
 
-pub fn load_limit_order_synced_block(
+/// How far each configured emitter has been read.
+pub fn load_limit_orders_sync_entries(
     mut conn: pg.Conn,
     chain_id: i64,
-    emitter: abi.Address20,
-) -> Option<i64> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    emitters: [abi.Address20],
+) -> Vec<LimitOrdersSyncEntry> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let sql = "SELECT synced_block_number FROM limit_order_sync_state WHERE chain_id = $1 AND emitter = $2"
-    let params = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(emitter.to_u256()),
-    ]
-    let res = try { conn.query(sql, params, 0u64, .Auto)? } catch {
-        e => fail pkg_types.IndexerError.Db("load_limit_order_synced_block failed: ${e}"),
+    let out: Vec<LimitOrdersSyncEntry> = Vec.with_capacity(emitters.len())
+    for i in 0u64..emitters.len() {
+        let params = [
+            pkg_types.param_i64(chain_id),
+            pkg_types.param_numeric_u256(emitters[i].to_u256()),
+        ]
+        let res = try { conn.query(sql, params, 0u64, .Auto)? } catch {
+            e => fail pkg_types.IndexerError.Db("load_limit_orders_sync_entries failed: ${e}"),
+        }
+        let synced_block: Option<i64> = if res.rows.is_empty() {
+            .None
+        } else {
+            .Some(pkg_types.cell_req_i64(res.rows[0u64].view_of(), 0u64, "synced_block_number")?)
+        }
+        out.push(LimitOrdersSyncEntry { emitter: emitters[i], synced_block })
     }
-    if res.rows.is_empty() {
-        return .None
-    }
-    .Some(pkg_types.cell_req_i64(res.rows[0u64].view_of(), 0u64, "synced_block_number")?)
+    out
 }
 
-pub fn upsert_limit_order_synced_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    emitter: abi.Address20,
-    synced_block_number: i64,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let sql = "INSERT INTO limit_order_sync_state (chain_id, emitter, synced_block_number) VALUES ($1, $2, $3) ON CONFLICT (chain_id, emitter) DO UPDATE SET synced_block_number = EXCLUDED.synced_block_number WHERE EXCLUDED.synced_block_number > limit_order_sync_state.synced_block_number"
-    let params = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(emitter.to_u256()),
-        pkg_types.param_i64(synced_block_number),
-    ]
-    let _ = try { conn.exec(sql, params, 0u64, .Auto)? } catch {
-        e => fail pkg_types.IndexerError.Db("upsert_limit_order_synced_block failed: ${e}"),
-    }
-}
-
-pub fn advance_limit_orders_sync_state(
+/// Records that `emitters` have been read through `block_number`.
+pub fn write_limit_orders_sync_state(
     mut conn: pg.Conn,
     chain_id: i64,
     emitters: [abi.Address20],
     block_number: i64,
 ) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let sql = "UPDATE limit_order_sync_state SET synced_block_number = $1 WHERE chain_id = $2 AND emitter = $3 AND synced_block_number < $1"
-    for i in 0u64..emitters.len() {
-        let params = [
-            pkg_types.param_i64(block_number),
-            pkg_types.param_i64(chain_id),
-            pkg_types.param_numeric_u256(emitters[i].to_u256()),
-        ]
-        let _ = try { conn.exec(sql, params, 0u64, .Auto)? } catch {
-            e => fail pkg_types.IndexerError.Db("advance_limit_orders_sync_state failed: ${e}"),
-        }
-    }
-}
-
-priv fn load_previous_block_cursor_db(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    before: i64,
-) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let sql = "SELECT block_number, block_hash FROM blocks WHERE chain_id = $1 AND block_number < $2 ORDER BY block_number DESC LIMIT 1"
-    let params = [pkg_types.param_i64(chain_id), pkg_types.param_i64(before)]
-    let res = try { conn.query(sql, params, 0u64, .Auto)? } catch {
-        e => fail pkg_types.IndexerError.Db("load_previous_block_cursor_db failed: ${e}"),
-    }
-    if res.rows.is_empty() {
-        return .None
-    }
-    let bnum = pkg_types.cell_req_i64(res.rows[0u64].view_of(), 0u64, "block_number")?
-    let bhash = pkg_types.cell_req_u256(res.rows[0u64].view_of(), 1u64, "block_hash")?
-    .Some(pkg_types.IndexerCursor { order_key: bnum, unique_key: .Some(bhash) })
-}
-
-priv fn load_stored_block_hash_db(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    block_number: i64,
-) -> Option<uint.U256> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let sql = "SELECT block_hash FROM blocks WHERE chain_id = $1 AND block_number = $2"
-    let params = [pkg_types.param_i64(chain_id), pkg_types.param_i64(block_number)]
-    let res = try { conn.query(sql, params, 0u64, .Auto)? } catch {
-        e => fail pkg_types.IndexerError.Db("load_stored_block_hash_db failed: ${e}"),
-    }
-    if res.rows.is_empty() {
-        return .None
-    }
-    .Some(pkg_types.cell_req_u256(res.rows[0u64].view_of(), 0u64, "block_hash")?)
-}
-
-/// Verifies a fetched block header against `block_number` and `expected_hash`.
-/// Fails closed if `fetched` is `.None` or returns a mismatched block number; ONLY a valid
-/// block header at `block_number` with a different hash counts as non-canonical (`false`).
-pub fn check_canonical_block_header(
-    fetched: Option<pkg_types.ChainHead>,
-    block_number: i64,
-    expected_hash: uint.U256,
-) -> bool fails { pkg_types.IndexerError } {
-    let .Some(h) = fetched else {
-        fail pkg_types.IndexerError.Rpc(
-            "Could not verify LimitOrders catch-up block ${block_number}: RPC returned null block"
-        )
-    }
-    if h.number != block_number {
-        fail pkg_types.IndexerError.Rpc(
-            "Could not verify LimitOrders catch-up block ${block_number}: RPC returned block ${h.number}"
-        )
-    }
-    h.hash == expected_hash
-}
-
-priv fn is_canonical_block_hash(
-    rpc_url: str,
-    block_number: i64,
-    expected_hash: uint.U256,
-) -> bool needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    let head = rpc_fetch_block_by_number_with_retry(
-        rpc_url,
-        block_number,
-        LIMIT_ORDERS_NULL_BLOCK_MAX_RETRIES,
-        LIMIT_ORDERS_NULL_BLOCK_RETRY_DELAY_MS,
-    )?
-    check_canonical_block_header(.Some(head), block_number, expected_hash)?
-}
-
-priv fn resolve_verified_catch_up_target(
-    mut conn: pg.Conn,
-    rpc_url: str,
-    chain_id: i64,
-    cursor: pkg_types.IndexerCursor,
-    initialized_fresh_cursor: bool,
-    deploy_block: i64,
-    starting_cursor_block_number: i64,
-) -> i64 needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let cursor_block = cursor.order_key
-    if initialized_fresh_cursor || cursor_block < deploy_block {
-        return cursor_block
-    }
-    let .Some(expected_hash) = cursor.unique_key else {
-        return cursor_block
-    }
-    if is_canonical_block_hash(rpc_url, cursor_block, expected_hash)? {
-        return cursor_block
-    }
-    let before = cursor_block
-    while before > 0i64 {
-        let .Some(prev) = load_previous_block_cursor_db(mut conn, chain_id, before)? else {
-            break
-        }
-        if prev.unique_key is .Some(ph) {
-            if is_canonical_block_hash(rpc_url, prev.order_key, ph)? {
-                return prev.order_key
-            }
-        }
-        before = prev.order_key
-    }
-    if starting_cursor_block_number < cursor_block {
-        starting_cursor_block_number
-    } else {
-        cursor_block
-    }
-}
-
-priv fn hydrate_block_header_if_missing(
-    rpc_url: str,
-    mut block: pkg_types.StreamEvmBlock,
-    stored_hash: Option<uint.U256>,
-) needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    let block_number = block.header.number
-    if stored_hash is .Some(sh) {
-        if sh != block.header.hash {
-            fail pkg_types.IndexerError.Rpc(
-                "Stored block ${block_number} hash disagrees with LimitOrders log block hash ${block.header.hash_hex}"
-            )
-        }
+    if emitters.is_empty() {
         return
     }
-    let .Some(fetched) = rpc_fetch_block_by_number(rpc_url, block_number)? else {
-        fail pkg_types.IndexerError.Rpc(
-            "Could not fetch header for LimitOrders event-bearing block ${block_number}"
-        )
-    }
-    if fetched.number != block_number || fetched.hash != block.header.hash {
-        fail pkg_types.IndexerError.Rpc(
-            "Block ${block_number} changed hash between LimitOrders log read (${block.header.hash_hex}) and header read (${fetched.hash_hex})"
-        )
-    }
-    block.header.timestamp_ms = fetched.timestamp_ms
-    block.header.base_fee_per_gas = fetched.base_fee_per_gas
-}
-
-/// Plans and fetches a LimitOrders catch-up chunk, decoding all matching logs into `DaoOp`s.
-/// Returns `(ops, blocks_with_events, next_blocks_to_insert)` so the caller's DAO layer
-/// (`pkg_db_stream`) can apply them inside a single PostgreSQL transaction alongside
-/// `upsert_limit_order_synced_block`.
-@derive(Eq, Show)
-pub struct LimitOrdersFetchedChunk {
-    pub plan: LimitOrdersChunkPlan
-    pub blocks: Vec<pkg_types.StreamEvmBlock>
-    pub ops: Vec<pkg_types.DaoOp>
-    pub events_processed: u64
-}
-
-pub fn fetch_and_decode_limit_orders_chunk(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    rpc_url: str,
-    cfg: LimitOrdersProcessorConfig,
-    plan: LimitOrdersChunkPlan,
-    suspect_log_count: u64,
-) -> LimitOrdersFetchedChunk needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let all_filters = limit_orders_filters(cfg)?
-    let active_filters: Vec<EvmFilterDescriptor> = []
-    for i in 0u64..all_filters.len() {
-        for j in 0u64..plan.active_emitters.len() {
-            if all_filters[i].address == plan.active_emitters[j] {
-                active_filters.push(all_filters[i].clone())
-                break
-            }
-        }
-    }
-    let raw_logs = rpc_fetch_logs_for_addresses(
-        rpc_url,
-        plan.chunk_start,
-        plan.chunk_end,
-        plan.active_emitters.view_of(),
-        suspect_log_count,
-    )?
-    let stream_blocks = group_raw_logs_by_block(raw_logs.view_of(), active_filters.view_of())?
-    let ops: Vec<pkg_types.DaoOp> = []
-    let events_processed: u64 = 0u64
-    for bi in 0u64..stream_blocks.len() {
-        let bnum = stream_blocks[bi].header.number
-        let sh = load_stored_block_hash_db(mut conn, chain_id, bnum)?
-        hydrate_block_header_if_missing(rpc_url, mut stream_blocks[bi], sh)?
-        for li in 0u64..stream_blocks[bi].logs.len() {
-            let lg = stream_blocks[bi].logs[li]
-            let key = pkg_types.EventKey {
-                block_number: bnum,
-                transaction_index: lg.transaction_index,
-                event_index: lg.log_index,
-                emitter: lg.address.to_u256(),
-                transaction_hash: lg.transaction_hash,
-            }
-            for fi in 0u64..lg.filter_ids.len() {
-                let fid = lg.filter_ids[fi].to_u64() - 1u64
-                if fid < active_filters.len() {
-                    let op = if active_filters[fid].strict {
-                        parse_limit_orders_log_to_op(key, lg.data.view_of())?
-                    } else {
-                        decode_limit_orders_manager_transfer(key, lg)?
-                    }
-                    ops.push(move op)
-                    events_processed += 1u64
-                }
-            }
-        }
-    }
-    LimitOrdersFetchedChunk {
-        plan: plan.clone(),
-        blocks: move stream_blocks,
-        ops: move ops,
-        events_processed,
-    }
-}
-
-/// Resolves the verified catch-up target block and loads current per-emitter sync entries.
-pub fn prepare_limit_orders_catch_up(
-    mut conn: pg.Conn,
-    rpc_url: str,
-    cfg: LimitOrdersCatchUpConfig,
-    cursor: pkg_types.IndexerCursor,
-) -> Option<(i64, i64, i64, Vec<LimitOrdersSyncEntry>)> needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let proc_cfg = LimitOrdersProcessorConfig {
-        limit_orders_address: cfg.limit_orders_address,
-        limit_orders_manager_address: cfg.limit_orders_manager_address,
-    }
-    let emitters = configured_limit_orders_emitters(proc_cfg)
-    if emitters.is_empty() {
-        return .None
-    }
-    let deploy_block = resolve_limit_orders_deploy_block(
-        cfg.chain_id,
-        cfg.deploy_block_override,
-        cfg.starting_cursor_block_number,
-    )?
-    let chunk_size = resolve_limit_orders_catch_up_chunk_size(cfg.get_logs_range_size)?
-    let cursor_block = cursor.order_key
-
-    let entries: Vec<LimitOrdersSyncEntry> = []
-    let all_caught_up = true
+    let texts: Vec<str> = Vec.with_capacity(emitters.len())
     for i in 0u64..emitters.len() {
-        let synced = load_limit_order_synced_block(mut conn, cfg.chain_id, emitters[i])?
-        match synced {
-            .Some(s) => {
-                if s < cursor_block { all_caught_up = false }
-            }
-            .None => {
-                all_caught_up = false
-            }
-        }
-        entries.push(LimitOrdersSyncEntry { emitter: emitters[i], synced_block: synced })
+        texts.push(std.text.show(emitters[i].to_u256()))
     }
-    if all_caught_up {
-        return .Some((deploy_block, cursor_block, chunk_size, move entries))
+    let sql = "INSERT INTO limit_order_sync_state (chain_id, emitter, synced_block_number) SELECT $1, e, $2 FROM unnest($3::text[]::numeric[]) e ON CONFLICT (chain_id, emitter) DO UPDATE SET synced_block_number = EXCLUDED.synced_block_number"
+    let params = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(block_number),
+        pkg_types.param_text_array(texts.view_of()),
+    ]
+    let _ = try { conn.exec(sql, params, 0u64, .Auto)? } catch {
+        e => fail pkg_types.IndexerError.Db("write_limit_orders_sync_state failed: ${e}"),
     }
-
-    if cfg.initialized_fresh_cursor && cursor_block <= deploy_block {
-        pkg_types.pg_begin(mut conn)?
-        let r = try {
-            for i in 0u64..entries.len() {
-                let needs_floor = match entries[i].synced_block {
-                    .Some(s) => s < cursor_block,
-                    .None => true,
-                }
-                if needs_floor {
-                    upsert_limit_order_synced_block(mut conn, cfg.chain_id, entries[i].emitter, cursor_block)?
-                    entries[i].synced_block = .Some(cursor_block)
-                }
-            }
-        }
-        match r {
-            .Ok(()) => pkg_types.pg_commit(mut conn)?,
-            .Err(e) => {
-                pkg_types.pg_rollback_quiet(mut conn)
-                fail e
-            }
-        }
-        return .Some((deploy_block, cursor_block, chunk_size, move entries))
-    }
-
-    let target_block = resolve_verified_catch_up_target(
-        mut conn,
-        rpc_url,
-        cfg.chain_id,
-        cursor,
-        cfg.initialized_fresh_cursor,
-        deploy_block,
-        cfg.starting_cursor_block_number,
-    )?
-    if target_block < deploy_block {
-        pkg_types.pg_begin(mut conn)?
-        let r = try {
-            for i in 0u64..entries.len() {
-                let needs_floor = match entries[i].synced_block {
-                    .Some(s) => s < target_block,
-                    .None => true,
-                }
-                if needs_floor {
-                    upsert_limit_order_synced_block(mut conn, cfg.chain_id, entries[i].emitter, target_block)?
-                    entries[i].synced_block = .Some(target_block)
-                }
-            }
-        }
-        match r {
-            .Ok(()) => pkg_types.pg_commit(mut conn)?,
-            .Err(e) => {
-                pkg_types.pg_rollback_quiet(mut conn)
-                fail e
-            }
-        }
-    }
-    .Some((deploy_block, target_block, chunk_size, move entries))
 }

@@ -165,22 +165,6 @@ pub fn launchy_filters(first_id: u32) -> Vec<StarknetStreamFilter> {
     filters
 }
 
-pub fn active_launchy_filters(
-    first_id: u32,
-    ready: bool,
-    boundary: Option<i64>,
-) -> Vec<StarknetStreamFilter> {
-    if ready {
-        return launchy_filters(first_id)
-    }
-    let .Some(b) = boundary else { return [] }
-    let base = launchy_filters(first_id)
-    for i in 0u64..base.len() {
-        base[i].from_block = .Some(b + 1i64)
-    }
-    base
-}
-
 priv fn launchy_u256(low: uint.U256, high: uint.U256) -> uint.U256 fails { pkg_types.IndexerError } {
     if low.ge(U128_MOD) || high.ge(U128_MOD) {
         fail pkg_types.IndexerError.Decode("Invalid Launchy u256 limbs")
@@ -248,30 +232,30 @@ priv fn reward_pool(
     PoolKey { token0, token1, fee, tick_spacing: spacing, extension }
 }
 
+/// The index of the only such event, if there is exactly one.
 priv fn find_unique_pool_init(
     earlier: [pkg_types.StreamStarknetEvent],
     init_sel: uint.U256,
     pool: PoolKey,
     tick: abi.I256,
-) -> Option<pkg_types.StreamStarknetEvent> fails { pkg_types.IndexerError } {
-    let found: Option<pkg_types.StreamStarknetEvent> = .None
+) -> Option<i32> fails { pkg_types.IndexerError } {
+    let found: Option<i32> = .None
     let count: u64 = 0u64
     for i in 0u64..earlier.len() {
-        let ev = earlier[i].clone()
+        let ev = earlier[i]
         let k0 = if ev.keys.is_empty() { uint.U256.ZERO } else { ev.keys[0u64] }
         if ev.address == LAUNCHY_CORE && k0 == init_sel {
             let (parsed, _nxt) = parse_pool_initialized_event(ev.data, 0u64)?
             if PoolKey.same(parsed.pool_key, pool) && parsed.tick == tick {
                 count += 1u64
-                if count == 1u64 {
-                    found = .Some(move ev)
-                }
+                found = .Some(ev.event_index)
             }
         }
     }
     if count == 1u64 { found } else { .None }
 }
 
+/// The index and locker of the only such event, if there is exactly one.
 priv fn find_unique_position_deposit(
     earlier: [pkg_types.StreamStarknetEvent],
     pos_sel: uint.U256,
@@ -279,11 +263,11 @@ priv fn find_unique_position_deposit(
     salt: uint.U256,
     expected_lower: abi.I256,
     expected_upper: abi.I256,
-) -> Option<(pkg_types.StreamStarknetEvent, uint.U256)> fails { pkg_types.IndexerError } {
-    let found: Option<(pkg_types.StreamStarknetEvent, uint.U256)> = .None
+) -> Option<(i32, uint.U256)> fails { pkg_types.IndexerError } {
+    let found: Option<(i32, uint.U256)> = .None
     let count: u64 = 0u64
     for i in 0u64..earlier.len() {
-        let ev = earlier[i].clone()
+        let ev = earlier[i]
         let k0 = if ev.keys.is_empty() { uint.U256.ZERO } else { ev.keys[0u64] }
         if ev.address == LAUNCHY_CORE && k0 == pos_sel {
             let (parsed, _nxt) = parse_position_updated_event(ev.data, 0u64)?
@@ -293,10 +277,7 @@ priv fn find_unique_position_deposit(
                parsed.params.bounds.lower == expected_lower &&
                parsed.params.bounds.upper == expected_upper {
                 count += 1u64
-                if count == 1u64 {
-                    let locker = parsed.locker
-                    found = .Some((move ev, locker))
-                }
+                found = .Some((ev.event_index, parsed.locker))
             }
         }
     }
@@ -367,13 +348,13 @@ priv fn decode_launch_event(
     let init_opt = find_unique_pool_init(earlier, sels.pool_initialized, pool, tick)?
     let dep_opt = find_unique_position_deposit(earlier, sels.position_updated, pool, position, expected_lower, expected_upper)?
 
-    let .Some(init_ev) = init_opt else {
+    let .Some(init_index) = init_opt else {
         return .Some(pkg_types.LaunchyEventInsert { kind: "launched", token: .Some(token), fields: fallback_fields })
     }
-    let .Some((deposit_ev, locker)) = dep_opt else {
+    let .Some((deposit_index, locker)) = dep_opt else {
         return .Some(pkg_types.LaunchyEventInsert { kind: "launched", token: .Some(token), fields: fallback_fields })
     }
-    if init_ev.event_index >= deposit_ev.event_index {
+    if init_index >= deposit_index {
         return .Some(pkg_types.LaunchyEventInsert { kind: "launched", token: .Some(token), fields: fallback_fields })
     }
 
@@ -395,8 +376,8 @@ priv fn decode_launch_event(
         lf_u256("creator_buy_bps", creator_buy_bps),
         lf_u256("lp_amount", lp_amount),
         lf_u256("locker", locker),
-        lf_i32("init_index", init_ev.event_index),
-        lf_i32("deposit_index", deposit_ev.event_index),
+        lf_i32("init_index", init_index),
+        lf_i32("deposit_index", deposit_index),
     ]
     .Some(pkg_types.LaunchyEventInsert {
         kind: "launched",
@@ -516,16 +497,6 @@ pub fn launchy_event_key(block_number: i64, event: pkg_types.StreamStarknetEvent
     }
 }
 
-/// Helper to look up a field value by key inside `LaunchyEventInsert.fields`.
-pub fn launchy_field_get(rec: pkg_types.LaunchyEventInsert, key: str) -> Option<str> {
-    for i in 0u64..rec.fields.len() {
-        if rec.fields[i].key == key {
-            return .Some(rec.fields[i].val.clone())
-        }
-    }
-    .None
-}
-
 /// The factory that launched a reward token, if one did.
 pub fn launchy_reward_factory(
     mut conn: pg.Conn,
@@ -558,9 +529,9 @@ pub fn decode_launchy_block(
     mut conn: pg.Conn,
     chain_id: i64,
     block: pkg_types.StreamStarknetBlock,
-    block_number: i64,
-    rpc: StarknetRpc,
+    rpc_url: str,
 ) -> Vec<pkg_types.DaoOp> needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let block_number = block.header.number
     let sels = launchy_selectors()
     let classes = Map.new<str, uint.U256>()
     // Tracks tokens created earlier in this same block whose `deployed_class == LAUNCHY_TOKEN_CLASS`,
@@ -569,13 +540,13 @@ pub fn decode_launchy_block(
     let same_block_factories = Map.new<str, uint.U256>()
     let ops: Vec<pkg_types.DaoOp> = []
     let tx_index: i32 = -1i32
-    let earlier: Vec<pkg_types.StreamStarknetEvent> = []
+    let tx_start = 0u64
 
     for i in 0u64..block.logs.len() {
-        let ev = block.logs[i].clone()
+        let ev = block.logs[i]
         if tx_index != ev.transaction_index {
             tx_index = ev.transaction_index
-            earlier = []
+            tx_start = i
         }
         let key = launchy_event_key(block_number, ev)
         let k0 = if ev.keys.is_empty() { uint.U256.ZERO } else { ev.keys[0u64] }
@@ -595,7 +566,7 @@ pub fn decode_launchy_block(
                         let cls: uint.U256 = match classes.get_view_str(addr_k) {
                             .Some(c) => c.wrapping_add(uint.U256.ZERO),
                             .None => {
-                                let fetched = rpc.get_class_hash_at(block.header.hash_hex, ev.address)?
+                                let fetched = starknet_get_class_hash_at(rpc_url, block.header.hash_hex, ev.address)?
                                 classes.insert(move addr_k, fetched)
                                 fetched
                             }
@@ -617,13 +588,13 @@ pub fn decode_launchy_block(
                 let dep_cls: uint.U256 = match classes.get_view_str(dep_k) {
                     .Some(c) => c.wrapping_add(uint.U256.ZERO),
                     .None => {
-                        let fetched = rpc.get_class_hash_at(block.header.hash_hex, dep.address)?
+                        let fetched = starknet_get_class_hash_at(rpc_url, block.header.hash_hex, dep.address)?
                         classes.insert(move dep_k, fetched)
                         fetched
                     }
                 }
                 if dep_cls == dep.factory_class {
-                    if decode_launchy_factory(ev, earlier)? is .Some(rec) {
+                    if decode_launchy_factory(ev, block.logs[tx_start..i])? is .Some(rec) {
                         let keep: bool = true
                         let created_reward_tok: Option<uint.U256> = .None
                         if rec.kind == "created" {
@@ -632,7 +603,7 @@ pub fn decode_launchy_block(
                                 let tok_cls: uint.U256 = match classes.get_view_str(tok_k) {
                                     .Some(c) => c.wrapping_add(uint.U256.ZERO),
                                     .None => {
-                                        let fetched = rpc.get_class_hash_at(block.header.hash_hex, tok)?
+                                        let fetched = starknet_get_class_hash_at(rpc_url, block.header.hash_hex, tok)?
                                         classes.insert(move tok_k, fetched)
                                         fetched
                                     }
@@ -647,7 +618,7 @@ pub fn decode_launchy_block(
                             let guard_cls: uint.U256 = match classes.get_view_str(guard_k) {
                                 .Some(c) => c.wrapping_add(uint.U256.ZERO),
                                 .None => {
-                                    let fetched = rpc.get_class_hash_at(block.header.hash_hex, dep.guard)?
+                                    let fetched = starknet_get_class_hash_at(rpc_url, block.header.hash_hex, dep.guard)?
                                     classes.insert(move guard_k, fetched)
                                     fetched
                                 }
@@ -673,278 +644,6 @@ pub fn decode_launchy_block(
                 }
             }
         }
-
-        if ev.address == LAUNCHY_CORE {
-            earlier.push(move ev)
-        }
     }
     ops
-}
-
-/// Pure testable variant of `decode_launchy_block` using pre-supplied class hash and
-/// reward-factory maps instead of live RPC / PostgreSQL connections.
-pub fn decode_launchy_block_with_maps(
-    block: pkg_types.StreamStarknetBlock,
-    block_number: i64,
-    class_hashes: Map<str, uint.U256>,
-    reward_factories: Map<str, uint.U256>,
-) -> Vec<pkg_types.DaoOp> fails { pkg_types.IndexerError } {
-    let sels = launchy_selectors()
-    let same_block_factories = Map.new<str, uint.U256>()
-    let ops: Vec<pkg_types.DaoOp> = []
-    let tx_index: i32 = -1i32
-    let earlier: Vec<pkg_types.StreamStarknetEvent> = []
-
-    for i in 0u64..block.logs.len() {
-        let ev = block.logs[i].clone()
-        if tx_index != ev.transaction_index {
-            tx_index = ev.transaction_index
-            earlier = []
-        }
-        let key = launchy_event_key(block_number, ev)
-        let k0 = if ev.keys.is_empty() { uint.U256.ZERO } else { ev.keys[0u64] }
-
-        if k0 == sels.payout {
-            let tok_k = canonical_felt(ev.address)
-            let factory_opt: Option<uint.U256> = match reward_factories.get_view_str(tok_k) {
-                .Some(f) => .Some(f.wrapping_add(uint.U256.ZERO)),
-                .None => match same_block_factories.get_view_str(tok_k) {
-                    .Some(f) => .Some(f.wrapping_add(uint.U256.ZERO)),
-                    .None => .None,
-                },
-            }
-            if factory_opt is .Some(source_factory) {
-                if find_launchy_deployment(source_factory) is .Some(dep) {
-                    if dep.reward_abi {
-                        if class_hashes.get_view_str(tok_k) is .Some(cls) {
-                            if cls == dep.token_class {
-                                ops.push(pkg_types.DaoOp.LaunchyEvent {
-                                    key,
-                                    data: decode_launchy_payout(ev)?,
-                                    pin: launchy_pin_for(dep),
-                                })
-                            }
-                        }
-                    }
-                }
-            }
-        } else if find_launchy_deployment(ev.address) is .Some(dep) {
-            if block_number >= dep.first_block {
-                let dep_k = canonical_felt(dep.address)
-                let dep_cls_ok = match class_hashes.get_view_str(dep_k) {
-                    .Some(c) => c == dep.factory_class,
-                    .None => false,
-                }
-                if dep_cls_ok {
-                    if decode_launchy_factory(ev, earlier)? is .Some(rec) {
-                        let keep: bool = true
-                        let created_reward_tok: Option<uint.U256> = .None
-                        if rec.kind == "created" {
-                            if rec.token is .Some(tok) {
-                                let tok_k = canonical_felt(tok)
-                                if class_hashes.get_view_str(tok_k) is .Some(tok_cls) {
-                                    let cls_val = tok_cls.wrapping_add(uint.U256.ZERO)
-                                    rec.fields.push(lf_u256("deployed_class", cls_val))
-                                    if cls_val == LAUNCHY_TOKEN_CLASS && dep.token_class == LAUNCHY_TOKEN_CLASS {
-                                        created_reward_tok = .Some(tok)
-                                    }
-                                } else {
-                                    keep = false
-                                }
-                            }
-                        } else if rec.kind == "launched" {
-                            let guard_k = canonical_felt(dep.guard)
-                            let guard_ok = match class_hashes.get_view_str(guard_k) {
-                                .Some(c) => c == dep.guard_class,
-                                .None => false,
-                            }
-                            if !guard_ok { keep = false }
-                        }
-                        if keep {
-                            if created_reward_tok is .Some(rtok) {
-                                let rtok_k = canonical_felt(rtok)
-                                if !same_block_factories.contains(rtok_k) {
-                                    same_block_factories.insert(move rtok_k, dep.address)
-                                }
-                            }
-                            ops.push(pkg_types.DaoOp.LaunchyEvent {
-                                key,
-                                data: rec,
-                                pin: launchy_pin_for(dep),
-                            })
-                        }
-                    }
-                }
-            }
-        }
-
-        if ev.address == LAUNCHY_CORE {
-            earlier.push(move ev)
-        }
-    }
-    ops
-}
-
-// ---------------------------------------------------------------------------
-// Startup plan validation & forward capture
-// ---------------------------------------------------------------------------
-
-@derive(Eq, Show)
-pub struct LaunchyStartupCutoff {
-    pub number: i64
-    pub hash: str
-    pub time: i64
-}
-
-@derive(Eq, Show)
-pub struct LaunchyStartupPlanMeta {
-    pub version: i64
-    pub chain: str
-    pub start_number: i64
-    pub fork: str
-    pub staged_through: i64
-    pub cutoff: LaunchyStartupCutoff
-}
-
-priv fn is_all_digits(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { return false }
-    }
-    true
-}
-
-pub fn validate_startup_boundary(meta: LaunchyStartupPlanMeta) fails { pkg_types.IndexerError } {
-    if meta.version != 1i64 || meta.chain != std.text.show(LAUNCHY_CHAIN) || meta.start_number != LAUNCHY_START {
-        fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan identity")
-    }
-    if !is_all_digits(meta.fork) || meta.staged_through < LAUNCHY_START || meta.staged_through > meta.cutoff.number {
-        fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan boundary")
-    }
-}
-
-/// Checks the plan's size, checksum and envelope.
-pub fn verify_launchy_startup_plan_bytes(bytes: [u8], expected_sha256_hex: str) -> LaunchyStartupPlanMeta fails { pkg_types.IndexerError } {
-    if bytes.is_empty() || bytes.len() > 8_000_000u64 {
-        fail pkg_types.IndexerError.Validation("Missing or oversized Launchy startup plan")
-    }
-    let digest: [u8; 32] = std.crypto.sha256(bytes)
-    let actual_hex: str = ""
-    std.enc.push_hex(mut actual_hex, digest, 32u64)
-    if !std.text.eq_ignore_ascii_case(actual_hex, expected_sha256_hex) {
-        fail pkg_types.IndexerError.Validation("Launchy startup plan checksum mismatch")
-    }
-    let text = try { std.text.from_utf8_slice(bytes)? } catch {
-        _e => fail pkg_types.IndexerError.Validation("Invalid UTF-8 in Launchy startup plan"),
-    }
-    let cur = std.json.Cursor.new(text)
-    let version = try { cur.field("version")?.as_i64()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan version: ${e}"),
-    }
-    let chain = try { cur.field("chain")?.as_str()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan chain: ${e}"),
-    }
-    let start_number = try { cur.field("start")?.field("number")?.as_i64()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan start: ${e}"),
-    }
-    let fork = try { cur.field("fork")?.as_str()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan fork: ${e}"),
-    }
-    let staged_through = try { cur.field("stagedThrough")?.as_i64()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan stagedThrough: ${e}"),
-    }
-    let c_cur = try { cur.field("cutoff")? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan cutoff: ${e}"),
-    }
-    let cutoff = LaunchyStartupCutoff {
-        number: try { c_cur.field("number")?.as_i64()? } catch {
-            e => fail pkg_types.IndexerError.Validation("Invalid cutoff.number: ${e}"),
-        },
-        hash: try { c_cur.field("hash")?.as_str()? } catch {
-            e => fail pkg_types.IndexerError.Validation("Invalid cutoff.hash: ${e}"),
-        },
-        time: try { c_cur.field("time")?.as_i64()? } catch {
-            e => fail pkg_types.IndexerError.Validation("Invalid cutoff.time: ${e}"),
-        },
-    }
-    let meta = LaunchyStartupPlanMeta {
-        version,
-        chain,
-        start_number,
-        fork,
-        staged_through,
-        cutoff,
-    }
-    validate_startup_boundary(meta)?
-    meta
-}
-
-@derive(Eq, Show)
-pub struct LaunchyCaptureBoundary {
-    pub number: i64
-    pub hash: str
-}
-
-/// Validates a forward capture range and returns the matching Launchy blocks from RPC.
-pub fn capture_launchy_forward(
-    rpc: StarknetRpc,
-    boundary: LaunchyCaptureBoundary,
-    through: LaunchyCaptureBoundary,
-) -> (LaunchyStartupCutoff, Vec<pkg_types.StreamStarknetBlock>) needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    if boundary.number < LAUNCHY_START || through.number <= boundary.number || through.number - boundary.number > 500i64 {
-        fail pkg_types.IndexerError.Validation("Invalid Launchy capture range")
-    }
-    let reported_chain = rpc.chain_id()?
-    if reported_chain != LAUNCHY_CHAIN {
-        fail pkg_types.IndexerError.Validation("Unexpected Launchy capture chain")
-    }
-    let sels = launchy_selectors()
-    let filters: Vec<StarknetStreamFilter> = [
-        StarknetStreamFilter.with_address_and_key(1u32, LAUNCHY_CORE, sels.pool_initialized),
-        StarknetStreamFilter.with_address_and_key(2u32, LAUNCHY_CORE, sels.position_updated),
-    ]
-    let lf = launchy_filters(3u32)
-    for i in 0u64..lf.len() {
-        filters.push(lf[i].clone())
-    }
-    let adapter = StarknetAdapter.new(rpc, filters, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_PAGES)?
-    let boundary_head = adapter.fetch_block(boundary.number)?
-    let .Some(b_head) = boundary_head else {
-        fail pkg_types.IndexerError.StaleSnapshot("Launchy capture boundary block ${boundary.number} not found")
-    }
-    if b_head.hash != parse_felt_str(boundary.hash)? {
-        fail pkg_types.IndexerError.StaleSnapshot("Launchy capture boundary changed")
-    }
-    let through_head = adapter.fetch_block(through.number)?
-    let .Some(t_head) = through_head else {
-        fail pkg_types.IndexerError.StaleSnapshot("Launchy capture end block ${through.number} not found")
-    }
-    if t_head.hash != parse_felt_str(through.hash)? {
-        fail pkg_types.IndexerError.StaleSnapshot("Launchy capture end changed")
-    }
-    let blocks = adapter.read_range(boundary.number + 1i64, through.number, .Some(t_head.hash_hex.clone()))?
-    adapter.complete_blocks(mut blocks, t_head.clone_val())?
-    let filtered: Vec<pkg_types.StreamStarknetBlock> = []
-    for i in 0u64..blocks.len() {
-        let has_launchy = false
-        for j in 0u64..blocks[i].logs.len() {
-            for k in 0u64..blocks[i].logs[j].filter_ids.len() {
-                if blocks[i].logs[j].filter_ids[k] > 2u32 {
-                    has_launchy = true
-                    break
-                }
-            }
-            if has_launchy { break }
-        }
-        if has_launchy {
-            filtered.push(blocks[i].clone())
-        }
-    }
-    let cutoff = LaunchyStartupCutoff {
-        number: through.number,
-        hash: t_head.hash_hex,
-        time: t_head.timestamp_ms / 1_000i64,
-    }
-    (cutoff, filtered)
 }

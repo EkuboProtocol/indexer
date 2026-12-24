@@ -27,30 +27,6 @@ pub fn dao_insert_nonfungible_token_transfer(
     )?
 }
 
-pub fn dao_insert_position_minted_with_referrer(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    ev: pkg_types.PositionMintedWithReferrerInsert,
-    key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 8] = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_i64(key.block_number),
-        pkg_types.param_i32(key.transaction_index),
-        pkg_types.param_i32(key.event_index),
-        pkg_types.param_numeric_u256(key.transaction_hash),
-        pkg_types.param_numeric_u256(key.emitter),
-        pkg_types.param_numeric_u256(ev.token_id),
-        pkg_types.param_numeric_u256(ev.referrer),
-    ]
-    let _ = dao_exec_checked(
-        mut conn,
-        "INSERT INTO position_minted_with_referrer (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, token_id, referrer) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        params,
-        "insertPositionMintedWithReferrerEvent",
-    )?
-}
-
 pub fn dao_insert_position_updated(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -112,6 +88,10 @@ pub fn dao_insert_position_updated_with_synthetic_protocol_fees_paid(
     )?
 }
 
+/// Core lets anyone collect the fees of a position that does not exist, even in a pool that does
+/// not, and reports zero. Without a pool there is nothing to store that against. `pool_keys` outlives
+/// a rollback, so only `pool_states` tells that the pool exists on this fork. A pool that is missing
+/// while fees were collected is an error.
 pub fn dao_insert_position_fees_collected(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -135,7 +115,7 @@ pub fn dao_insert_position_fees_collected(
     ]
     let _ = dao_exec_checked(
         mut conn,
-        "INSERT INTO position_fees_collected (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, delta0, delta1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), $8, $9, $10, $11, -$12, -$13)",
+        "INSERT INTO position_fees_collected (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, delta0, delta1) SELECT $1, $2, $3, $4, $5, $6, pk.pool_key_id, $8, $9, $10, $11, -$12, -$13 FROM (SELECT 1) event LEFT JOIN pool_keys pk ON pk.chain_id = $1 AND pk.core_address = $6 AND pk.pool_id = $7 WHERE $12 <> 0 OR $13 <> 0 OR EXISTS (SELECT 1 FROM pool_states ps WHERE ps.pool_key_id = pk.pool_key_id)",
         params,
         "insertPositionFeesCollectedEvent",
     )?
@@ -388,6 +368,9 @@ pub fn dao_insert_starknet_extension_call_points(
     )?
 }
 
+/// Core also takes fees for a pool that does not exist, from whichever contract its key names as the
+/// extension. They belong to no position and are lost, so nothing is stored. `pool_keys` outlives a
+/// rollback, so only `pool_states` tells that the pool exists on this fork.
 pub fn dao_insert_fees_accumulated(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -407,7 +390,7 @@ pub fn dao_insert_fees_accumulated(
     ]
     let _ = dao_exec_checked(
         mut conn,
-        "INSERT INTO fees_accumulated (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, delta0, delta1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pool_key_id FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7), $8, $9)",
+        "INSERT INTO fees_accumulated (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, delta0, delta1) SELECT $1, $2, $3, $4, $5, $6, pool_key_id, $8, $9 FROM pool_keys JOIN pool_states USING (pool_key_id) WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7",
         params,
         "insertFeesAccumulatedEvent",
     )?
@@ -450,7 +433,6 @@ pub fn dao_apply_op(
 ) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     match op {
         .NonfungibleTokenTransfer { key, data } => dao_insert_nonfungible_token_transfer(mut conn, chain_id, data, key)?,
-        .PositionMintedWithReferrer { key, data } => dao_insert_position_minted_with_referrer(mut conn, chain_id, data, key)?,
         .PositionUpdated { key, data } => dao_insert_position_updated(mut conn, chain_id, data, key)?,
         .PositionUpdatedWithSyntheticProtocolFeesPaid { key, data } => dao_insert_position_updated_with_synthetic_protocol_fees_paid(mut conn, chain_id, data, key)?,
         .PositionFeesCollected { key, data } => dao_insert_position_fees_collected(mut conn, chain_id, data, key)?,

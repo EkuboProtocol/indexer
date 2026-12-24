@@ -49,6 +49,19 @@ test "ms_to_human_short and format_iso8601_utc_ms" {
     assert format_iso8601_utc_ms(1_796_938_787_123i64) == "2026-12-10T21:39:47.123Z"
 }
 
+test "any uint64 time becomes one PostgreSQL accepts" {
+    let cases: [(u64, str); 4] = [
+        (0u64, "1970-01-01T00:00:00.000Z"),
+        (1_796_938_787u64, "2026-12-10T21:39:47.000Z"),
+        (253_402_300_800u64, "9999-12-31T23:59:59.000Z"),
+        (18_446_744_073_709_551_615u64, "9999-12-31T23:59:59.000Z"),
+    ]
+    for i in 0u64..cases.len() {
+        let (seconds, expected) = cases[i]
+        assert param_timestamptz_sec(seconds) == pg.Param.ext(pg.TIMESTAMPTZ, false, .Some(std.bytes.of_str(expected)))
+    }
+}
+
 test "postgres url normalization and production tls enforcement" {
     let u = normalize_postgres_url_for_blood(
         "postgres://doadmin:pass@private-ekubo-db-nyc1.db.ondigitalocean.com:25060/defaultdb?sslmode=require&channel_binding=disable",
@@ -66,4 +79,45 @@ test "supervisor json parsing" {
     assert cfg[0u64].network_type == .Evm
     assert cfg[0u64].extra_envs.len() == 1u64
     assert cfg[1u64].network_type == .Starknet
+}
+
+test "a JSON-RPC reply holds one result or one error for this request" {
+    assert parse_json_rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[1, 2]}")? == JsonRpcReply.Result("[1, 2]")
+    assert parse_json_rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":24,\"message\":\"Block not found\"}}")?
+        == JsonRpcReply.Error { code: 24i64, message: "Block not found" }
+    let refused: Vec<str> = [
+        "null",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":1}",
+        "{\"id\":1,\"result\":1}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{\"code\":1,\"message\":\"x\"}}",
+    ]
+    for i in 0u64..refused.len() {
+        assert (try { parse_json_rpc_reply(refused[i])? }) is .Err(_)
+    }
+}
+
+test "there is exactly one RPC URL, and errors never show it" {
+    assert(require_rpc_url(.Some(" https://a.example/v2/k "), "EVM_RPC_URL")? == "https://a.example/v2/k")
+    let refused: [str; 7] = [
+        "",
+        "https://a.example/secret,",
+        "https://a.example/secret,https://b.example/secret",
+        "wss://a.example/secret",
+        "https://a.example/sec ret",
+        "https:///secret",
+        "secret",
+    ]
+    for i in 0u64..refused.len() {
+        let message = try {
+            let _ = require_rpc_url(.Some(refused[i].clone()), "EVM_RPC_URL")?
+            "accepted"
+        } catch {
+            IndexerError.Config(msg) => msg.clone(),
+            _ => "another error",
+        }
+        assert(message.contains("EVM_RPC_URL"))
+        assert(!message.contains("sec"))
+    }
 }

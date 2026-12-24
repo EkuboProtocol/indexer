@@ -10,13 +10,6 @@ pub const I256_SIGN_BIT: uint.U256 = uint.U256.from_limbs([
     0x8000000000000000u64,
 ])
 
-pub const I256_MAX_RAW: uint.U256 = uint.U256.from_limbs([
-    0xffffffffffffffffu64,
-    0xffffffffffffffffu64,
-    0xffffffffffffffffu64,
-    0x7fffffffffffffffu64,
-])
-
 /// Two's-complement signed 256-bit integer matching Solidity `int256` and signed PostgreSQL `NUMERIC`.
 @derive(Copy, Eq, Hash, Default)
 pub struct I256 {
@@ -24,23 +17,10 @@ pub struct I256 {
 }
 
 pub const I256.ZERO: I256 = I256 { raw: uint.U256.ZERO }
-pub const I256.ONE: I256 = I256 { raw: uint.U256.ONE }
-pub const I256.MIN: I256 = I256 { raw: I256_SIGN_BIT }
-pub const I256.MAX: I256 = I256 { raw: I256_MAX_RAW }
 
 @inline(always)
 pub fn I256.from_twos(raw: uint.U256) -> I256 {
     I256 { raw }
-}
-
-@inline(always)
-pub fn I256.from_u64(v: u64) -> I256 {
-    I256 { raw: uint.U256.from_u64(v) }
-}
-
-@inline(always)
-pub fn I256.from_u128(v: uint.U128) -> I256 {
-    I256 { raw: uint.U256.from_u128(v) }
 }
 
 @inline
@@ -53,16 +33,6 @@ pub fn I256.from_i64(v: i64) -> I256 {
     } else {
         let mag = uint.U256.from_u64((-v).to_u64())
         I256 { raw: uint.U256.ZERO.wrapping_sub(mag) }
-    }
-}
-
-@inline
-pub fn I256.from_i128(v: I128) -> I256 {
-    if v.is_negative() {
-        let mag = uint.U256.from_u128(v.unsigned_abs())
-        I256 { raw: uint.U256.ZERO.wrapping_sub(mag) }
-    } else {
-        I256 { raw: uint.U256.from_u128(v.raw) }
     }
 }
 
@@ -104,17 +74,6 @@ pub fn I256.is_positive(x: I256) -> bool {
 }
 
 @inline(always)
-pub fn I256.signum(x: I256) -> i64 {
-    if x.raw.is_zero() {
-        0i64
-    } else if x.is_negative() {
-        -1i64
-    } else {
-        1i64
-    }
-}
-
-@inline(always)
 pub fn I256.unsigned_abs(x: I256) -> uint.U256 {
     if x.is_negative() {
         uint.U256.ZERO.wrapping_sub(x.raw)
@@ -128,63 +87,12 @@ pub fn I256.wrapping_neg(x: I256) -> I256 {
     I256 { raw: uint.U256.ZERO.wrapping_sub(x.raw) }
 }
 
-@inline
-pub fn I256.checked_neg(x: I256) -> I256 fails { MathError } {
-    if x.raw == I256_SIGN_BIT {
-        fail MathError.SignedIntegerOverflow
-    }
-    I256 { raw: uint.U256.ZERO.wrapping_sub(x.raw) }
-}
-
-@inline(always)
-pub fn I256.wrapping_add(a: I256, rhs: I256) -> I256 {
-    I256 { raw: a.raw.wrapping_add(rhs.raw) }
-}
-
-@inline(always)
-pub fn I256.wrapping_sub(a: I256, rhs: I256) -> I256 {
-    I256 { raw: a.raw.wrapping_sub(rhs.raw) }
-}
-
-@inline
-pub fn I256.checked_add(a: I256, rhs: I256) -> I256 fails { MathError } {
-    let sum = a.raw.wrapping_add(rhs.raw)
-    let a_neg = a.is_negative()
-    let b_neg = rhs.is_negative()
-    let res_neg = sum.limbs[3u64] >= 0x8000000000000000u64
-    if a_neg == b_neg && res_neg != a_neg {
-        fail MathError.SignedIntegerOverflow
-    }
-    I256 { raw: sum }
-}
-
-@inline
-pub fn I256.checked_sub(a: I256, rhs: I256) -> I256 fails { MathError } {
-    let diff = a.raw.wrapping_sub(rhs.raw)
-    let a_neg = a.is_negative()
-    let b_neg = rhs.is_negative()
-    let res_neg = diff.limbs[3u64] >= 0x8000000000000000u64
-    if a_neg != b_neg && res_neg != a_neg {
-        fail MathError.SignedIntegerOverflow
-    }
-    I256 { raw: diff }
-}
-
 @inline(always)
 pub fn I256.cmp(a: I256, rhs: I256) -> Ordering {
     let a_flipped = a.raw.bit_xor(I256_SIGN_BIT)
     let b_flipped = rhs.raw.bit_xor(I256_SIGN_BIT)
     a_flipped.cmp(b_flipped)
 }
-
-@inline(always)
-pub fn I256.lt(a: I256, rhs: I256) -> bool { a.cmp(rhs) == .Less }
-@inline(always)
-pub fn I256.le(a: I256, rhs: I256) -> bool { a.cmp(rhs) != .Greater }
-@inline(always)
-pub fn I256.gt(a: I256, rhs: I256) -> bool { a.cmp(rhs) == .Greater }
-@inline(always)
-pub fn I256.ge(a: I256, rhs: I256) -> bool { a.cmp(rhs) != .Less }
 
 pub fn I256.parse_dec(s: str) -> I256 fails { std.Malformed, std.Overflow } {
     if s.is_empty() {
@@ -281,30 +189,6 @@ pub fn to_signed_i64(val: u64, bits: u32) -> i64 {
         let ext: u64 = masked | inv_mask
         ext.to_i64()
     }
-}
-
-pub const EVENT_ID_BLOCK_LIMIT: i64 = 4_294_967_296i64
-pub const EVENT_ID_INDEX_LIMIT: i64 = 65_536i64
-pub const EVENT_ID_BASE: i64 = -9_223_372_036_854_775_807i64
-
-/// Equals PostgreSQL `compute_event_id(p_block_number int8, p_transaction_index int4, p_event_index int4)`
-/// from `migrations/00001_chain_tables/index.sql` (note PostgreSQL `block_big * 2^32::int8` also requires `block_big < 2^31`).
-pub fn compute_event_id(block_number: i64, transaction_index: i32, event_index: i32) -> i64 fails { MathError } {
-    let tx_big: i64 = transaction_index.to_i64()
-    let ev_big: i64 = event_index.to_i64()
-    if block_number < 0i64 || block_number >= 2_147_483_648i64 {
-        fail MathError.Overflow
-    }
-    if tx_big < 0i64 || tx_big >= EVENT_ID_INDEX_LIMIT {
-        fail MathError.Overflow
-    }
-    if ev_big < 0i64 || ev_big >= EVENT_ID_INDEX_LIMIT {
-        fail MathError.Overflow
-    }
-    let prod: i64 = (block_number * EVENT_ID_BLOCK_LIMIT)
-        + (tx_big * EVENT_ID_INDEX_LIMIT)
-        + ev_big
-    EVENT_ID_BASE + prod
 }
 
 /// Decodes an optional `0x`/`0X`-prefixed even-length hex string into raw bytes.

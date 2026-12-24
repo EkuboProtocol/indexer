@@ -40,6 +40,29 @@ test("every ON DELETE CASCADE child of blocks can find its rows by index", async
   expect(rows.map((row) => row.child)).toEqual([]);
 });
 
+test("every table that records an event's block is deleted with that block", async () => {
+  const client = await createClient();
+
+  // A row that outlives its block survives a rollback, and can then keep the
+  // replacement chain's event out.
+  const { rows } = await client.query<{ child: string }>(
+    `SELECT t.oid::regclass::text AS child
+     FROM pg_class t
+     WHERE t.relkind = 'r'
+       AND t.relnamespace = 'public'::regnamespace
+       AND t.oid <> 'blocks'::regclass
+       AND (SELECT COUNT(*) FROM pg_attribute a
+            WHERE a.attrelid = t.oid AND NOT a.attisdropped
+              AND a.attname IN ('chain_id', 'block_number', 'transaction_index')) = 3
+       AND NOT EXISTS (SELECT 1 FROM pg_constraint c
+                       WHERE c.conrelid = t.oid AND c.contype = 'f'
+                         AND c.confrelid = 'blocks'::regclass AND c.confdeltype = 'c')
+     ORDER BY 1`,
+  );
+
+  expect(rows.map((row) => row.child)).toEqual([]);
+});
+
 test("blocks still has the 43 cascading children this covers", async () => {
   const client = await createClient();
 

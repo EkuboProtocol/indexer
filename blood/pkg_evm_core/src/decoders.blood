@@ -7,8 +7,6 @@ pub const EVM_POOL_FEE_DENOMINATOR: uint.U256 = uint.U256.from_limbs([0u64, 1u64
 pub const MAX_UINT32_U256: uint.U256 = uint.U256.from_limbs([0xffffffffu64, 0u64, 0u64, 0u64])
 pub const MAX_UINT56_U256: uint.U256 = uint.U256.from_limbs([0x00ffffffffffffffu64, 0u64, 0u64, 0u64])
 pub const MAX_UINT64_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0u64, 0u64, 0u64])
-pub const MAX_UINT96_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0xffffffffu64, 0u64, 0u64])
-pub const MAX_UINT112_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0xffffffffffffu64, 0u64, 0u64])
 pub const MAX_UINT128_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0xffffffffffffffffu64, 0u64, 0u64])
 pub const MAX_UINT160_U256: uint.U256 = uint.U256.from_limbs([0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffu64, 0u64])
 
@@ -89,18 +87,6 @@ pub struct PositionsContractProtocolFeeConfig {
 // Byte/Hex conversion helpers
 // ---------------------------------------------------------------------------
 
-pub fn u256_from_be_slice_right(data: [u8]) -> uint.U256 fails { pkg_types.IndexerError } {
-    if data.len() > 32u64 {
-        fail pkg_types.IndexerError.Decode("byte slice exceeds 32 bytes: got ${data.len()}")
-    }
-    let be: [u8; 32] = [0u8; 32]
-    let offset: u64 = 32u64 - data.len()
-    for i in 0u64..data.len() {
-        be[offset + i] = data[i]
-    }
-    uint.U256.from_be_bytes(be)
-}
-
 pub fn u256_from_be_slice_window(data: [u8], start: u64, len: u64) -> uint.U256 fails { pkg_types.IndexerError } {
     if len > 32u64 {
         fail pkg_types.IndexerError.Decode("window length exceeds 32 bytes: ${len}")
@@ -136,14 +122,6 @@ pub fn read_word_32(data: [u8], offset: u64) -> [u8; 32] fails { pkg_types.Index
         out[i] = data[offset + i]
     }
     out
-}
-
-pub fn u256_from_word(word: [u8; 32]) -> uint.U256 {
-    uint.U256.from_be_bytes(word)
-}
-
-pub fn u256_to_word(v: uint.U256) -> [u8; 32] {
-    v.to_be_bytes()
 }
 
 pub fn address_to_u256(addr: abi.Address20) -> uint.U256 {
@@ -535,24 +513,6 @@ pub fn compute_fee_default(amount: uint.U256, fee: uint.U256) -> uint.U256 fails
     compute_fee(amount, fee, EVM_POOL_FEE_DENOMINATOR)?
 }
 
-pub fn calculate_withdrawal_protocol_fee_delta(
-    amount: abi.I256,
-    pool_swap_fee: uint.U256,
-    withdrawal_protocol_fee: uint.U256,
-    fee_denominator: uint.U256,
-) -> uint.U256 fails { pkg_types.IndexerError } {
-    if amount.is_negative() {
-        fail pkg_types.IndexerError.Validation("Amount should not be negative")
-    }
-    if pool_swap_fee.is_zero() || withdrawal_protocol_fee.is_zero() {
-        return uint.U256.ZERO
-    }
-    let (effective_fee, _rem) = try { uint.U256.div_rem(pool_swap_fee, withdrawal_protocol_fee)? } catch {
-        _e => fail pkg_types.IndexerError.Validation("division by zero in calculate_withdrawal_protocol_fee_delta"),
-    }
-    compute_fee(amount.raw, effective_fee, fee_denominator)?
-}
-
 pub fn parse_positions_protocol_fee_configs(
     raw_opt: Option<str>,
 ) -> Option<Vec<PositionsContractProtocolFeeConfig>> fails { pkg_types.IndexerError } {
@@ -674,10 +634,6 @@ pub fn decode_abi_address_u256(word: [u8; 32], label: str) -> uint.U256 fails { 
     decode_abi_address(word, label)?.to_u256()
 }
 
-pub fn topic_to_address(topic: uint.U256, label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
-    decode_abi_address(topic.to_be_bytes(), label)?
-}
-
 pub fn topic_to_address_u256(topic: uint.U256, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
     decode_abi_address_u256(topic.to_be_bytes(), label)?
 }
@@ -691,7 +647,7 @@ pub fn decode_abi_i256(word: [u8; 32]) -> abi.I256 {
 }
 
 /// Checks canonical two's-complement sign extension in the upper bytes of a 32-byte word.
-priv fn check_signed_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
+pub fn check_signed_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
     let pad_bytes = 32u64 - byte_width
     let sign_byte = word[pad_bytes]
     let expected_pad: u8 = if (sign_byte & 0x80u8) != 0u8 { 0xffu8 } else { 0u8 }
@@ -702,7 +658,8 @@ priv fn check_signed_word_canonical(word: [u8; 32], byte_width: u64, label: str)
     }
 }
 
-priv fn check_unsigned_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
+/// Checks that the padding above an unsigned integer is zero.
+pub fn check_unsigned_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
     let pad_bytes = 32u64 - byte_width
     for i in 0u64..pad_bytes {
         if word[i] != 0u8 {
@@ -759,27 +716,3 @@ pub fn decode_abi_u64(word: [u8; 32], label: str) -> u64 fails { pkg_types.Index
     out
 }
 
-pub fn decode_abi_u32(word: [u8; 32], label: str) -> u32 fails { pkg_types.IndexerError } {
-    check_unsigned_word_canonical(word, 4u64, label)?
-    (word[28u64].to_u32() << 24u32)
-        | (word[29u64].to_u32() << 16u32)
-        | (word[30u64].to_u32() << 8u32)
-        | word[31u64].to_u32()
-}
-
-pub fn decode_abi_u8(word: [u8; 32], label: str) -> u8 fails { pkg_types.IndexerError } {
-    check_unsigned_word_canonical(word, 1u64, label)?
-    word[31u64]
-}
-
-pub fn decode_abi_bool(word: [u8; 32], label: str) -> bool fails { pkg_types.IndexerError } {
-    check_unsigned_word_canonical(word, 1u64, label)?
-    let b = word[31u64]
-    if b == 0u8 {
-        false
-    } else if b == 1u8 {
-        true
-    } else {
-        fail pkg_types.IndexerError.Decode("${label}: non-canonical ABI bool ${b}")
-    }
-}

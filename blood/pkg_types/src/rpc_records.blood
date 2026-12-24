@@ -17,6 +17,22 @@ pub fn require_representable_index(
     event_index.to_i32()
 }
 
+/// Checks the block-wide index of an EVM log. `compute_event_id` lets one past 16 bits carry into
+/// the transaction index, which keeps IDs in order as long as both fit in 32 bits together.
+pub fn require_representable_log_index(
+    log_index: i64,
+    transaction_index: i32,
+    block_number: i64,
+) -> i32 fails { IndexerError } {
+    let room = MAX_EVENT_INDEX * (MAX_EVENT_INDEX - transaction_index.to_i64())
+    if log_index < 0i64 || log_index >= std.num.min<i64>(room, 2_147_483_648i64) {
+        fail IndexerError.Validation(
+            "Block ${block_number} contains a log at index ${log_index} in transaction ${transaction_index}, which compute_event_id cannot represent"
+        )
+    }
+    log_index.to_i32()
+}
+
 /// Checks `from <= block_number <= to`.
 pub fn require_block_in_range(
     block_number: i64,

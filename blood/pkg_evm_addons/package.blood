@@ -9,5 +9,6 @@ Package {
         Dep { name: "pg", source: .Path { path: "../pg" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "pkg_types", source: .Path { path: "../pkg_types" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pkg_evm_core", source: .Path { path: "../pkg_evm_core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

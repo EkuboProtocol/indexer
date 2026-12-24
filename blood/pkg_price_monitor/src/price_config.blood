@@ -3,7 +3,6 @@
 namespace pkg_price_monitor
 
 pub const DEFAULT_PRICE_SYNC_INTERVAL_MS: i64 = 60_000i64
-pub const DEFAULT_CHAINLINK_CATALOG_REFRESH_INTERVAL_MS: i64 = 3_600_000i64
 pub const DEFAULT_QUOTER_BASE_URL: str = "https://prod-api-quoter.ekubo.org"
 pub const DEFAULT_SUSHISWAP_BASE_URL: str = "https://api.sushi.com/price/v1"
 pub const DEFAULT_COINGECKO_BASE_URL: str = "https://pro-api.coingecko.com/api/v3"
@@ -132,10 +131,6 @@ pub fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
 // UTC calendar / timestamp utilities (shared by quota report & tests)
 // ---------------------------------------------------------------------------
 
-pub fn is_leap_year(year: i64) -> bool {
-    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || (year % 400i64 == 0i64)
-}
-
 pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2i64 { year - 1i64 } else { year }
     let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
@@ -258,23 +253,6 @@ pub struct ChainlinkChainConfig {
     pub catalog_url: Option<str> = .None
     pub multicall_address: Option<abi.Address20> = .None
     pub exclude_tokens: Vec<abi.Address20> = []
-}
-
-pub fn ChainlinkChainConfig.clone_val(c: ChainlinkChainConfig) -> ChainlinkChainConfig {
-    let urls: Vec<str> = []
-    for i in 0u64..c.rpc_urls.len() { urls.push(c.rpc_urls[i].clone()) }
-    let feeds: Vec<ChainlinkFeedConfig> = []
-    for i in 0u64..c.feeds.len() { feeds.push(c.feeds[i]) }
-    let excl: Vec<abi.Address20> = []
-    for i in 0u64..c.exclude_tokens.len() { excl.push(c.exclude_tokens[i]) }
-    ChainlinkChainConfig {
-        chain_id: c.chain_id,
-        rpc_urls: move urls,
-        feeds: move feeds,
-        catalog_url: c.catalog_url.clone(),
-        multicall_address: c.multicall_address,
-        exclude_tokens: move excl,
-    }
 }
 
 priv fn parse_strict_evm_addr(raw: str, label: str) -> abi.Address20 fails { PriceSyncError } {
@@ -590,7 +568,6 @@ pub struct PriceSyncJobMeta {
     pub chain_ids: Vec<i64>
     pub source: str
     pub interval_ms: i64
-    pub resume_from_last_run: bool = false
 }
 
 pub fn price_sync_job_id(chain_ids: [i64], source: str) -> str {

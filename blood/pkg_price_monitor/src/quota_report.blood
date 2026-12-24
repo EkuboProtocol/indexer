@@ -17,9 +17,7 @@ pub const CREDITS_MARKER: str = "COINGECKO_CREDITS"
 @derive(Copy, Eq, Show)
 pub struct MonthProjection {
     pub elapsed_ms: i64
-    pub per_day: f64
     pub projected: f64
-    pub next_reset_ms: i64
 }
 
 pub fn project_month_end_ms(used: f64, at_ms: i64) -> MonthProjection {
@@ -32,18 +30,14 @@ pub fn project_month_end_ms(used: f64, at_ms: i64) -> MonthProjection {
     if elapsed_ms <= 0i64 {
         return MonthProjection {
             elapsed_ms,
-            per_day: 1.0e308,
             projected: 1.0e308,
-            next_reset_ms: next_reset,
         }
     }
     let elapsed_f = elapsed_ms.to_f64()
     let month_len_f = (next_reset - month_start).to_f64()
     MonthProjection {
         elapsed_ms,
-        per_day: (used * 86_400_000.0) / elapsed_f,
         projected: (used * month_len_f) / elapsed_f,
-        next_reset_ms: next_reset,
     }
 }
 
@@ -329,17 +323,6 @@ pub fn CoinGeckoQuotaGate.new(pause_ms: i64, move reporter: Option<QuotaReporter
     }
 }
 
-pub fn CoinGeckoQuotaGate.clone_handle(g: CoinGeckoQuotaGate) -> CoinGeckoQuotaGate {
-    CoinGeckoQuotaGate {
-        pause_ms: g.pause_ms,
-        state: std.sync.Shared.share<std.sync.Mutex<QuotaGateState>>(g.state),
-        reporter: match g.reporter {
-            .Some(r) => .Some(r.clone_handle()),
-            .None => .None,
-        },
-    }
-}
-
 pub fn CoinGeckoQuotaGate.release(move g: CoinGeckoQuotaGate) {
     let CoinGeckoQuotaGate { state, reporter, .. } = move g
     std.sync.Shared.release_mutex<QuotaGateState>(move state)
@@ -404,246 +387,3 @@ pub fn CoinGeckoQuotaGate.reopen(g: CoinGeckoQuotaGate, reason: str) needs { std
 // Log-rule evaluator
 // ---------------------------------------------------------------------------
 
-@derive(Eq, Show)
-pub struct QuotaLogLine {
-    pub at: str
-    pub at_ms: i64
-    pub text: str
-}
-
-@derive(Eq, Show)
-pub struct QuotaLogFinding {
-    pub kind: str
-    pub detail: str
-}
-
-@derive(Eq, Show)
-pub struct QuotaMonitorState {
-    pub last_quota_alert_ms: Option<i64> = .None
-    pub last_recovery_ms: Option<i64> = .None
-    pub last_credits_ms: Option<i64> = .None
-    pub last_low_alert_ms: Option<i64> = .None
-    pub last_low_alert_pct: Option<f64> = .None
-    pub last_pace_alert_ms: Option<i64> = .None
-    pub last_stale_alert_ms: Option<i64> = .None
-}
-
-pub fn parse_quota_log_lines(output: str) -> Vec<QuotaLogLine> {
-    let out: Vec<QuotaLogLine> = []
-    let lines = output.lines()
-    for i in 0u64..lines.len() {
-        let line = lines[i]
-        let sp1 = std.text.find_byte_in(line, 0u64, line.len(), ' ')
-        if sp1 == 0u64 || sp1 + 1u64 >= line.len() { continue }
-        let sp2 = std.text.find_byte_in(line, sp1 + 1u64, line.len(), ' ')
-        if sp2 >= line.len() { continue }
-        let ts_view: view str = line[(sp1 + 1u64)..sp2]
-        let ts_str = "$ts_view"
-        if parse_iso8601_utc_ms(ts_str) is .Some(ms) {
-            let txt_view: view str = line[(sp2 + 1u64)..line.len()]
-            out.push(QuotaLogLine { at: pkg_types.format_iso8601_utc_ms(ms), at_ms: ms, text: "$txt_view" })
-        }
-    }
-    out
-}
-
-priv fn extract_kv_field(text: str, name: str) -> Option<str> {
-    let pat = "${name}="
-    let n = text.len()
-    let i: u64 = 0u64
-    while i + pat.len() <= n {
-        let boundary_ok = if i == 0u64 {
-            true
-        } else {
-            let prev = text.byte(i - 1u64)
-            !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_')
-        }
-        if boundary_ok && pkg_types.str_matches_ascii_at(text, i, pat) {
-            let vs = i + pat.len()
-            let ve = vs
-            while ve < n && text.byte(ve) != ' ' && text.byte(ve) != '\t' && text.byte(ve) != '\r' && text.byte(ve) != '\n' {
-                ve += 1u64
-            }
-            if ve > vs {
-                let sv: view str = text[vs..ve]
-                return .Some("$sv")
-            }
-            return .None
-        }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn parse_opt_f64(s: Option<str>) -> Option<f64> {
-    let .Some(raw) = s else { return .None }
-    try {
-        let v = std.num.parse_f64(raw)?
-        if is_finite_f64(v) { .Some(v) } else { .None }
-    } catch {
-        _e => .None,
-    }
-}
-
-priv fn is_credits_reading_line(text: str) -> bool {
-    text.contains("COINGECKO_CREDITS ") && !text.contains("COINGECKO_CREDITS_CHECK_FAILED")
-}
-
-pub fn evaluate_quota_log_rules(
-    lines: [QuotaLogLine],
-    state_in: QuotaMonitorState,
-    now_ms: i64,
-    low_pct: f64,
-    stale_ms: i64,
-) -> (Vec<QuotaLogFinding>, QuotaMonitorState) {
-    let state = QuotaMonitorState {
-        last_quota_alert_ms: state_in.last_quota_alert_ms,
-        last_recovery_ms: state_in.last_recovery_ms,
-        last_credits_ms: state_in.last_credits_ms,
-        last_low_alert_ms: state_in.last_low_alert_ms,
-        last_low_alert_pct: state_in.last_low_alert_pct,
-        last_pace_alert_ms: state_in.last_pace_alert_ms,
-        last_stale_alert_ms: state_in.last_stale_alert_ms,
-    }
-    let realert_ms: i64 = 24i64 * 3_600_000i64
-    let stale_realert_ms: i64 = 6i64 * 3_600_000i64
-    let findings: Vec<QuotaLogFinding> = []
-
-    // Track recovery
-    let last_rec_idx: Option<u64> = .None
-    for i in 0u64..lines.len() {
-        let txt = lines[i].text
-        let recovered = if txt.contains(QUOTA_RESTORED_MARKER) {
-            true
-        } else if is_credits_reading_line(txt) {
-            match parse_opt_f64(extract_kv_field(txt, "remaining")) {
-                .Some(rem) => rem > 0.0,
-                .None => false,
-            }
-        } else {
-            false
-        }
-        if recovered { last_rec_idx = .Some(i) }
-    }
-    if last_rec_idx is .Some(ri) {
-        let rec_ms = lines[ri].at_ms
-        match state.last_recovery_ms {
-            .Some(prev) => { if rec_ms >= prev { state.last_recovery_ms = .Some(rec_ms) } }
-            .None => { state.last_recovery_ms = .Some(rec_ms) }
-        }
-    }
-
-    // quota_exhausted
-    let exh_idx: Option<u64> = .None
-    for i in 0u64..lines.len() {
-        if lines[i].text.contains(QUOTA_EXHAUSTED_MARKER) {
-            exh_idx = .Some(i)
-        }
-    }
-    if exh_idx is .None {
-        for i in 0u64..lines.len() {
-            let t = lines[i].text
-            if t.contains("Price sync job ") && t.contains(" failed:") && t.contains("\"error_code\":10006") {
-                exh_idx = .Some(i)
-            }
-        }
-    }
-    if exh_idx is .Some(ei) {
-        let ex = lines[ei]
-        let due = match state.last_quota_alert_ms {
-            .None => true,
-            .Some(last_ms) => {
-                if ex.at_ms <= last_ms {
-                    false
-                } else {
-                    let time_due = ex.at_ms >= last_ms + realert_ms
-                    let new_outage = match state.last_recovery_ms {
-                        .Some(rec_ms) => rec_ms > last_ms && rec_ms <= ex.at_ms,
-                        .None => false,
-                    }
-                    time_due || new_outage
-                }
-            }
-        }
-        if due {
-            state.last_quota_alert_ms = .Some(ex.at_ms)
-            let end_d = pkg_types.floor_utf8_char_boundary(ex.text, std.num.min<u64>(300u64, ex.text.len()))
-            let snippet: view str = ex.text[0u64..end_d]
-            findings.push(QuotaLogFinding { kind: "quota_exhausted", detail: "${ex.at} ${snippet}" })
-        }
-    }
-
-    // Credit lines & latest reading
-    let credit_indices: Vec<u64> = []
-    let latest_reading_idx: Option<u64> = .None
-    for i in 0u64..lines.len() {
-        let t = lines[i].text
-        if t.contains("COINGECKO_CREDITS_CHECK_FAILED") || is_credits_reading_line(t) {
-            credit_indices.push(i)
-            if is_credits_reading_line(t) {
-                latest_reading_idx = .Some(i)
-            }
-        }
-    }
-    if latest_reading_idx is .Some(li) {
-        let lr = lines[li]
-        match state.last_credits_ms {
-            .Some(prev) => { if lr.at_ms >= prev { state.last_credits_ms = .Some(lr.at_ms) } }
-            .None => { state.last_credits_ms = .Some(lr.at_ms) }
-        }
-        let used_opt = parse_opt_f64(extract_kv_field(lr.text, "used"))
-        let limit_opt = parse_opt_f64(extract_kv_field(lr.text, "limit"))
-        let pct_opt = parse_opt_f64(extract_kv_field(lr.text, "remaining_pct"))
-
-        match (used_opt, limit_opt) {
-            (.Some(used), .Some(limit)) => {
-                if limit > 0.0 {
-                    let proj = project_month_end_ms(used, lr.at_ms)
-                    let last_pace = state.last_pace_alert_ms ?? 0i64
-                    if proj.elapsed_ms >= PACE_GRACE_MS && proj.projected > PACE_ALERT_FRACTION * limit && (now_ms - last_pace >= realert_ms) {
-                        state.last_pace_alert_ms = .Some(now_ms)
-                        findings.push(QuotaLogFinding { kind: "credits_pace", detail: "used ${used}/${limit} at ${lr.at}" })
-                    }
-                }
-            }
-            _ => (),
-        }
-        if pct_opt is .Some(pct) {
-            if pct < low_pct {
-                let last_low = state.last_low_alert_ms ?? 0i64
-                let prev_pct = state.last_low_alert_pct ?? 100.0
-                let due_again = now_ms - last_low >= realert_ms
-                let much_lower = pct < low_pct / 4.0 && prev_pct >= low_pct / 4.0
-                if due_again || much_lower {
-                    state.last_low_alert_ms = .Some(now_ms)
-                    state.last_low_alert_pct = .Some(pct)
-                    findings.push(QuotaLogFinding { kind: "credits_low", detail: "remaining ${pct}% at ${lr.at}, below ${low_pct}%" })
-                }
-            }
-        }
-    }
-
-    // Stale check (suppressed if newest credit line failed with 10006)
-    let suppressed = if credit_indices.is_empty() {
-        false
-    } else {
-        let last_t = lines[credit_indices[credit_indices.len() - 1u64]].text
-        last_t.contains("COINGECKO_CREDITS_CHECK_FAILED") && last_t.contains("\"error_code\":10006")
-    }
-    if !suppressed {
-        let failing_checks = credit_indices.len() >= 2u64
-            && lines[credit_indices[credit_indices.len() - 1u64]].text.contains("COINGECKO_CREDITS_CHECK_FAILED")
-            && lines[credit_indices[credit_indices.len() - 2u64]].text.contains("COINGECKO_CREDITS_CHECK_FAILED")
-        let stale = match state.last_credits_ms {
-            .Some(ms) => now_ms - ms > stale_ms,
-            .None => false,
-        }
-        let last_stale = state.last_stale_alert_ms ?? 0i64
-        if (stale || failing_checks) && (now_ms - last_stale >= stale_realert_ms) {
-            state.last_stale_alert_ms = .Some(now_ms)
-            findings.push(QuotaLogFinding { kind: "credits_stale", detail: if failing_checks { "last two credit checks failed" } else { "credits reading stale" } })
-        }
-    }
-
-    (move findings, move state)
-}
