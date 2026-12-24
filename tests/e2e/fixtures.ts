@@ -6,7 +6,7 @@
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { Hex } from "viem";
+import { concat, keccak256, numberToHex, pad, type Hex } from "viem";
 
 export interface RawLog {
   address: Hex;
@@ -107,6 +107,79 @@ export const loadScenarios = () => ({
   c: load<FailoverFixture>("evm-failover.json"),
   d: load<StarknetFixture>("starknet-all-events.json"),
 });
+
+interface LaunchBranch {
+  blocks: { number: number; hash: Hex; timestamp: number }[];
+  logs: RawLog[];
+}
+
+interface LaunchRecording {
+  instances: { extension: Hex; periphery: Hex; deploymentBlock: number }[];
+  launches: Record<
+    string,
+    { poolId: Hex; poolKey: { token0: Hex; token1: Hex; config: Hex } }
+  >;
+  branches: Record<"prefix" | "alternate" | "canonical", LaunchBranch>;
+}
+
+/**
+ * What a local chain running evm-contracts 853b608 emitted, moved to the
+ * deployment the indexer knows: its extension, periphery and first block.
+ */
+export function loadLaunches({
+  extension,
+  periphery,
+  deploymentBlock,
+}: {
+  extension: string;
+  periphery: string;
+  deploymentBlock: number;
+}) {
+  const text = readFileSync(resolve(DIR, "zero-seed-launch.json"), "utf8");
+  const recorded = JSON.parse(text) as LaunchRecording;
+  const [local] = recorded.instances;
+  const move = (json: string, from: string, to: string) =>
+    json.replaceAll(new RegExp(from.slice(2), "gi"), to.slice(2).toLowerCase());
+  let moved = move(text, local.extension, extension);
+  moved = move(moved, local.periphery, periphery);
+  // A pool's id commits to its extension.
+  for (const { poolId, poolKey } of Object.values(recorded.launches)) {
+    const { token0, token1, config } = poolKey;
+    const words = [token0, token1, move(config, local.extension, extension)];
+    const id = keccak256(
+      concat(words.map((word) => pad(word as Hex, { size: 32 }))),
+    );
+    moved = move(moved, poolId, id);
+  }
+  const { prefix, alternate, canonical } = (
+    JSON.parse(moved) as LaunchRecording
+  ).branches;
+  const offset = deploymentBlock - local.deploymentBlock;
+  const chain = (...branches: LaunchBranch[]) =>
+    new Map(
+      branches.flatMap(({ blocks, logs }) =>
+        blocks.map((block): [number, EvmBlock] => {
+          const number = block.number + offset;
+          return [
+            number,
+            {
+              number,
+              hash: block.hash,
+              timestamp: block.timestamp,
+              baseFeePerGas: 1n,
+              logs: logs
+                .filter((log) => Number(log.blockNumber) === block.number)
+                .map((log) => ({ ...log, blockNumber: numberToHex(number) })),
+            },
+          ];
+        }),
+      ),
+    );
+  return {
+    alternate: chain(prefix, alternate),
+    canonical: chain(prefix, canonical),
+  };
+}
 
 export interface SeedPoolKey {
   coreAddress: string;

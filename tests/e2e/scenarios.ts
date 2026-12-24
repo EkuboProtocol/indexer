@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import type { Sql } from "postgres";
 import { numberToHex, type Hex } from "viem";
 import {
+  loadLaunches,
   loadLive,
   loadScenarios,
   type EvmBlock,
@@ -191,6 +192,39 @@ async function evmEventsForked(scene: Scene) {
   );
   const [original, emptied, restored] = indexed;
   return { emptied, changedByReturn: differences(original, restored) };
+}
+
+/**
+ * Launches, trades, fee claims and ownership transfers of ZeroSeedLaunch, on a
+ * fork that is then replaced by the chain with the other half of them.
+ */
+async function launches(scene: Scene) {
+  const { alternate, canonical } = loadLaunches({
+    extension: a.env.ZERO_SEED_LAUNCH_ADDRESS,
+    periphery: "0x52378E3Cf26554bc83bBA4fa9ADe6d70Cfa23921",
+    deploymentBlock: a.startingCursor + 1,
+  });
+  const view = (blocks: Map<number, EvmBlock>) =>
+    evmView(a.chainId, blocks, Math.max(...blocks.keys()), a.startingCursor);
+  let current = view(alternate);
+  let fork: Snapshot | undefined;
+  const result = await scene.index(
+    "evm",
+    { ...a.env, EVM_RPC_URL: scene.evm("/launches", () => current) },
+    { chainId: a.chainId, head: current.head },
+    async (worker) => {
+      fork = await snapshotOf(scene.sql, scene.context.baseline);
+      current = view(canonical);
+      await worker.until("the canonical chain", () =>
+        cursorReached(scene.sql, {
+          chainId: a.chainId,
+          head: current.head,
+          forks: 1,
+        }),
+      );
+    },
+  );
+  return { fork, canonical: result.tables };
 }
 
 const beforeReorg = () =>
@@ -640,6 +674,7 @@ export const SCENARIOS: Record<string, (scene: Scene) => Promise<unknown>> = {
   filters,
   "evm-events": evmEvents,
   "evm-events-forked": evmEventsForked,
+  "zero-seed-launch": launches,
   "evm-reorg": evmReorg,
   "evm-failover": evmFailover,
   "evm-crash": crash,
