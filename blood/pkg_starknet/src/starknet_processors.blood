@@ -149,16 +149,6 @@ priv fn bounds_to_descriptor(b: Bounds) -> pkg_types.BoundsDescriptor fails { pk
     }
 }
 
-priv fn twamm_order_key_insert(ok: TwammOrderKey) -> pkg_types.TwammOrderKeyInsert fails { pkg_types.IndexerError } {
-    pkg_types.TwammOrderKeyInsert {
-        sell_token: ok.sell_token,
-        buy_token: ok.buy_token,
-        fee: ok.fee,
-        start_time_sec: u256_to_u64(ok.start_time, "order_key.start_time")?,
-        end_time_sec: u256_to_u64(ok.end_time, "order_key.end_time")?,
-    }
-}
-
 priv fn ordered_pair(a: uint.U256, b: uint.U256) -> (uint.U256, uint.U256) {
     if a.lt(b) { (a, b) } else { (b, a) }
 }
@@ -390,7 +380,8 @@ pub fn process_starknet_event(
                 data: pkg_types.TwammOrderUpdatedInsert {
                     core_address: config.core_address,
                     pool_id,
-                    order_key: twamm_order_key_insert(parsed.order_key)?,
+                    start_time_sec: u256_to_u64(parsed.order_key.start_time, "order_key.start_time")?,
+                    end_time_sec: u256_to_u64(parsed.order_key.end_time, "order_key.end_time")?,
                     sale_rate_delta: parsed.sale_rate_delta,
                     owner: parsed.owner,
                     salt: parsed.salt,
@@ -413,7 +404,8 @@ pub fn process_starknet_event(
                 data: pkg_types.TwammOrderProceedsWithdrawnInsert {
                     core_address: config.core_address,
                     pool_id,
-                    order_key: twamm_order_key_insert(parsed.order_key)?,
+                    start_time_sec: u256_to_u64(parsed.order_key.start_time, "order_key.start_time")?,
+                    end_time_sec: u256_to_u64(parsed.order_key.end_time, "order_key.end_time")?,
                     amount: parsed.amount,
                     owner: parsed.owner,
                     salt: parsed.salt,

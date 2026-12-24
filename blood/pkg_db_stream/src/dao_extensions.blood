@@ -27,8 +27,8 @@ pub fn dao_insert_twamm_order_updated(
         pkg_types.param_numeric_u256(ev.salt),
         pkg_types.param_numeric_i256(delta0),
         pkg_types.param_numeric_i256(delta1),
-        pkg_types.param_timestamptz_sec(ev.order_key.start_time_sec),
-        pkg_types.param_timestamptz_sec(ev.order_key.end_time_sec),
+        pkg_types.param_timestamptz_sec(ev.start_time_sec),
+        pkg_types.param_timestamptz_sec(ev.end_time_sec),
         pkg_types.param_bool(ev.is_selling_token1),
     ]
     let sql = "INSERT INTO twamm_order_updates (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, sale_rate_delta0, sale_rate_delta1, start_time, end_time, is_selling_token1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $9, $10, $11, $12, $13, $14, $15)"
@@ -56,8 +56,8 @@ pub fn dao_insert_twamm_order_proceeds_withdrawn(
         pkg_types.param_numeric_u256(ev.salt),
         pkg_types.param_numeric_u256(amount0),
         pkg_types.param_numeric_u256(amount1),
-        pkg_types.param_timestamptz_sec(ev.order_key.start_time_sec),
-        pkg_types.param_timestamptz_sec(ev.order_key.end_time_sec),
+        pkg_types.param_timestamptz_sec(ev.start_time_sec),
+        pkg_types.param_timestamptz_sec(ev.end_time_sec),
         pkg_types.param_bool(ev.is_selling_token1),
     ]
     let sql = "INSERT INTO twamm_proceeds_withdrawals (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, amount0, amount1, start_time, end_time, is_selling_token1) VALUES ($1, $2, $3, $4, $5, $6, (SELECT pk.pool_key_id FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $7 AND pk.pool_id = $8), $9, $10, $11, $12, $13, $14, $15)"

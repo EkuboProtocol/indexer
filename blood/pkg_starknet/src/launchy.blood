@@ -232,30 +232,30 @@ priv fn reward_pool(
     PoolKey { token0, token1, fee, tick_spacing: spacing, extension }
 }
 
+/// The index of the only such event, if there is exactly one.
 priv fn find_unique_pool_init(
     earlier: [pkg_types.StreamStarknetEvent],
     init_sel: uint.U256,
     pool: PoolKey,
     tick: abi.I256,
-) -> Option<pkg_types.StreamStarknetEvent> fails { pkg_types.IndexerError } {
-    let found: Option<pkg_types.StreamStarknetEvent> = .None
+) -> Option<i32> fails { pkg_types.IndexerError } {
+    let found: Option<i32> = .None
     let count: u64 = 0u64
     for i in 0u64..earlier.len() {
-        let ev = earlier[i].clone()
+        let ev = earlier[i]
         let k0 = if ev.keys.is_empty() { uint.U256.ZERO } else { ev.keys[0u64] }
         if ev.address == LAUNCHY_CORE && k0 == init_sel {
             let (parsed, _nxt) = parse_pool_initialized_event(ev.data, 0u64)?
             if PoolKey.same(parsed.pool_key, pool) && parsed.tick == tick {
                 count += 1u64
-                if count == 1u64 {
-                    found = .Some(move ev)
-                }
+                found = .Some(ev.event_index)
             }
         }
     }
     if count == 1u64 { found } else { .None }
 }
 
+/// The index and locker of the only such event, if there is exactly one.
 priv fn find_unique_position_deposit(
     earlier: [pkg_types.StreamStarknetEvent],
     pos_sel: uint.U256,
@@ -263,11 +263,11 @@ priv fn find_unique_position_deposit(
     salt: uint.U256,
     expected_lower: abi.I256,
     expected_upper: abi.I256,
-) -> Option<(pkg_types.StreamStarknetEvent, uint.U256)> fails { pkg_types.IndexerError } {
-    let found: Option<(pkg_types.StreamStarknetEvent, uint.U256)> = .None
+) -> Option<(i32, uint.U256)> fails { pkg_types.IndexerError } {
+    let found: Option<(i32, uint.U256)> = .None
     let count: u64 = 0u64
     for i in 0u64..earlier.len() {
-        let ev = earlier[i].clone()
+        let ev = earlier[i]
         let k0 = if ev.keys.is_empty() { uint.U256.ZERO } else { ev.keys[0u64] }
         if ev.address == LAUNCHY_CORE && k0 == pos_sel {
             let (parsed, _nxt) = parse_position_updated_event(ev.data, 0u64)?
@@ -277,10 +277,7 @@ priv fn find_unique_position_deposit(
                parsed.params.bounds.lower == expected_lower &&
                parsed.params.bounds.upper == expected_upper {
                 count += 1u64
-                if count == 1u64 {
-                    let locker = parsed.locker
-                    found = .Some((move ev, locker))
-                }
+                found = .Some((ev.event_index, parsed.locker))
             }
         }
     }
@@ -351,13 +348,13 @@ priv fn decode_launch_event(
     let init_opt = find_unique_pool_init(earlier, sels.pool_initialized, pool, tick)?
     let dep_opt = find_unique_position_deposit(earlier, sels.position_updated, pool, position, expected_lower, expected_upper)?
 
-    let .Some(init_ev) = init_opt else {
+    let .Some(init_index) = init_opt else {
         return .Some(pkg_types.LaunchyEventInsert { kind: "launched", token: .Some(token), fields: fallback_fields })
     }
-    let .Some((deposit_ev, locker)) = dep_opt else {
+    let .Some((deposit_index, locker)) = dep_opt else {
         return .Some(pkg_types.LaunchyEventInsert { kind: "launched", token: .Some(token), fields: fallback_fields })
     }
-    if init_ev.event_index >= deposit_ev.event_index {
+    if init_index >= deposit_index {
         return .Some(pkg_types.LaunchyEventInsert { kind: "launched", token: .Some(token), fields: fallback_fields })
     }
 
@@ -379,8 +376,8 @@ priv fn decode_launch_event(
         lf_u256("creator_buy_bps", creator_buy_bps),
         lf_u256("lp_amount", lp_amount),
         lf_u256("locker", locker),
-        lf_i32("init_index", init_ev.event_index),
-        lf_i32("deposit_index", deposit_ev.event_index),
+        lf_i32("init_index", init_index),
+        lf_i32("deposit_index", deposit_index),
     ]
     .Some(pkg_types.LaunchyEventInsert {
         kind: "launched",
@@ -543,13 +540,13 @@ pub fn decode_launchy_block(
     let same_block_factories = Map.new<str, uint.U256>()
     let ops: Vec<pkg_types.DaoOp> = []
     let tx_index: i32 = -1i32
-    let earlier: Vec<pkg_types.StreamStarknetEvent> = []
+    let tx_start = 0u64
 
     for i in 0u64..block.logs.len() {
-        let ev = block.logs[i].clone()
+        let ev = block.logs[i]
         if tx_index != ev.transaction_index {
             tx_index = ev.transaction_index
-            earlier = []
+            tx_start = i
         }
         let key = launchy_event_key(block_number, ev)
         let k0 = if ev.keys.is_empty() { uint.U256.ZERO } else { ev.keys[0u64] }
@@ -597,7 +594,7 @@ pub fn decode_launchy_block(
                     }
                 }
                 if dep_cls == dep.factory_class {
-                    if decode_launchy_factory(ev, earlier)? is .Some(rec) {
+                    if decode_launchy_factory(ev, block.logs[tx_start..i])? is .Some(rec) {
                         let keep: bool = true
                         let created_reward_tok: Option<uint.U256> = .None
                         if rec.kind == "created" {
@@ -646,10 +643,6 @@ pub fn decode_launchy_block(
                     }
                 }
             }
-        }
-
-        if ev.address == LAUNCHY_CORE {
-            earlier.push(move ev)
         }
     }
     ops

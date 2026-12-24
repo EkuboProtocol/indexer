@@ -1961,7 +1961,7 @@ pub fn run_price_sync_once(
 
     let spacer = LaunchSpacer.new(cfg.quoter_min_time_ms)
     defer spacer.release()
-    let reporter = QuotaReporter.new(cfg.monitor_report_url.clone(), cfg.monitor_report_token.clone())
+    let reporter = QuotaReporter.new(cfg.monitor_report_url, cfg.monitor_report_token)
     defer reporter.release()
     let rep_for_gate = reporter.clone_handle()
     let opt_rep: Option<QuotaReporter> = .Some(move rep_for_gate)
@@ -2251,7 +2251,7 @@ pub fn run_price_sync_daemon(
 
     let spacer = LaunchSpacer.new(cfg.quoter_min_time_ms)
     defer spacer.release()
-    let reporter = QuotaReporter.new(cfg.monitor_report_url.clone(), cfg.monitor_report_token.clone())
+    let reporter = QuotaReporter.new(cfg.monitor_report_url, cfg.monitor_report_token)
     defer reporter.release()
     let rep_for_gate = reporter.clone_handle()
     let opt_rep: Option<QuotaReporter> = .Some(move rep_for_gate)

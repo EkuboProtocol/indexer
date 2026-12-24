@@ -297,8 +297,8 @@ test "ordinary processors cover PoolInitialized, TokenRegistryV3, TWAMM, Governo
     match tw_ops[0u64] {
         .TwammOrderUpdated { data, .. } => {
             assert(data.is_selling_token1)
-            assert(data.order_key.start_time_sec == 100u64)
-            assert(data.order_key.end_time_sec == 200u64)
+            assert(data.start_time_sec == 100u64)
+            assert(data.end_time_sec == 200u64)
         }
         _ => assert(false),
     }

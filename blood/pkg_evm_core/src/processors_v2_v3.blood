@@ -593,13 +593,8 @@ pub fn decode_and_handle_into(
                 data: pkg_types.TwammOrderUpdatedInsert {
                     core_address: address_to_u256(core_address),
                     pool_id,
-                    order_key: pkg_types.TwammOrderKeyInsert {
-                        sell_token: address_to_u256(sell_token),
-                        buy_token: address_to_u256(buy_token),
-                        fee: uint.U256.from_u64(fee),
-                        start_time_sec: start_time,
-                        end_time_sec: end_time,
-                    },
+                    start_time_sec: start_time,
+                    end_time_sec: end_time,
                     sale_rate_delta,
                     owner,
                     salt,
@@ -627,13 +622,8 @@ pub fn decode_and_handle_into(
                 data: pkg_types.TwammOrderProceedsWithdrawnInsert {
                     core_address: address_to_u256(core_address),
                     pool_id,
-                    order_key: pkg_types.TwammOrderKeyInsert {
-                        sell_token: address_to_u256(sell_token),
-                        buy_token: address_to_u256(buy_token),
-                        fee: uint.U256.from_u64(fee),
-                        start_time_sec: start_time,
-                        end_time_sec: end_time,
-                    },
+                    start_time_sec: start_time,
+                    end_time_sec: end_time,
                     amount,
                     owner,
                     salt,
@@ -651,7 +641,6 @@ pub fn decode_and_handle_into(
             let token1 = decode_abi_address(read_word_32(log.data, 96u64)?, "V3.OrderUpdated.token1")?
             let order_cfg = parse_order_config(read_word_32(log.data, 128u64)?)
             let sale_rate_delta = decode_abi_i112(read_word_32(log.data, 160u64)?, "V3.OrderUpdated.saleRateDelta")?
-            let (buy_token, sell_token) = if order_cfg.is_token1 { (token0, token1) } else { (token1, token0) }
             let emitter_addr = abi.Address20.from_u256(key.emitter) ?? abi.Address20.ZERO
             let pool_id = to_pool_id(token0, token1, to_pool_config_v2(order_cfg.fee, 0u32, emitter_addr))
             ops.push(pkg_types.DaoOp.TwammOrderUpdated {
@@ -659,13 +648,8 @@ pub fn decode_and_handle_into(
                 data: pkg_types.TwammOrderUpdatedInsert {
                     core_address: address_to_u256(core_address),
                     pool_id,
-                    order_key: pkg_types.TwammOrderKeyInsert {
-                        sell_token: address_to_u256(sell_token),
-                        buy_token: address_to_u256(buy_token),
-                        fee: uint.U256.from_u64(order_cfg.fee),
-                        start_time_sec: order_cfg.start_time,
-                        end_time_sec: order_cfg.end_time,
-                    },
+                    start_time_sec: order_cfg.start_time,
+                    end_time_sec: order_cfg.end_time,
                     sale_rate_delta,
                     owner,
                     salt,
@@ -683,7 +667,6 @@ pub fn decode_and_handle_into(
             let token1 = decode_abi_address(read_word_32(log.data, 96u64)?, "V3.OrderProceedsWithdrawn.token1")?
             let order_cfg = parse_order_config(read_word_32(log.data, 128u64)?)
             let amount = decode_abi_u128(read_word_32(log.data, 160u64)?, "V3.OrderProceedsWithdrawn.amount")?
-            let (buy_token, sell_token) = if order_cfg.is_token1 { (token0, token1) } else { (token1, token0) }
             let emitter_addr = abi.Address20.from_u256(key.emitter) ?? abi.Address20.ZERO
             let pool_id = to_pool_id(token0, token1, to_pool_config_v2(order_cfg.fee, 0u32, emitter_addr))
             ops.push(pkg_types.DaoOp.TwammOrderProceedsWithdrawn {
@@ -691,13 +674,8 @@ pub fn decode_and_handle_into(
                 data: pkg_types.TwammOrderProceedsWithdrawnInsert {
                     core_address: address_to_u256(core_address),
                     pool_id,
-                    order_key: pkg_types.TwammOrderKeyInsert {
-                        sell_token: address_to_u256(sell_token),
-                        buy_token: address_to_u256(buy_token),
-                        fee: uint.U256.from_u64(order_cfg.fee),
-                        start_time_sec: order_cfg.start_time,
-                        end_time_sec: order_cfg.end_time,
-                    },
+                    start_time_sec: order_cfg.start_time,
+                    end_time_sec: order_cfg.end_time,
                     amount,
                     owner,
                     salt,

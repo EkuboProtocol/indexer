@@ -62,7 +62,7 @@ pub fn load_worker_config(
     let ui_multiplier: Option<pkg_evm_addons.UiMultiplierConfig> = .None
     let contracts: ChainContracts = match network_type {
         .Evm => {
-            pkg_evm_core.assert_alchemy_log_range([rpc.url.clone()], range_blocks, "GET_LOGS_RANGE_SIZE")?
+            pkg_evm_core.assert_alchemy_log_range(rpc.url, range_blocks, "GET_LOGS_RANGE_SIZE")?
             let override_block: Option<i64> = match env.get_non_empty("LIMIT_ORDERS_DEPLOY_BLOCK") {
                 .None => .None,
                 .Some(_) => .Some(pkg_types.env_non_negative_i64(env, "LIMIT_ORDERS_DEPLOY_BLOCK", 0i64)?),

@@ -29,12 +29,12 @@ pub fn write_starknet_block_events(
     if pkg_starknet.block_has_launchy_events(block) {
         let launchy_ops = pkg_starknet.decode_launchy_block(mut conn, chain_id, block, rpc_url)?
         events += launchy_ops.len()
-        for i in 0u64..launchy_ops.len() {
-            ops.push(launchy_ops[i].clone())
+        for op in move launchy_ops {
+            ops.push(op)
         }
     }
     for i in 0u64..ops.len() {
-        pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[i].clone())?
+        pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[i])?
     }
     events
 }

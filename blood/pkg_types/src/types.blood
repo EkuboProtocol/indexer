@@ -278,20 +278,11 @@ pub struct SwapEventInsert {
 }
 
 @derive(Copy, Eq, Show)
-pub struct TwammOrderKeyInsert {
-    pub sell_token: uint.U256
-    pub buy_token: uint.U256
-    pub fee: uint.U256
-    /// Seconds since Unix epoch (`startTime * 1000` -> `TIMESTAMPTZ`).
-    pub start_time_sec: u64
-    pub end_time_sec: u64
-}
-
-@derive(Copy, Eq, Show)
 pub struct TwammOrderUpdatedInsert {
     pub core_address: uint.U256
     pub pool_id: uint.U256
-    pub order_key: TwammOrderKeyInsert
+    pub start_time_sec: u64
+    pub end_time_sec: u64
     pub sale_rate_delta: abi.I256
     pub owner: uint.U256
     pub salt: uint.U256
@@ -302,7 +293,8 @@ pub struct TwammOrderUpdatedInsert {
 pub struct TwammOrderProceedsWithdrawnInsert {
     pub core_address: uint.U256
     pub pool_id: uint.U256
-    pub order_key: TwammOrderKeyInsert
+    pub start_time_sec: u64
+    pub end_time_sec: u64
     pub amount: uint.U256
     pub owner: uint.U256
     pub salt: uint.U256

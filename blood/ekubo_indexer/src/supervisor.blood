@@ -273,11 +273,11 @@ pub fn build_chain_worker_env(
     let child_arenas = host_env.get_non_empty("CHILD_MALLOC_ARENA_MAX") ?? "1"
     cenv.set("BLOOD_THREADS", child_threads)
     cenv.set("MALLOC_ARENA_MAX", child_arenas)
-    cenv.set("NETWORK", entry.network.clone())
+    cenv.set("NETWORK", entry.network)
     cenv.set("NETWORK_TYPE", entry.network_type.as_str())
     match entry.network_type {
-        .Evm => cenv.set("EVM_RPC_URL", entry.rpc_url.clone()),
-        .Starknet => cenv.set("STARKNET_RPC_URL", entry.rpc_url.clone()),
+        .Evm => cenv.set("EVM_RPC_URL", entry.rpc_url),
+        .Starknet => cenv.set("STARKNET_RPC_URL", entry.rpc_url),
     }
     for i in 0u64..entry.extra_envs.len() {
         cenv.set(entry.extra_envs[i].key, entry.extra_envs[i].val)

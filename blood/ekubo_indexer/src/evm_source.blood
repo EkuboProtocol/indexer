@@ -449,7 +449,7 @@ pub fn apply_evm_block_ops(
 ) -> u64 needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let (ops, events) = dispatch_evm_block_ops(bundle, block)?
     for i in 0u64..ops.len() {
-        pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[i].clone())?
+        pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[i])?
     }
     events
 }

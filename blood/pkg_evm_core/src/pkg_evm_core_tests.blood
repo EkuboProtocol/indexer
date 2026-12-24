@@ -855,12 +855,12 @@ test "Alchemy ranges are capped" {
     assert(is_alchemy_rpc_url("https://alchemyapi.io/v2/abc"))
     assert(!is_alchemy_rpc_url("https://rpc.example/v2/abc"))
 
-    let alchemy_urls: Vec<str> = ["https://eth-mainnet.g.alchemy.com/v2/abc"]
-    let ok_cap = try { assert_alchemy_log_range(alchemy_urls, 10_000i64, "GET_LOGS_RANGE_SIZE")?; true } catch { _ => false }
+    let url = "https://eth-mainnet.g.alchemy.com/v2/abc"
+    let ok_cap = try { assert_alchemy_log_range(url, 10_000i64, "GET_LOGS_RANGE_SIZE")?; true } catch { _ => false }
     assert(ok_cap)
 
     let over_cap = false
-    let _ = try { assert_alchemy_log_range(alchemy_urls, 10_001i64, "GET_LOGS_RANGE_SIZE")? } catch {
+    let _ = try { assert_alchemy_log_range(url, 10_001i64, "GET_LOGS_RANGE_SIZE")? } catch {
         pkg_types.IndexerError.Config(msg) => { assert(msg.contains("10000")); over_cap = true }
         _ => assert(false),
     }

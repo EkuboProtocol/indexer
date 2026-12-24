@@ -66,16 +66,11 @@ pub fn is_alchemy_rpc_url(url: str) -> bool {
         || host.ends_with(".alchemyapi.io")
 }
 
-pub fn assert_alchemy_log_range(urls: [str], range_blocks: i64, setting_name: str) fails { pkg_types.IndexerError } {
-    if range_blocks <= ALCHEMY_PAYG_MAX_LOG_RANGE {
-        return
-    }
-    for i in 0u64..urls.len() {
-        if is_alchemy_rpc_url(urls[i]) {
-            fail pkg_types.IndexerError.Config(
-                "${setting_name} (${range_blocks}) exceeds Alchemy's ${ALCHEMY_PAYG_MAX_LOG_RANGE}-block eth_getLogs limit"
-            )
-        }
+pub fn assert_alchemy_log_range(url: str, range_blocks: i64, setting_name: str) fails { pkg_types.IndexerError } {
+    if range_blocks > ALCHEMY_PAYG_MAX_LOG_RANGE && is_alchemy_rpc_url(url) {
+        fail pkg_types.IndexerError.Config(
+            "${setting_name} (${range_blocks}) exceeds Alchemy's ${ALCHEMY_PAYG_MAX_LOG_RANGE}-block eth_getLogs limit"
+        )
     }
 }
 

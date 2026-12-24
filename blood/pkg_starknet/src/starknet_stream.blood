@@ -378,7 +378,7 @@ pub fn read_starknet_range(
             pkg_types.require_block_in_range(event.block_number, from_block, to_block)?
             events.push(event)
         }
-        pkg_types.check_continuation_token(next_token.clone(), mut tokens)?
+        pkg_types.check_continuation_token(next_token, mut tokens)?
         if next_token is .None {
             return group_events_by_block(move events, filters)?
         }
