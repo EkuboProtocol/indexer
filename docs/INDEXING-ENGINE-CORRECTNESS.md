@@ -119,4 +119,9 @@ bun parity-harness/verifyLiveChainParity.ts --blood-bin "$PWD/blood/bin/ekubo-in
 
 The review run matched 617 filters across 16 configurations, passed eleven PostgreSQL scenarios with 155 migrations, and produced zero differences on recorded Ethereum (300 blocks, 365 events), Arbitrum (70,000 blocks, 69 events) and Starknet (40 blocks, 252 events) inputs. The replay harness checks agreement between implementations. The independent fixture assertions and the written RPC conditions supply additional evidence because two implementations can share a mistake.
 
-**Scope of evidence.** These results cover functional correctness. They do not include findings from any separate V12 review.
+**Scope of evidence.** These results cover functional correctness.
+
+**External review.** [V12 run 87](https://v12.sh/ekuboprotocol/runs/87) reviewed the ten TypeScript engine files at `ce50bc8` on 2026-12-24. V12 does not read Blood, so both findings were traced through the Blood runners by hand. Neither came with a proof of concept.
+
+- **F-99, rollback to an empty block may bind a new-fork hash to old rows (rated high).** The snapshot verifies the cursor hash before the landing header is read, and `anchor_empty_landing` verifies it again afterwards. A one-way fork change fails the second check. Reaching the bad state needs one endpoint to answer A, then B, then A, which assumption 2 excludes, and a fork below the re-read window, because the next overlap comparison replays a shallower one. No change made.
+- **F-100, a replacement chain shorter than the cursor leaves orphaned rows visible (rated medium).** This is deliberate: a lower head is indistinguishable from a lagging replica, and rolling back on it would delete good history. The worker holds its cursor, then removes the orphaned rows and indexes the replacement once the head reaches the cursor height again. No event is lost, but rows from the old fork stay visible until then. The head-lag monitor alerts once the lag passes five minutes on two consecutive checks.
