@@ -37,6 +37,23 @@ priv fn sn_validate_range_blocks(
     )?
 }
 
+priv fn sn_finalize_if_due(
+    mut state: pkg_db_stream.BlockStreamState,
+    adapter: pkg_starknet.StarknetAdapter,
+    through: i64,
+) -> Option<pkg_types.IndexerCursor> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    if pkg_db_stream.can_accept_pending_finalized(state, through) is .Some(pending) {
+        let candidate = adapter.fetch_block(pending.number)?
+        let cursor_after: Option<pkg_types.ChainHead> = if pending.number == state.cursor_block {
+            .None
+        } else {
+            adapter.fetch_block(state.cursor_block)?
+        }
+        pkg_db_stream.accept_pending_finalized(mut state, candidate, cursor_after)?
+    }
+    pkg_db_stream.finalize_if_due(mut state)
+}
+
 priv fn sn_common_stored_cursor(
     mut conn: pg.Conn,
     adapter: pkg_starknet.StarknetAdapter,
@@ -507,15 +524,7 @@ priv fn run_starknet_locked_loop(
 
                     if pkg_db_stream.head_unchanged(state, head) {
                         pkg_db_stream.clear_read_failures(mut state)
-                        if pkg_db_stream.can_accept_pending_finalized(state, head.number) is .Some(pend) {
-                            let canon = pkg_db_stream.require_valid_header(
-                                adapter.fetch_block(pend.number)?,
-                                pend.number,
-                                false,
-                            )?
-                            pkg_db_stream.accept_pending_finalized(mut state, canon.hash)?
-                        }
-                        if pkg_db_stream.finalize_if_due(mut state) is .Some(fin_cur) {
+                        if sn_finalize_if_due(mut state, adapter, head.number)? is .Some(fin_cur) {
                             pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
                             log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
                         }
@@ -939,15 +948,7 @@ priv fn run_starknet_locked_loop(
 
                     pkg_db_stream.finish_tick(mut state, plan_win.to, anchor.hash, stream_opts)
 
-                    if pkg_db_stream.can_accept_pending_finalized(state, plan_win.to) is .Some(pend) {
-                        let canon = pkg_db_stream.require_valid_header(
-                            adapter.fetch_block(pend.number)?,
-                            pend.number,
-                            false,
-                        )?
-                        pkg_db_stream.accept_pending_finalized(mut state, canon.hash)?
-                    }
-                    if pkg_db_stream.finalize_if_due(mut state) is .Some(fin_cur) {
+                    if sn_finalize_if_due(mut state, adapter, plan_win.to)? is .Some(fin_cur) {
                         pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
                         log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
                     }

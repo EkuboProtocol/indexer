@@ -502,6 +502,31 @@ async function refreshFinalized<TEvent>(
   state.pendingFinalized = finalized;
 }
 
+// A lagging replica can serve the old cursor, then catch up before
+// confirming finality on a different fork. Read the cursor *after* the
+// candidate so both observations are bracketed by the same cursor hash.
+async function confirmsFinality<TEvent>(
+  adapter: ChainAdapter<TEvent>,
+  state: StreamState,
+  pending: ChainHead,
+): Promise<boolean> {
+  const canonical = requireHeader(
+    await adapter.fetchBlock(pending.number),
+    pending.number,
+  );
+  if (!sameHash(canonical.hash, pending.hash))
+    throw new Error("Finalized block disagrees with the canonical chain");
+  const tip =
+    pending.number === state.cursorBlock
+      ? canonical
+      : await adapter.fetchBlock(state.cursorBlock);
+  return (
+    tip?.number === state.cursorBlock &&
+    state.cursorHash !== null &&
+    sameHash(tip.hash, state.cursorHash)
+  );
+}
+
 /**
  * Accept observed finality only after reconciling with the previous read floor.
  * A block may have reorged before becoming finalized between two polls. Using
@@ -517,14 +542,9 @@ async function* announceFinalized<TEvent>(
   if (
     pending &&
     pending.number <= state.cursorBlock &&
-    reconciledThrough >= state.cursorBlock
+    reconciledThrough >= state.cursorBlock &&
+    (await confirmsFinality(adapter, state, pending))
   ) {
-    const canonical = requireHeader(
-      await adapter.fetchBlock(pending.number),
-      pending.number,
-    );
-    if (!sameHash(canonical.hash, pending.hash))
-      throw new Error("Finalized block disagrees with the canonical chain");
     state.finalized = pending;
     state.pendingFinalized = null;
   }
@@ -535,17 +555,9 @@ async function* announceFinalized<TEvent>(
 /**
  * Announces the finalized block, once the cursor has actually reached it.
  *
- * Never ahead of the cursor: the runtime's recovery path resets the cursor to
- * the last finalized one, so a finalized cursor past ours would move it
- * *forward* on the next unhandled error and skip everything between.
- *
- * Which is why this is a separate step rather than part of the refresh. The
- * refresh happens at the top of a tick, when the cursor still holds last tick's
- * value; on a chain that finalises within a block or two of the head, that stale
- * cursor is always behind the finalized block and the message would be
- * suppressed forever, leaving `finalized_order_key` frozen and the runtime with
- * nothing to recover to. Checking after the cursor advances is what makes the
- * hold-back a delay rather than a permanent mute.
+ * Check after the cursor advances, including on a quiet poll. Checking only
+ * at refresh time could keep finality perpetually ahead of the last tick's
+ * cursor on a fast-finalizing chain.
  */
 function finalizeIfDue<TEvent>(
   state: StreamState,

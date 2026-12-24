@@ -292,6 +292,7 @@ export class ReplayServer {
   readonly hits = new Map<string, number>();
 
   private scenarioBStep: 1 | 2 = 1;
+  private finalityCaughtUp = false;
   private scenarioCFailPrimary = true;
   private scenarioCPrimaryFailedOnce = false;
 
@@ -380,6 +381,10 @@ export class ReplayServer {
         this.handleScenarioA(msg),
       );
     }
+    if (path === "/evm/i")
+      return this.handleEvmRpcBatch(await req.json(), (msg) =>
+        this.finalityReplica(msg),
+      );
     if (path === "/evm/b") return this.handleScenarioBRequest(req);
     if (path === "/evm/c/rpc1") return this.handleScenarioCPrimaryRequest(req);
     if (path === "/evm/c/rpc2") return this.handleScenarioCBackupRequest(req);
@@ -390,6 +395,24 @@ export class ReplayServer {
       return this.handleStarknetD2((await req.json()) as JsonRpcReq);
     }
     return null;
+  }
+
+  resetFinalityReplica(): void {
+    this.finalityCaughtUp = false;
+  }
+
+  // The finalized tag already sees fork B. A lagging replica serves an
+  // empty 102–103 on A until the numbered confirmation of B's block 102.
+  private finalityReplica(msg: JsonRpcReq): Response {
+    const { chainId, step1Blocks, step2Blocks } = this.scenarioB;
+    const tag =
+      msg.method === "eth_getBlockByNumber" ? msg.params?.[0] : undefined;
+    if (tag === numberToHex(102)) this.finalityCaughtUp = true;
+    if (this.finalityCaughtUp || tag === "finalized")
+      return this.handleSimpleEvm(msg, chainId, step2Blocks, 104, 102);
+    const stale = new Map(step1Blocks);
+    stale.set(102, { ...step1Blocks.get(102)!, logs: [] });
+    return this.handleSimpleEvm(msg, chainId, stale, 103, 101);
   }
 
   private async handleScenarioBRequest(req: Request): Promise<Response> {

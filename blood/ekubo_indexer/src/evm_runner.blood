@@ -631,6 +631,23 @@ priv fn is_stale_snapshot_err(e: pkg_types.IndexerError) -> bool {
     e is .StaleSnapshot(_)
 }
 
+priv fn evm_finalize_if_due(
+    mut state: pkg_db_stream.BlockStreamState,
+    rpc: pkg_evm_core.StickyRpc,
+    through: i64,
+) -> Option<pkg_types.IndexerCursor> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+    if pkg_db_stream.can_accept_pending_finalized(state, through) is .Some(pending) {
+        let candidate = rpc.eth_get_block_by_number(.Number(pending.number))?
+        let cursor_after: Option<pkg_types.ChainHead> = if pending.number == state.cursor_block {
+            .None
+        } else {
+            rpc.eth_get_block_by_number(.Number(state.cursor_block))?
+        }
+        pkg_db_stream.accept_pending_finalized(mut state, candidate, cursor_after)?
+    }
+    pkg_db_stream.finalize_if_due(mut state)
+}
+
 priv fn evm_common_stored_cursor(
     mut conn: pg.Conn,
     rpc: pkg_evm_core.StickyRpc,
@@ -1152,15 +1169,7 @@ priv fn run_evm_locked_loop(
                     if pkg_db_stream.head_unchanged(state, head) {
                         pkg_db_stream.clear_read_failures(mut state)
                         // `announceFinalized`
-                        if pkg_db_stream.can_accept_pending_finalized(state, head.number) is .Some(pend) {
-                            let canon = pkg_db_stream.require_valid_header(
-                                rpc.eth_get_block_by_number(.Number(pend.number))?,
-                                pend.number,
-                                false,
-                            )?
-                            pkg_db_stream.accept_pending_finalized(mut state, canon.hash)?
-                        }
-                        if pkg_db_stream.finalize_if_due(mut state) is .Some(fin_cur) {
+                        if evm_finalize_if_due(mut state, rpc, head.number)? is .Some(fin_cur) {
                             pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
                             log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
                         }
@@ -1567,15 +1576,7 @@ priv fn run_evm_locked_loop(
                     pkg_db_stream.finish_tick(mut state, plan_win.to, anchor.hash, stream_opts)
 
                     // `announceFinalized` after advancing cursor
-                    if pkg_db_stream.can_accept_pending_finalized(state, plan_win.to) is .Some(pend) {
-                        let canon = pkg_db_stream.require_valid_header(
-                            rpc.eth_get_block_by_number(.Number(pend.number))?,
-                            pend.number,
-                            false,
-                        )?
-                        pkg_db_stream.accept_pending_finalized(mut state, canon.hash)?
-                    }
-                    if pkg_db_stream.finalize_if_due(mut state) is .Some(fin_cur) {
+                    if evm_finalize_if_due(mut state, rpc, plan_win.to)? is .Some(fin_cur) {
                         pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
                         log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
                     }
