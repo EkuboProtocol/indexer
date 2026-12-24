@@ -75,7 +75,7 @@ const fromStream = new Set<string>();
 for (let start = from; start <= to; start += CHUNK) {
   const end = Math.min(to, start + CHUNK - 1);
   const blocks = await adapter.readRange(start, end);
-  await adapter.completeFresh(blocks, head);
+  await adapter.completeBlocks(blocks, head);
   for (const block of blocks) {
     for (const event of block.logs) {
       if (BigInt(event.address) !== CORE) continue;

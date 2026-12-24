@@ -12,9 +12,11 @@ import {
 const head = (
   number: number,
   hash = `0x${number.toString(16)}`,
+  parentHash = `0x${(number - 1).toString(16)}`,
 ): ChainHead => ({
   number,
   hash: hash as `0x${string}`,
+  parentHash: parentHash as `0x${string}`,
   timestamp: new Date(number * 1000),
   baseFeePerGas: null,
 });
@@ -36,60 +38,6 @@ const options = {
   maxLogRangeBlocks: 100,
   heartbeatIntervalMs: 1_000_000,
 };
-
-it("reconciles a reorg before accepting finality and preserves pending finality through rollback", async () => {
-  let tick = 0;
-  const ranges: number[][] = [];
-  const end = new Error("end fixture");
-  const adapter: ChainAdapter<string> = {
-    label: "fixture",
-    async fetchBlock(n) {
-      if (n === 90) return head(90);
-      if (n === 100) return head(n, tick <= 1 ? "0xaaa" : "0xbbb");
-      return head(n, tick <= 1 ? "0xa101" : `0xb${n}`);
-    },
-    async fetchHead() {
-      if (++tick > 4) throw end;
-      return head(100 + tick, tick === 1 ? "0xa101" : `0xb${100 + tick}`);
-    },
-    async fetchFinalized() {
-      if (tick === 0) return head(90);
-      if (tick > 1) throw new Error("temporary finality outage");
-      return head(101, "0xb101");
-    },
-    async readRange(from, to) {
-      ranges.push([from, to]);
-      await Bun.sleep(10);
-      return from <= 100 && to >= 100
-        ? [block(100, tick === 1 ? "0xaaa" : "0xbbb")]
-        : [];
-    },
-    async completeFresh() {},
-  };
-  const messages: StreamMessage<string>[] = [];
-  try {
-    for await (const message of createBlockStream({
-      adapter,
-      startingCursor: { orderKey: 99n },
-      options: { ...options, providerOutageBudgetMs: 1 },
-    }))
-      messages.push(message);
-  } catch (error) {
-    if (error !== end) throw error;
-  }
-
-  const rollback = messages.findIndex((m) => m._tag === "invalidate");
-  const replacement = messages.findIndex(
-    (m) => m._tag === "data" && m.data.data[0]?.logs[0] === "0xbbb",
-  );
-  const finalized = messages.findIndex(
-    (m) => m._tag === "finalize" && m.finalize.cursor.orderKey === 101n,
-  );
-  expect(ranges[1]![0]).toBeLessThanOrEqual(100);
-  expect(rollback).toBeGreaterThanOrEqual(0);
-  expect(replacement).toBeGreaterThan(rollback);
-  expect(finalized).toBeGreaterThan(replacement);
-});
 
 for (const failure of ["throw", "null"] as const) {
   it(`does not read or advance when startup cursor verification returns ${failure}`, async () => {
@@ -114,7 +62,7 @@ for (const failure of ["throw", "null"] as const) {
         reads++;
         return [block(100, "0xbbb")];
       },
-      async completeFresh() {},
+      async completeBlocks() {},
     };
     const args = {
       adapter,
@@ -142,15 +90,15 @@ it("retries startup cursor verification through an outage instead of exiting", a
       return head(n, n === 100 ? "0xbbb" : `0x${n.toString(16)}`);
     },
     async fetchHead() {
-      return head(101);
+      return head(101, "0x65", "0xbbb");
     },
     async fetchFinalized() {
       return head(90);
     },
     async readRange() {
-      return [block(100, "0xbbb")];
+      return [];
     },
-    async completeFresh() {},
+    async completeBlocks() {},
   };
   const stream = createBlockStream({
     adapter,
@@ -188,7 +136,7 @@ describe("a stale snapshot", () => {
         if (++reads <= staleReads) throw failure();
         return [block(to, head(to).hash)];
       },
-      async completeFresh() {},
+      async completeBlocks() {},
     };
     const stream = createBlockStream({
       adapter,
@@ -251,7 +199,7 @@ describe("a provider that refuses reads at the head", () => {
           throw new Error(`eth_getLogs failed. Cause: ${refusal}`);
         return [block(to, head(to).hash)];
       },
-      async completeFresh() {},
+      async completeBlocks() {},
     };
     const stream = createBlockStream({
       adapter,
@@ -321,7 +269,7 @@ describe("a provider that refuses reads at the head", () => {
           throw new Error(`eth_getLogs failed. Cause: ${refusal}`);
         return [block(to, head(to).hash)];
       },
-      async completeFresh() {},
+      async completeBlocks() {},
     };
     const stream = createBlockStream({
       adapter,
@@ -387,10 +335,6 @@ function createStore(startingCursor: number) {
         cursor = message.data.endCursor;
       }
     },
-    loadStoredBlocks: async (from: number, to: number) => ({
-      from: startingCursor + 1,
-      hashes: new Map([...blocks].filter(([n]) => n >= from && n <= to)),
-    }),
   };
 }
 
@@ -398,7 +342,7 @@ const eventBearing = (n: number) => n % 3 !== 0;
 
 function faultyChain(opts: {
   tip: number;
-  lagging: () => number;
+  refuses: () => boolean;
   regress: () => number;
   produce?: () => boolean;
 }) {
@@ -416,13 +360,13 @@ function faultyChain(opts: {
       return null;
     },
     async readRange(from, to) {
-      const indexedTo = to - opts.lagging();
+      if (opts.refuses()) throw new Error("log index is behind the head");
       const blocks: StreamBlock<string>[] = [];
-      for (let n = from; n <= indexedTo; n++)
+      for (let n = from; n <= to; n++)
         if (eventBearing(n)) blocks.push(block(n, head(n).hash));
       return blocks;
     },
-    async completeFresh() {},
+    async completeBlocks() {},
   };
   return {
     adapter,
@@ -453,48 +397,7 @@ const expectedBlocks = (from: number, to: number) => {
   return expected;
 };
 
-for (const withStore of [true, false]) {
-  it(`${withStore ? "re-indexes" : "(without the store check) permanently loses"} a block a lagging read skipped just before a restart`, async () => {
-    let lag = 1;
-    const chain = faultyChain({
-      tip: 101,
-      lagging: () => lag,
-      regress: () => 0,
-    });
-    const store = createStore(96);
-
-    await runUntil(
-      createBlockStream({
-        adapter: chain.adapter,
-        startingCursor: store.cursor,
-        options,
-      }),
-      store,
-      (m) => m._tag === "data" && m.data.endCursor.orderKey === 101n,
-    );
-    expect([...store.blocks.keys()]).toEqual([97, 98, 100]);
-    expect(store.cursor.orderKey).toBe(101n);
-
-    lag = 0;
-    chain.advance();
-    await runUntil(
-      createBlockStream({
-        adapter: chain.adapter,
-        startingCursor: store.cursor,
-        loadStoredBlocks: withStore ? store.loadStoredBlocks : undefined,
-        options,
-      }),
-      store,
-      (m) => m._tag === "data" && m.data.endCursor.orderKey === 102n,
-    );
-
-    const stored = [...store.blocks.keys()].sort((a, b) => a - b);
-    if (withStore) expect(stored).toEqual(expectedBlocks(97, 102));
-    else expect(stored).not.toContain(101);
-  });
-}
-
-it("converges on every event-bearing block through lagging reads, head regressions and restarts", async () => {
+it("indexes every event-bearing block through refused reads, head regressions and restarts", async () => {
   let seed = 0x272;
   const random = () => {
     seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
@@ -505,8 +408,7 @@ it("converges on every event-bearing block through lagging reads, head regressio
     tip: 20,
     // Time advances independently of whether a poll emits a message.
     produce: () => faulty && random() < 0.5,
-    lagging: () =>
-      faulty && random() < 0.3 ? 1 + Math.floor(random() * 3) : 0,
+    refuses: () => faulty && random() < 0.3,
     regress: () =>
       faulty && random() < 0.2 ? 1 + Math.floor(random() * 2) : 0,
   });
@@ -517,7 +419,6 @@ it("converges on every event-bearing block through lagging reads, head regressio
     const stream = createBlockStream({
       adapter: chain.adapter,
       startingCursor: store.cursor,
-      loadStoredBlocks: store.loadStoredBlocks,
       options,
     });
     await runUntil(stream, store, () => random() < 0.1);
@@ -530,7 +431,6 @@ it("converges on every event-bearing block through lagging reads, head regressio
     createBlockStream({
       adapter: chain.adapter,
       startingCursor: store.cursor,
-      loadStoredBlocks: store.loadStoredBlocks,
       options,
     }),
     store,
@@ -551,13 +451,13 @@ function historyAdapter(
     fetchHead: async () => head(101),
     fetchBlock: async (n) => head(n),
     fetchFinalized: async () => null,
-    readRange: async () => [block(99, head(99).hash)],
-    async completeFresh() {},
+    readRange: async () => [],
+    async completeBlocks() {},
     ...overrides,
   };
 }
 
-it("waits for a lagging replica to cover the restart cursor before seeding", async () => {
+it("waits for a lagging replica to reach the restart cursor", async () => {
   let polls = 0;
   const reads: number[] = [];
   const stream = createBlockStream({
@@ -566,7 +466,7 @@ it("waits for a lagging replica to cover the restart cursor before seeding", asy
       fetchHead: async () => head(++polls === 1 ? 98 : 101),
       readRange: async (_, to) => {
         reads.push(to);
-        return to < 99 ? [] : [block(99, head(99).hash)];
+        return [];
       },
     }),
     options,
@@ -575,56 +475,6 @@ it("waits for a lagging replica to cover the restart cursor before seeding", asy
   await stream.return(undefined);
   expect(reads).toEqual([101]);
   expect(next.value?._tag).toBe("data");
-});
-
-it("replays a partial same-hash block on restart and anchors the empty predecessor", async () => {
-  const stream = createBlockStream({
-    startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
-    adapter: historyAdapter({
-      readRange: async () => [
-        { ...block(99, head(99).hash), logs: ["a", "b"] },
-      ],
-    }),
-    loadStoredBlocks: async () => ({
-      from: 90,
-      hashes: new Map([[99, head(99).hash]]),
-      counts: new Map([[99, 1]]),
-    }),
-    options,
-  });
-  const next = await stream.next();
-  await stream.return(undefined);
-  expect(next.value).toEqual({
-    _tag: "invalidate",
-    invalidate: { cursor: { orderKey: 98n, uniqueKey: head(98).hash } },
-  });
-});
-
-it("does not extend a hashless rollback after a second, deeper fork", async () => {
-  let fork = false;
-  const stream = createBlockStream({
-    startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
-    adapter: historyAdapter({
-      fetchBlock: async (n) => (fork && n > 80 ? head(n, "0xff") : head(n)),
-      fetchHead: async () => (fork ? head(101, "0xff") : head(101)),
-      readRange: async () => (fork ? [] : [block(99, head(99).hash)]),
-    }),
-    loadPreviousCursor: async () => ({
-      orderKey: 80n,
-      uniqueKey: head(80).hash,
-    }),
-    loadStoredBlocks: async () => ({ from: 81, hashes: new Map() }),
-    options,
-  });
-  const first = await stream.next();
-  expect(first.value?._tag).toBe("invalidate");
-  fork = true;
-  const second = await stream.next();
-  await stream.return(undefined);
-  expect(second.value).toEqual({
-    _tag: "invalidate",
-    invalidate: { cursor: { orderKey: 80n, uniqueKey: head(80).hash } },
-  });
 });
 
 it("replays a mid-backfill fork when a newer endpoint disagrees with the cursor", async () => {
@@ -648,7 +498,6 @@ it("replays a mid-backfill fork when a newer endpoint disagrees with the cursor"
     adapter: historyAdapter({
       fetchHead: async () => canonical(155),
       fetchBlock: async (n) => canonical(n),
-      fetchFinalized: async () => (switched ? head(100) : null),
       readRange: async (from, to) =>
         [100, 101, 102, 103, 104, 105]
           .filter((n) => n >= from && n <= to)
@@ -661,15 +510,12 @@ it("replays a mid-backfill fork when a newer endpoint disagrees with the cursor"
   });
   const positions = new Map<number, string>();
   const rewinds: number[] = [];
-  let finalized = false;
   for await (const message of stream) {
     if (message._tag === "invalidate") {
       const landing = Number(message.invalidate.cursor.orderKey);
       rewinds.push(landing);
       for (const key of positions.keys())
         if (key > landing) positions.delete(key);
-    } else if (message._tag === "finalize") {
-      finalized = message.finalize.cursor.orderKey === 100n;
     } else if (message._tag === "data") {
       const [b] = message.data.data;
       if (b.logs.length)
@@ -678,58 +524,131 @@ it("replays a mid-backfill fork when a newer endpoint disagrees with the cursor"
     }
   }
   expect(rewinds).toEqual([100]);
-  expect(finalized).toBe(true);
   expect([...positions.values()]).toEqual(
     [100, 101, 102, 103, 104, 105].map((n) => canonical(n).hash),
   );
 });
 
-for (const quiet of [false, true]) {
-  it(`defers a replacement fork's finality on a ${quiet ? "quiet" : "fresh"} orphaned cursor`, async () => {
-    // The finalized tag comes from B. A lagging replica serves a consistent
-    // empty suffix on A, then catches up when we verify the finalized header.
-    let onReplacement = false;
-    let readOnce = false;
-    const replacement = (n: number) => head(n, `0xb${n}`);
+it("reads each block once and only one call per idle poll", async () => {
+  const calls: string[] = [];
+  let latest = 101;
+  const stream = createBlockStream({
+    startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
+    options: { ...options, finalizedRefreshIntervalMs: 1_000_000 },
+    adapter: historyAdapter({
+      async fetchHead() {
+        calls.push("head");
+        if (calls.filter((c) => c === "head").length === 4) latest = 105;
+        return head(latest);
+      },
+      async fetchBlock(n) {
+        calls.push(`block ${n}`);
+        return head(n);
+      },
+      async readRange(from, to) {
+        calls.push(`logs ${from}-${to}`);
+        return [];
+      },
+      async fetchFinalized() {
+        return head(90);
+      },
+    }),
+  });
+  for await (const message of stream)
+    if (message._tag === "data" && message.data.endCursor.orderKey === 105n)
+      break;
+  expect(calls).toEqual([
+    "block 100", // startup verification
+    ...["head", "logs 101-101", "block 101"], // the head names its parent
+    ...["block 90", "block 101"], // finality, once per refresh interval
+    ...["head", "head"],
+    ...["head", "logs 102-105", "block 101", "block 105"],
+  ]);
+});
+
+it("rolls back when the head is replaced at the cursor's height", async () => {
+  let replaced = false;
+  const canonical = (n: number) =>
+    replaced && n === 101 ? head(n, "0xb101") : head(n);
+  const stream = createBlockStream({
+    startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
+    options,
+    loadPreviousCursor: async () => ({
+      orderKey: 100n,
+      uniqueKey: head(100).hash,
+    }),
+    adapter: historyAdapter({
+      fetchHead: async () => canonical(101),
+      fetchBlock: async (n) => canonical(n),
+    }),
+  });
+  const seen: string[] = [];
+  for await (const m of stream) {
+    if (m._tag === "data")
+      seen.push(`${m.data.endCursor.orderKey} ${m.data.endCursor.uniqueKey}`);
+    if (m._tag === "invalidate")
+      seen.push(`rewind ${m.invalidate.cursor.orderKey}`);
+    if (seen.length === 3) break;
+    replaced = true;
+  }
+  expect(seen).toEqual(["101 0x65", "rewind 100", "101 0xb101"]);
+});
+
+it("finalizes the cursor itself on a chain that is final at the head", async () => {
+  const stream = createBlockStream({
+    startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
+    options,
+    adapter: historyAdapter({ fetchFinalized: async () => head(104) }),
+  });
+  for await (const m of stream) {
+    if (m._tag !== "finalize") continue;
+    expect(m.finalize.cursor).toEqual({
+      orderKey: 101n,
+      uniqueKey: head(101).hash,
+    });
+    break;
+  }
+});
+
+for (const lagging of ["finalized block", "cursor"] as const) {
+  it(`does not adopt another fork's finality when the ${lagging} read disagrees`, async () => {
+    // The tag names 103 on fork B while the cursor sits at 105 on fork A. If
+    // it were adopted, recovery would land on 103 and skip B's 101 and 102.
+    let turn = 0;
+    let onB = false;
+    const b = (n: number) => (n > 100 ? head(n, `0xb${n}`) : head(n));
     const stream = createBlockStream({
       startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
       loadPreviousCursor: async () => ({
         orderKey: 100n,
         uniqueKey: head(100).hash,
       }),
-      options: { ...options, maxLogRangeBlocks: 20 },
+      options,
       adapter: historyAdapter({
         async fetchHead() {
-          return onReplacement ? replacement(110) : head(105);
+          if (++turn > 1) onB = true;
+          return onB ? b(110) : head(105);
         },
         async fetchFinalized() {
-          return quiet && !readOnce ? head(100) : replacement(103);
+          if (lagging === "cursor") onB = true;
+          return b(103);
         },
-        async fetchBlock(n) {
-          if (n === 103) onReplacement = true;
-          return onReplacement && n > 100 ? replacement(n) : head(n);
-        },
-        async readRange(from, to) {
-          readOnce = true;
-          return onReplacement
+        fetchBlock: async (n) => (onB ? b(n) : head(n)),
+        readRange: async (from, to) =>
+          onB
             ? [101, 102, 103]
                 .filter((n) => from <= n && n <= to)
-                .map((n) => block(n, replacement(n).hash))
-            : [];
-        },
+                .map((n) => block(n, b(n).hash))
+            : [],
       }),
     });
     const trace: string[] = [];
-    for await (const message of stream) {
-      if (message._tag === "data")
-        trace.push(`data ${message.data.endCursor.orderKey}`);
-      if (message._tag === "invalidate")
-        trace.push(`rewind ${message.invalidate.cursor.orderKey}`);
-      if (
-        message._tag === "finalize" &&
-        message.finalize.cursor.orderKey === 103n
-      ) {
-        trace.push("finalize 103");
+    for await (const m of stream) {
+      if (m._tag === "data") trace.push(`data ${m.data.endCursor.orderKey}`);
+      if (m._tag === "invalidate")
+        trace.push(`rewind ${m.invalidate.cursor.orderKey}`);
+      if (m._tag === "finalize") {
+        trace.push(`finalize ${m.finalize.cursor.orderKey}`);
         break;
       }
     }

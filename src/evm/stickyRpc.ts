@@ -27,13 +27,12 @@
  * fatal wherever it is found; an endpoint that does not answer is only skipped,
  * so a secondary's outage can never stop a worker whose primary is healthy.
  */
-import { hexToNumber, type Hex } from "viem";
 import type {
   ChainHead,
   EndpointSelector,
   TickSignal,
 } from "../_shared/blockStream";
-import type { RpcLike } from "./logStream";
+import { fetchBlock, type RpcLike } from "./logStream";
 
 export interface StickyEndpoint {
   /** Safe to log: the origin only, never the path or query that hold a key. */
@@ -215,7 +214,7 @@ export class StickyRpc implements RpcLike, EndpointSelector {
     let head: ChainHead | null;
     try {
       await this.verify(i);
-      head = await latest(endpoint.rpc);
+      head = await fetchBlock(endpoint.rpc, "latest");
     } catch (error) {
       if (error instanceof WrongChainIdError) throw error;
       return reject("did not answer", {
@@ -244,22 +243,4 @@ export class StickyRpc implements RpcLike, EndpointSelector {
     }
     return true;
   }
-}
-
-async function latest(rpc: RpcLike): Promise<ChainHead | null> {
-  const block = (await rpc.request({
-    method: "eth_getBlockByNumber",
-    params: ["latest", false],
-  } as never)) as unknown as {
-    number: Hex | null;
-    hash: Hex | null;
-    timestamp: Hex;
-  } | null;
-  if (!block || block.number === null || block.hash === null) return null;
-  return {
-    number: hexToNumber(block.number),
-    hash: block.hash,
-    timestamp: new Date(hexToNumber(block.timestamp) * 1000),
-    baseFeePerGas: null,
-  };
 }

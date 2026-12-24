@@ -95,11 +95,9 @@ pub fn run_pgo_self_train() -> u8 {
         // Exercise BlockStreamState
         let opts = pkg_db_stream.block_stream_defaults()
         if (try { pkg_db_stream.init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(sel) }, opts, 1_000_000i64)? }) is .Ok(st) {
-            let s = st
-            pkg_db_stream.observe_block_rate(mut s, 101i64, 1_002_000i64)
-            pkg_db_stream.observe_block_rate(mut s, 131i64, 1_062_000i64)
-            let w = pkg_db_stream.window_for(s, 135i64, opts)
-            acc = acc ^ (w.to - w.from)
+            if pkg_db_stream.plan_read(st, 135i64, opts) is .Some(w) {
+                acc = acc ^ (w.to - w.from)
+            }
         }
 
         // Exercise Quoter price impact math

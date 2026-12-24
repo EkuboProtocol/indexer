@@ -11,7 +11,7 @@ import {
   type EvmLogProcessor,
 } from "./logProcessorsShared";
 import {
-  fetchBlockByNumber,
+  fetchBlock,
   fetchLogsForAddresses,
   groupLogsByBlock,
   type RpcLike,
@@ -97,7 +97,7 @@ async function isCanonicalBlockHash(
   blockNumber: number,
   expectedHash: string,
 ): Promise<boolean> {
-  const header = await fetchBlockByNumber(rpc, blockNumber);
+  const header = await fetchBlock(rpc, blockNumber);
   return (
     header !== null &&
     header.number === blockNumber &&
@@ -175,7 +175,7 @@ async function hydrateMissingBlockHeader(
     return;
   }
 
-  const fetched = await fetchBlockByNumber(rpc, blockNumber);
+  const fetched = await fetchBlock(rpc, blockNumber);
   if (!fetched) {
     throw new Error(
       `Could not fetch header for LimitOrders event-bearing block ${blockNumber}`,

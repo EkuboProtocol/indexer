@@ -513,16 +513,19 @@ pub fn fetch_logs_for_addresses(
 }
 
 /// Exact parity with `logStream.ts::completeBlocks`:
-/// Completes every fresh event block from `eth_getBlockByNumber` or the anchor,
-/// verifying block number and block hash match the log read.
-pub fn complete_fresh_timestamps(
+/// The end block was read before the logs and is read again after them, which already ties
+/// every log between to its ancestry. A header is needed only when the provider left the
+/// timestamp off.
+pub fn complete_blocks(
     endpoint: EvmRpcEndpoint,
     mut blocks: Vec<pkg_types.StreamEvmBlock>,
     head: pkg_types.ChainHead,
 ) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     for i in 0u64..blocks.len() {
         let number = blocks[i].header.number
-        // A provider timestamp does not bind an intermediate log to this fork.
+        if number != head.number && blocks[i].header.timestamp_ms > 0i64 {
+            continue
+        }
         let filled_opt: Option<pkg_types.ChainHead> = if number == head.number {
             .Some(head.clone_val())
         } else {

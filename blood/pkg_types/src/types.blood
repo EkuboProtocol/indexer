@@ -80,6 +80,8 @@ pub struct ChainHead {
     /// Milliseconds since Unix epoch.
     pub timestamp_ms: i64
     pub base_fee_per_gas: Option<uint.U256> = .None
+    /// Set on headers read from a provider, absent on those rebuilt from logs.
+    pub parent_hash: Option<uint.U256> = .None
 }
 
 pub fn ChainHead.clone_val(h: ChainHead) -> ChainHead {
@@ -89,6 +91,7 @@ pub fn ChainHead.clone_val(h: ChainHead) -> ChainHead {
         hash: h.hash,
         timestamp_ms: h.timestamp_ms,
         base_fee_per_gas: h.base_fee_per_gas,
+        parent_hash: h.parent_hash,
     }
 }
 
@@ -99,13 +102,6 @@ pub fn ChainHead.to_block_head(h: ChainHead) -> BlockHead {
         time_ms: h.timestamp_ms,
         base_fee_per_gas: h.base_fee_per_gas,
     }
-}
-
-@derive(Eq, Show)
-pub struct BlockDigest {
-    pub hash: uint.U256
-    /// Number of matched filter hits, the unit stored in blocks.num_events.
-    pub event_count: u64
 }
 
 @derive(Copy, Eq, Show)

@@ -265,6 +265,7 @@ function handleStarknetBenchRpc(
       result: {
         block_number: n,
         block_hash: `0x${(BigInt(n) + 0x1000000n).toString(16)}`,
+        parent_hash: `0x${(BigInt(n - 1) + 0x1000000n).toString(16)}`,
         timestamp: 1_760_000_000 + n,
         l2_gas_price: { price_in_fri: "0x3b9aca00" },
       },

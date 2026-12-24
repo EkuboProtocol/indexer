@@ -63,18 +63,16 @@ function parseBlockNumParam(
   return null;
 }
 
-function formatBlockHeader(block: {
-  number: number;
-  hash: Hex;
-  timestamp: number;
-  baseFeePerGas: bigint;
-}) {
+function formatBlockHeader(
+  block: SimpleEvmBlock,
+  blocks: Map<number, SimpleEvmBlock>,
+) {
+  const parent = blocks.get(block.number - 1);
   return {
     number: numberToHex(BigInt(block.number)),
     hash: block.hash,
-    parentHash: numberToHex(BigInt(Math.max(0, block.number - 1)), {
-      size: 32,
-    }),
+    // The first fixture block has no recorded parent.
+    parentHash: parent?.hash ?? numberToHex(0, { size: 32 }),
     timestamp: numberToHex(BigInt(block.timestamp)),
     baseFeePerGas: numberToHex(block.baseFeePerGas),
     transactions: [],
@@ -586,7 +584,7 @@ export class ReplayServer {
         if (num === null) return rpcResult(msg.id, null);
         const block = blocks.get(num);
         if (!block) return rpcResult(msg.id, null);
-        return rpcResult(msg.id, formatBlockHeader(block));
+        return rpcResult(msg.id, formatBlockHeader(block, blocks));
       }
       case "eth_getLogs": {
         const filter = (msg.params?.[0] ?? {}) as {

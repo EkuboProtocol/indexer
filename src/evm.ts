@@ -399,7 +399,6 @@ export async function createEvmEntrypoint(
         filters,
         startingCursor: streamOptions.startingCursor,
         loadPreviousCursor: streamOptions.loadPreviousCursor,
-        loadStoredBlocks: streamOptions.loadStoredBlocks,
         loadDiscoveredAddresses: streamOptions.loadDiscoveredAddresses,
         endpoints: rpc,
         options: {
@@ -410,7 +409,6 @@ export async function createEvmEntrypoint(
             30,
           ),
           maxLogRangeBlocks,
-          reorgWindowSeconds: positiveInt("REORG_WINDOW_SECONDS", 120),
           suspectLogCount: () => rpc.current.suspectLogCount,
           onWarning: (message, detail) => logger.warn({ message, ...detail }),
         },

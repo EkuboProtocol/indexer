@@ -14,7 +14,6 @@ import {
   type BlockStreamOptions,
   type ChainAdapter,
   type ChainHead,
-  type LoadStoredBlocks,
   type StreamBlock as SharedStreamBlock,
   type StreamMessage as SharedStreamMessage,
 } from "../_shared/blockStream";
@@ -58,20 +57,10 @@ function feltEquals(a: string, b: string): boolean {
  * A felt in one fixed spelling, applied to every block hash leaving this
  * adapter.
  *
- * The adapter compares felts by value, but the shared core it feeds does not
- * and cannot: `firstDivergentBlock` diffs `before.hash.toLowerCase() ===
- * after.hash.toLowerCase()` and `headUnchanged` compares strings outright.
  * Starknet nodes strip leading zeroes -- block 14555766 comes back as 62 hex
  * characters, not 64 -- and two nodes behind one endpoint have historically
- * disagreed about whether to. If the same block is ever spelled two ways, the
- * digest diff reads it as a block that changed hash, `rollbackTo` invalidates
- * and clears the window, and the next poll can do it again: rows deleted and
- * re-indexed on a chain that never reorged, looking exactly like a real reorg
- * in the logs.
- *
- * Canonicalising here rather than teaching the core about felts keeps the core
- * chain-agnostic, and costs nothing downstream: the hash is stored in a numeric
- * column, so padding never reaches the database either way.
+ * disagreed about whether to. The shared core compares hashes by value; one
+ * spelling keeps logs and stored cursors readable and comparable too.
  */
 function canonicalFelt(felt: string): Hex {
   return toHex(BigInt(felt), { size: 32 });
@@ -235,6 +224,7 @@ type BlockId = "latest" | "l1_accepted" | { block_number: number };
 interface BlockHeaderResponse {
   block_hash?: Hex;
   block_number?: number;
+  parent_hash: Hex;
   timestamp: number;
   l2_gas_price?: { price_in_fri?: Hex };
 }
@@ -251,6 +241,7 @@ function toChainHead(block: BlockHeaderResponse | null): ChainHead | null {
   return {
     number: block.block_number,
     hash: canonicalFelt(block.block_hash),
+    parentHash: canonicalFelt(block.parent_hash),
     timestamp: new Date(block.timestamp * 1000),
     baseFeePerGas: priceInFri === undefined ? null : BigInt(priceInFri),
   };
@@ -292,7 +283,6 @@ export function createStarknetAdapter({
 
   return {
     label: "starknet",
-    countEvents: countFilterMatches,
 
     fetchHead: () => fetchHeader("latest"),
 
@@ -366,10 +356,13 @@ export function createStarknetAdapter({
       return groupEventsByBlock(events, filters);
     },
 
-    async completeFresh(blocks, head) {
+    async completeBlocks(blocks, head) {
       for (const block of blocks) {
         const blockNumber = Number(block.header.blockNumber);
-        const header = await fetchHeader({ block_number: blockNumber });
+        const header =
+          blockNumber === head.number
+            ? head
+            : await fetchHeader({ block_number: blockNumber });
         if (!header) {
           throw new StaleSnapshotError(
             `Could not read block ${blockNumber}, whose events are already in hand`,
@@ -525,7 +518,6 @@ export interface CreateStarknetEventStreamArgs {
   filters: StarknetStreamFilter[];
   startingCursor: IndexerCursor;
   loadPreviousCursor?: (before: number) => Promise<IndexerCursor | null>;
-  loadStoredBlocks?: LoadStoredBlocks;
   options?: BlockStreamOptions & { chunkSize?: number; maxPages?: number };
 }
 
@@ -543,7 +535,6 @@ export function createStarknetEventStream(
     }),
     startingCursor: args.startingCursor,
     loadPreviousCursor: args.loadPreviousCursor,
-    loadStoredBlocks: args.loadStoredBlocks,
     options,
   });
 }

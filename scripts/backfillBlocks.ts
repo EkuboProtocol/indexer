@@ -57,7 +57,7 @@ for (const blockNumber of blockNumbers) {
       `Block ${blockNumber}: logs name ${block.header.blockHash}, header is ${header.hash}`,
     );
   }
-  await adapter.completeFresh([block], header);
+  await adapter.completeBlocks([block], header);
 
   const result: Record<string, unknown> = {
     block: blockNumber,

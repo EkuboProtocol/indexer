@@ -8,31 +8,14 @@ import {
 } from "../_shared/rpcRecords";
 import {
   createBlockStream,
-  countFilterMatches,
-  digestBlocks,
-  firstDivergentBlock,
-  maxReorgWindowBlocks,
-  observeBlockRate,
-  pollIntervalFor,
-  reorgWindowBlocksFor,
   requireRepresentableIndex,
   type BlockStreamOptions,
   type ChainAdapter,
   type ChainHead,
   type EndpointSelector,
-  type LoadStoredBlocks,
   type StreamBlock as SharedStreamBlock,
   type StreamMessage as SharedStreamMessage,
 } from "../_shared/blockStream";
-
-export {
-  digestBlocks,
-  firstDivergentBlock,
-  maxReorgWindowBlocks,
-  observeBlockRate,
-  pollIntervalFor,
-  reorgWindowBlocksFor,
-};
 
 export interface LogStreamFilter {
   id: number;
@@ -407,54 +390,33 @@ async function splitRange(
   return [...left, ...right];
 }
 
-async function fetchBlockByTag(
+export async function fetchBlock(
   rpc: RpcLike,
-  tag: "latest" | "finalized",
+  block: number | "latest" | "finalized",
 ): Promise<ChainHead | null> {
-  const block = (await rpc.request({
+  const header = (await rpc.request({
     method: "eth_getBlockByNumber",
-    params: [tag, false],
+    params: [
+      typeof block === "number" ? numberToHex(BigInt(block)) : block,
+      false,
+    ],
   } as never)) as unknown as {
     number: Hex | null;
     hash: Hex | null;
+    parentHash: Hex;
     timestamp: Hex;
     baseFeePerGas?: Hex;
   } | null;
 
-  if (!block || block.number === null || block.hash === null) return null;
+  if (!header || header.number === null || header.hash === null) return null;
 
   return {
-    number: hexToNumber(block.number),
-    hash: block.hash,
-    timestamp: new Date(hexToNumber(block.timestamp) * 1000),
-    baseFeePerGas: block.baseFeePerGas
-      ? hexToBigInt(block.baseFeePerGas)
-      : null,
-  };
-}
-
-export async function fetchBlockByNumber(
-  rpc: RpcLike,
-  blockNumber: number,
-): Promise<ChainHead | null> {
-  const block = (await rpc.request({
-    method: "eth_getBlockByNumber",
-    params: [numberToHex(BigInt(blockNumber)), false],
-  } as never)) as unknown as {
-    number: Hex | null;
-    hash: Hex | null;
-    timestamp: Hex;
-    baseFeePerGas?: Hex;
-  } | null;
-
-  if (!block || block.number === null || block.hash === null) return null;
-
-  return {
-    number: hexToNumber(block.number),
-    hash: block.hash,
-    timestamp: new Date(hexToNumber(block.timestamp) * 1000),
-    baseFeePerGas: block.baseFeePerGas
-      ? hexToBigInt(block.baseFeePerGas)
+    number: hexToNumber(header.number),
+    hash: header.hash,
+    parentHash: header.parentHash,
+    timestamp: new Date(hexToNumber(header.timestamp) * 1000),
+    baseFeePerGas: header.baseFeePerGas
+      ? hexToBigInt(header.baseFeePerGas)
       : null,
   };
 }
@@ -466,9 +428,13 @@ async function completeBlocks(
 ): Promise<void> {
   for (const block of blocks) {
     const number = Number(block.header.blockNumber);
-    // A timestamp does not establish which fork produced this log.
+    // The end block was read before the logs and is read again after them, which
+    // already ties every log between to its ancestry. A header is needed only
+    // when the provider left the timestamp off.
+    if (number !== head.number && block.header.timestamp.getTime() > 0)
+      continue;
     const filled =
-      number === head.number ? head : await fetchBlockByNumber(rpc, number);
+      number === head.number ? head : await fetchBlock(rpc, number);
     if (!filled) {
       throw new StaleSnapshotError(
         `Could not verify event-bearing block ${block.header.blockNumber}`,
@@ -492,7 +458,6 @@ export interface CreateLogStreamArgs {
   filters: LogStreamFilter[];
   startingCursor: IndexerCursor;
   loadPreviousCursor?: (before: number) => Promise<IndexerCursor | null>;
-  loadStoredBlocks?: LoadStoredBlocks;
   /** Required when a filter has `discoveredBy`: the addresses already indexed. */
   loadDiscoveredAddresses?: LoadDiscoveredAddresses;
   endpoints?: EndpointSelector;
@@ -617,10 +582,9 @@ export function createEvmAdapter(
 
   return {
     label: "evm",
-    countEvents: countFilterMatches,
-    fetchHead: () => fetchBlockByTag(rpc, "latest"),
-    fetchFinalized: () => fetchBlockByTag(rpc, "finalized"),
-    fetchBlock: (blockNumber) => fetchBlockByNumber(rpc, blockNumber),
+    fetchHead: () => fetchBlock(rpc, "latest"),
+    fetchFinalized: () => fetchBlock(rpc, "finalized"),
+    fetchBlock: (blockNumber) => fetchBlock(rpc, blockNumber),
     async readRange(from, to) {
       const known = await discovery.addresses();
       const logs = await fetchLogsForAddresses(rpc, {
@@ -644,7 +608,7 @@ export function createEvmAdapter(
       discovery.remember(discovered);
       return blocks;
     },
-    async completeFresh(blocks, head) {
+    async completeBlocks(blocks, head) {
       await completeBlocks(rpc, blocks, head);
     },
   };
@@ -665,7 +629,6 @@ export function createLogStream(
     ),
     startingCursor: args.startingCursor,
     loadPreviousCursor: args.loadPreviousCursor,
-    loadStoredBlocks: args.loadStoredBlocks,
     endpoints: args.endpoints,
     options,
   });

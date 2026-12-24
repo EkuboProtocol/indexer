@@ -10,9 +10,11 @@ import {
 const head = (
   number: number,
   hash = `0x${number.toString(16)}`,
+  parentHash = `0x${(number - 1).toString(16)}`,
 ): ChainHead => ({
   number,
   hash: hash as `0x${string}`,
+  parentHash: parentHash as `0x${string}`,
   timestamp: new Date(number * 1000),
   baseFeePerGas: null,
 });
@@ -57,7 +59,7 @@ it("does not spend the budget across failures separated by successes, and resets
         block(from + i, head(from + i).hash),
       );
     },
-    async completeFresh() {},
+    async completeBlocks() {},
   };
   const stream = createBlockStream({
     adapter,
@@ -90,11 +92,11 @@ it("a reorg of the cursor block during an outage is rolled back on recovery", as
   const adapter: ChainAdapter<string> = {
     label: "fixture",
     async fetchBlock(n) {
-      return head(n, hashOf(n));
+      return head(n, hashOf(n), hashOf(n - 1));
     },
     async fetchHead() {
       const n = 100 + ++heads;
-      return head(n, hashOf(n));
+      return head(n, hashOf(n), hashOf(n - 1));
     },
     async fetchFinalized() {
       return null;
@@ -109,11 +111,12 @@ it("a reorg of the cursor block during an outage is rolled back on recovery", as
         block(from + i, hashOf(from + i)),
       );
     },
-    async completeFresh() {},
+    async completeBlocks() {},
   };
   const stream = createBlockStream({
     adapter,
     startingCursor: { orderKey: 99n, uniqueKey: "0xa99" },
+    loadPreviousCursor: async () => ({ orderKey: 100n, uniqueKey: "0xa100" }),
     options: base,
   });
   const messages: StreamMessage<string>[] = [];

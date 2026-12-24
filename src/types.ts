@@ -1,4 +1,4 @@
-import type { LoadStoredBlocks, StreamMessage } from "./_shared/blockStream";
+import type { StreamMessage } from "./_shared/blockStream";
 import type {
   DAO,
   DiscoveredAddressSource,
@@ -16,7 +16,6 @@ export function isNetworkTypeValid(
 export interface StreamOptions {
   startingCursor: IndexerCursor;
   loadPreviousCursor?: (before: number) => Promise<IndexerCursor | null>;
-  loadStoredBlocks?: LoadStoredBlocks;
   /** Contracts an EVM stream already follows (see LogStreamFilter.discoveredBy). */
   loadDiscoveredAddresses?: (
     source: DiscoveredAddressSource,

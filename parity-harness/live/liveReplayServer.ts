@@ -1,4 +1,4 @@
-import { numberToHex } from "viem";
+import { numberToHex, type Hex } from "viem";
 import {
   makeEthCallKey,
   type LiveEvmFixture,
@@ -111,13 +111,34 @@ function filterEvmLogs(
   });
 }
 
+const SYNTHETIC_HASH_MASK = 0x51a7e0000000n;
+
+/** The hash this server gives a block that was not recorded. */
+function syntheticHash(blockNumber: number): Hex {
+  return numberToHex(BigInt(blockNumber) ^ SYNTHETIC_HASH_MASK, { size: 32 });
+}
+
+function evmHash(fixture: LiveEvmFixture, blockNumber: number): Hex {
+  return (
+    fixture.blocks[String(blockNumber)]?.hash ?? syntheticHash(blockNumber)
+  );
+}
+
+function starknetHash(fixture: LiveStarknetFixture, blockNumber: number): Hex {
+  return (
+    fixture.blocks[String(blockNumber)]?.block_hash ??
+    syntheticHash(blockNumber)
+  );
+}
+
 function formatEvmHeader(fixture: LiveEvmFixture, blockNumber: number) {
   const stored = fixture.blocks[String(blockNumber)];
   if (stored) {
     return {
       number: stored.number,
       hash: stored.hash,
-      parentHash: stored.parentHash,
+      // Unrecorded neighbours have made-up hashes; keep the chain linked.
+      parentHash: evmHash(fixture, blockNumber - 1),
       timestamp: stored.timestamp,
       baseFeePerGas: stored.baseFeePerGas,
       transactions: [],
@@ -138,13 +159,8 @@ function formatEvmHeader(fixture: LiveEvmFixture, blockNumber: number) {
   const interpTs = Math.floor(startTs + (endTs - startTs) * ratio);
   return {
     number: numberToHex(BigInt(blockNumber)),
-    hash: numberToHex(BigInt(blockNumber) ^ 0x51a7e0000000n, { size: 32 }),
-    parentHash: numberToHex(
-      BigInt(Math.max(0, blockNumber - 1)) ^ 0x51a7e0000000n,
-      {
-        size: 32,
-      },
-    ),
+    hash: syntheticHash(blockNumber),
+    parentHash: evmHash(fixture, blockNumber - 1),
     timestamp: numberToHex(BigInt(interpTs)),
     baseFeePerGas: startHdr?.baseFeePerGas ?? "0x0",
     transactions: [],
@@ -212,8 +228,6 @@ function handleEvmSingle(
       return rpcError(msg.id, -32601, `Unsupported EVM method ${msg.method}`);
   }
 }
-
-const SYNTHETIC_HASH_MASK = 0x51a7e0000000n;
 
 function findStarknetBlockByHash(
   hashHex: string,
@@ -326,7 +340,8 @@ function syntheticStarknetHeader(fixture: LiveStarknetFixture, num: number) {
   );
   return {
     block_number: num,
-    block_hash: numberToHex(BigInt(num) ^ SYNTHETIC_HASH_MASK, { size: 32 }),
+    block_hash: syntheticHash(num),
+    parent_hash: starknetHash(fixture, num - 1),
     timestamp: interpTs,
     l2_gas_price: startHdr?.l2_gas_price,
     transactions: [],
@@ -340,7 +355,12 @@ function handleStarknetGetBlock(
   const num = parseStarknetBlockRef(msg.params?.[0], fixture);
   if (num === null) return rpcError(msg.id, 24, "Block not found");
   const header = fixture.blocks[String(num)];
-  if (header) return rpcResult(msg.id, header);
+  if (header) {
+    return rpcResult(msg.id, {
+      ...header,
+      parent_hash: starknetHash(fixture, num - 1),
+    });
+  }
   if (num < fixture.startingCursor || num > fixture.toBlock) {
     return rpcError(msg.id, 24, "Block not found");
   }

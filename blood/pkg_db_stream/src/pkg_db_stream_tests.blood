@@ -7,6 +7,10 @@ priv fn u256_of(v: u64) -> uint.U256 {
     uint.U256.from_u64(v)
 }
 
+priv fn cursor_at(number: i64) -> pkg_types.IndexerCursor {
+    pkg_types.IndexerCursor { order_key: number, unique_key: .Some(u256_of(number.to_u64())) }
+}
+
 priv fn mk_head(number: i64, hash_val: u64, ts_ms: i64) -> pkg_types.ChainHead {
     let h = u256_of(hash_val)
     pkg_types.ChainHead {
@@ -15,14 +19,7 @@ priv fn mk_head(number: i64, hash_val: u64, ts_ms: i64) -> pkg_types.ChainHead {
         hash: h,
         timestamp_ms: ts_ms,
         base_fee_per_gas: .None,
-    }
-}
-
-priv fn mk_digest(hash_val: u64, log_count: u64) -> pkg_types.BlockDigest {
-    let h = u256_of(hash_val)
-    pkg_types.BlockDigest {
-        hash: h,
-        event_count: log_count,
+        parent_hash: .Some(u256_of((number - 1i64).to_u64())),
     }
 }
 
@@ -309,109 +306,50 @@ test "rpc record validation and representable index" {
 // BlockStreamState pure state machine
 // ---------------------------------------------------------------------------
 
-test "block stream rate observation and window anchoring" {
-    let opts = block_stream_defaults()
-    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .None }, opts, 0i64)?
-    // Before rate is measured, window width is max_log_range_blocks / 2 = 500
-    assert(reorg_window_blocks_for(st, opts) == 500i64)
-    observe_block_rate(mut st, 100i64, 1_000_000i64)
-    assert(st.block_rate is .None)
-    // Less than 30s elapsed: still no rate
-    observe_block_rate(mut st, 110i64, 1_020_000i64)
-    assert(st.block_rate is .None)
-    // Full 30s baseline: 60 blocks / 30s = 2.0 blk/s -> 240 blocks for 120s window
-    observe_block_rate(mut st, 160i64, 1_030_000i64)
-    assert(reorg_window_blocks_for(st, opts) == 240i64)
-    // Rise-only under 30s: 15 blocks in 5s = 3.0 blk/s raises rate (sample stays at 160, 1030)
-    observe_block_rate(mut st, 175i64, 1_035_000i64)
-    assert(reorg_window_blocks_for(st, opts) == 360i64)
-    // Halt (0 advanced over 40s from sample at 160, 1030) preserves trusted rate rather than setting 0
-    observe_block_rate(mut st, 160i64, 1_070_000i64)
-    assert(reorg_window_blocks_for(st, opts) == 360i64)
+test "each range starts right after the cursor and stops at the head, span or failed end" {
+    let opts = BlockStreamOptions { max_log_range_blocks: 10i64 }
+    let st = init_stream_state(cursor_at(100i64), opts, 0i64)?
+    assert(plan_read(st, 105i64, opts) == .Some(StreamWindow { from: 101i64, to: 105i64 }))
+    assert(plan_read(st, 500i64, opts) == .Some(StreamWindow { from: 101i64, to: 110i64 }))
+    // A lagging replica: wait rather than read or roll back
+    assert(plan_read(st, 99i64, opts) is .None)
+    // Head at the cursor: an empty range, so only the hash is checked
+    assert(plan_read(st, 100i64, opts) == .Some(StreamWindow { from: 101i64, to: 100i64 }))
 
-    // Window never starts above cursor_block + 1 even if finalized overtook cursor
-    st.finalized = .Some(mk_head(150i64, 150u64, 0i64))
-    let w = window_for(st, 200i64, opts)
-    assert(w.from == 101i64)
-    assert(w.to == 200i64)
+    record_range_failure_cap(mut st, 104i64)
+    assert(plan_read(st, 500i64, opts) == .Some(StreamWindow { from: 101i64, to: 104i64 }))
+    finish_tick(mut st, mk_head(104i64, 104u64, 0i64))
+    assert(plan_read(st, 500i64, opts) == .Some(StreamWindow { from: 105i64, to: 114i64 }))
 }
 
-test "block stream poll interval drain ceiling and backoff" {
-    let opts = BlockStreamOptions {
-        poll_interval_ms: 2_000i64,
-        max_poll_interval_ms: 30_000i64,
-        quiet_polls_before_backoff: 3i64,
-        max_log_range_blocks: 1_000i64,
-        reorg_window_seconds: 120i64,
-        finalized_refresh_interval_ms: 30_000i64,
-        heartbeat_interval_ms: 10_000i64,
-        provider_outage_budget_ms: 600_000i64,
-    }
-    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 10i64, unique_key: .None }, opts, 0i64)?
+test "the cursor is checked by hash, not height, and by the parent when the head is next" {
+    let st = init_stream_state(cursor_at(100i64), block_stream_defaults(), 0i64)?
+    assert(at_head(st, mk_head(100i64, 100u64, 0i64)))
+    assert(!at_head(st, mk_head(100i64, 999u64, 0i64)))
+    assert(cursor_hash_named_by(st, mk_head(101i64, 101u64, 0i64)) == .Some(u256_of(100u64)))
+    // Further ahead the parent says nothing about the cursor, so it has to be read
+    assert(cursor_hash_named_by(st, mk_head(102i64, 102u64, 0i64)) is .None)
+}
+
+test "block stream poll interval backoff" {
+    let opts = BlockStreamOptions { quiet_polls_before_backoff: 3i64 }
+    let st = init_stream_state(cursor_at(10i64), opts, 0i64)?
     assert(poll_interval_for(st, opts) == 2_000i64)
     st.quiet_polls = 4i64
     assert(poll_interval_for(st, opts) == 4_000i64)
-    // Huge quiet_polls must not overflow and must clamp to ceiling
+    // Huge quiet_polls must not overflow and must clamp to the ceiling
     st.quiet_polls = 100_000i64
     assert(poll_interval_for(st, opts) == 30_000i64)
-
-    // Drain ceiling caps interval: rate=100 blk/s, window=500, drain=500 => 5000ms
-    st.block_rate = .Some(100.0)
-    assert(poll_interval_for(st, opts) == 5_000i64)
+    // A ceiling below the floor cannot speed polling up
+    assert(poll_interval_for(st, BlockStreamOptions { max_poll_interval_ms: 5i64 }) == 2_000i64)
 }
 
-test "block stream seed gap rollback and finality ordering" {
-    let opts = block_stream_defaults()
-    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(u256_of(100u64)) }, opts, 1_000i64)?
-    let digests = Map.new<i64, pkg_types.BlockDigest>()
-    digests.insert(95i64, mk_digest(95u64, 1u64))
-    digests.insert(98i64, mk_digest(98u64, 2u64))
-    digests.insert(101i64, mk_digest(101u64, 1u64))
-    assert(reconcile_window(mut st, digests, 90i64, 105i64) is .None)
-    assert(st.seeded)
-    assert(st.emitted.len() == 2u64)
-
-    // One-sided gap check finds block 98 missing from store
-    let stored = Map.new<i64, pkg_types.BlockDigest>()
-    stored.insert(95i64, mk_digest(95u64, 1u64))
-    assert(first_unstored_block(digests, stored, 90i64, 100i64) == .Some(98i64))
-
-    // Rollback preserves landing block hash when recorded
-    let next_digests = Map.new<i64, pkg_types.BlockDigest>()
-    next_digests.insert(95i64, mk_digest(95u64, 1u64))
-    next_digests.insert(98i64, mk_digest(999u64, 2u64))
-    let inv = reconcile_window(mut st, next_digests, 90i64, 100i64)
-    assert(inv is .Some(pkg_types.IndexerCursor { order_key: 97i64, unique_key: .None }))
-    assert(st.cursor_block == 97i64)
-
-    // Reorg at 96 lands on recorded 95 with its hash
-    let inv2 = rollback_to(mut st, 96i64)
-    assert(inv2.order_key == 95i64)
-    assert(inv2.unique_key == .Some(u256_of(95u64)))
-
-    // Backwards finalized is ignored; forward finalized held back until cursor reaches it
-    assert(record_pending_finalized(mut st, mk_head(98i64, 98u64, 2_000i64), 2_000i64))
-    assert(!record_pending_finalized(mut st, mk_head(90i64, 90u64, 3_000i64), 3_000i64))
-    assert(can_accept_pending_finalized(st, 98i64) is .None)
-    finish_tick(mut st, 98i64, u256_of(98u64), opts)
-    let ready = can_accept_pending_finalized(st, 98i64)
-    assert(ready is .Some(_))
-    let bad_fin = false
-    let _ = try { accept_pending_finalized(mut st, .Some(mk_head(98i64, 123u64, 2_000i64)), .None)? } catch {
-        pkg_types.IndexerError.Rpc(_) => { bad_fin = true }
-        _ => ()
-    }
-    assert(bad_fin)
-    let ok_fin = try { accept_pending_finalized(mut st, .Some(mk_head(98i64, 98u64, 2_000i64)), .None)?; true } catch { _ => false }
-    assert(ok_fin)
-    let fin_msg = finalize_if_due(mut st)
-    assert(fin_msg == .Some(pkg_types.IndexerCursor { order_key: 98i64, unique_key: .Some(u256_of(98u64)) }))
-    assert(finalize_if_due(mut st) is .None)
-
-    // Tail empty head emitted only when anchor > cursor_block and no fresh block at anchor
-    let tail = tail_empty_head(st, .Some(97i64), mk_head(102i64, 102u64, 4_000i64))
-    assert(tail is .Some(_))
-    assert(tail_empty_head(st, .Some(102i64), mk_head(102i64, 102u64, 4_000i64)) is .None)
+test "an empty end block is recorded only when no event block already moved the cursor there" {
+    let st = init_stream_state(cursor_at(98i64), block_stream_defaults(), 0i64)?
+    let anchor = mk_head(102i64, 102u64, 4_000i64)
+    assert(tail_empty_head(st, .Some(99i64), anchor) is .Some(_))
+    assert(tail_empty_head(st, .None, anchor) is .Some(_))
+    assert(tail_empty_head(st, .Some(102i64), anchor) is .None)
 }
 
 test "block stream outage backoff stale snapshots and recovery helpers" {
@@ -420,7 +358,6 @@ test "block stream outage backoff stale snapshots and recovery helpers" {
         max_poll_interval_ms: 40i64,
         quiet_polls_before_backoff: 5i64,
         max_log_range_blocks: 100i64,
-        reorg_window_seconds: 120i64,
         finalized_refresh_interval_ms: 10i64,
         heartbeat_interval_ms: 100i64,
         provider_outage_budget_ms: 100i64,
@@ -460,25 +397,21 @@ test "block stream outage backoff stale snapshots and recovery helpers" {
     clear_stale_snapshots(mut st)
     assert(st.stale_snapshots == 0u64)
 
-    // Recovery candidate & finalized_above
-    let cand = pkg_types.IndexerCursor { order_key: 20i64, unique_key: .Some(u256_of(0x14u64)) }
-    let verified = verify_recovery_candidate(cand, .Some(mk_head(20i64, 0x14u64, 1_000i64)), 1000i64)?
-    assert(verified == .Some(cand))
-    let jumped = maybe_finalized_above(
-        cand,
-        1000i64,
-        .Some(mk_head(960i64, 0x3c0u64, 1_000i64)),
-        .Some(mk_head(960i64, 0x3c0u64, 1_000i64)),
-    )
-    assert(jumped.order_key == 960i64)
-    assert(jumped.unique_key == .Some(u256_of(0x3c0u64)))
-    let stayed = maybe_finalized_above(
-        cand,
-        1000i64,
-        .Some(mk_head(960i64, 0x3c0u64, 1_000i64)),
-        .Some(mk_head(960i64, 0xbadu64, 1_000i64)),
-    )
-    assert(stayed == cand)
+    // A candidate counts only if its hash is still on the chain being read
+    let cand = cursor_at(20i64)
+    assert(verify_recovery_candidate(cand, .Some(mk_head(20i64, 20u64, 1_000i64)), 1000i64)? == .Some(cand))
+    assert(verify_recovery_candidate(cand, .Some(mk_head(20i64, 999u64, 1_000i64)), 1000i64)? is .None)
+}
+
+test "recovery tries the stored and finalized blocks from the highest down" {
+    let stored: Option<pkg_types.IndexerCursor> = .Some(cursor_at(20i64))
+    let fin: Option<pkg_types.IndexerCursor> = .Some(cursor_at(960i64))
+    assert(higher_recovery_candidate(1000i64, stored, fin) == fin)
+    assert(higher_recovery_candidate(1000i64, .None, fin) == fin)
+    assert(higher_recovery_candidate(1000i64, .Some(cursor_at(980i64)), fin) == .Some(cursor_at(980i64)))
+    // Once the finalized block failed to verify, the walk continues beneath it
+    assert(higher_recovery_candidate(960i64, stored, fin) == stored)
+    assert(higher_recovery_candidate(1000i64, stored, .None) == stored)
 }
 
 test "run_migrations disables worker io_timeout_ms during slow DDL and restores it afterwards" {
@@ -603,89 +536,55 @@ test "run_migrations disables worker io_timeout_ms during slow DDL and restores 
     }
 }
 
-test "lagging replica cannot seed a partial restart window" {
-    let opts = block_stream_defaults()
-    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(u256_of(100u64)) }, opts, 0i64)?
-    assert(window_for_with_range_cap(st, 98i64, opts) is .None)
-}
-
-test "deep rewind compares the replayed suffix and drops stale head hints" {
-    let opts = block_stream_defaults()
-    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 1000i64, unique_key: .Some(u256_of(1000u64)) }, opts, 0i64)?
-    st.seeded = true
-    st.retained_from = 990i64
-    st.last_head_hash = st.cursor_hash
-    let _ = rollback_to(mut st, 901i64)
-    assert(st.retained_from == 901i64)
-    assert(st.last_head_hash is .None)
-    finish_tick(mut st, 910i64, u256_of(910u64), opts)
-    let next = Map.new<i64, pkg_types.BlockDigest>()
-    next.insert(905i64, mk_digest(905u64, 1u64))
-    let inv = reconcile_window(mut st, next, 900i64, 911i64)
-    assert(inv is .Some(_))
-    assert(st.cursor_block == 904i64)
-}
-
-test "failover discards pending provider finality and requests a fresh reading" {
-    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .None }, block_stream_defaults(), 0i64)?
-    assert(record_pending_finalized(mut st, mk_head(101i64, 101u64, 1_000i64), 1_000i64))
-    on_endpoint_switched(mut st)
-    assert(st.pending_finalized is .None)
-    assert(st.last_finalized_refresh_ms == 0i64)
-}
-
-test "restart checks filter counts in one direction, including multi-match logs" {
-    let digests = Map.new<i64, pkg_types.BlockDigest>()
-    digests.insert(99i64, mk_digest(99u64, 2u64))
-    let stored = Map.new<i64, pkg_types.BlockDigest>()
-    stored.insert(99i64, mk_digest(99u64, 1u64))
-    assert(first_unstored_block(digests, stored, 90i64, 100i64) == .Some(99i64))
-    stored.insert(99i64, mk_digest(99u64, 3u64))
-    assert(first_unstored_block(digests, stored, 90i64, 100i64) is .None)
-}
-
-test "empty landing retains a hash only while the original cursor still verifies" {
-    let prev = pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(u256_of(100u64)) }
-    let st = init_stream_state(prev, block_stream_defaults(), 0i64)?
-    let _ = rollback_to(mut st, 99i64)
-    let target = mk_head(98i64, 98u64, 1_000i64)
-    let stale = try {
-        let _ = anchor_empty_landing(mut st, prev, .Some(target.clone_val()), .Some(mk_head(100i64, 999u64, 2_000i64)))?
-        false
-    } catch { e => e is .StaleSnapshot(_) }
-    assert(stale)
-    assert(st.cursor_hash is .None)
-    let anchored = anchor_empty_landing(mut st, prev, .Some(target), .Some(mk_head(100i64, 100u64, 2_000i64)))?
-    assert(anchored.unique_key == .Some(u256_of(98u64)))
-    assert(st.cursor_hash == anchored.unique_key)
-}
-
-test "finality requires a matching cursor after the candidate even on a quiet fork" {
-    let opts = block_stream_defaults()
-    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 105i64, unique_key: .Some(u256_of(105u64)) }, opts, 0i64)?
-    let candidate = mk_head(103i64, 203u64, 2_000i64)
-    assert(record_pending_finalized(mut st, candidate, 3_000i64))
-    accept_pending_finalized(mut st, .Some(candidate.clone_val()), .None)?
+test "rolling back moves the cursor and drops hints and finality above it" {
+    let st = init_stream_state(cursor_at(1000i64), block_stream_defaults(), 0i64)?
+    st.finalized = .Some(cursor_at(900i64))
+    record_range_failure_cap(mut st, 1010i64)
+    rollback_to(mut st, cursor_at(950i64))
+    assert(st.cursor_block == 950i64 && st.cursor_hash == .Some(u256_of(950u64)))
+    assert(st.range_cap is .None)
+    assert(st.finalized == .Some(cursor_at(900i64)))
+    rollback_to(mut st, cursor_at(899i64))
     assert(st.finalized is .None)
-    accept_pending_finalized(mut st, .Some(candidate.clone_val()), .Some(mk_head(104i64, 105u64, 3_000i64)))?
-    assert(st.finalized is .None)
-    let replacement = mk_head(105i64, 205u64, 3_000i64)
-    accept_pending_finalized(mut st, .Some(candidate.clone_val()), .Some(replacement.clone_val()))?
-    assert(st.finalized is .None)
-    assert(st.pending_finalized is .Some(_))
-    assert(finalize_if_due(mut st) is .None)
-    let _ = rollback_to(mut st, 101i64)
-    finish_tick(mut st, 105i64, replacement.hash, opts)
-    accept_pending_finalized(mut st, .Some(candidate.clone_val()), .Some(replacement))?
-    assert(finalize_if_due(mut st) == .Some(pkg_types.IndexerCursor { order_key: 103i64, unique_key: .Some(candidate.hash) }))
 }
 
-test "finality at the cursor must match the committed hash" {
+test "finality is read once per interval and only for a verified cursor" {
     let opts = block_stream_defaults()
-    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 103i64, unique_key: .Some(u256_of(103u64)) }, opts, 0i64)?
-    let candidate = mk_head(103i64, 203u64, 2_000i64)
-    assert(record_pending_finalized(mut st, candidate, 3_000i64))
-    accept_pending_finalized(mut st, .Some(candidate), .None)?
+    let st = init_stream_state(cursor_at(100i64), opts, 0i64)?
+    assert(finality_refresh_due(mut st, opts, 1_000_000i64))
+    assert(!finality_refresh_due(mut st, opts, 1_299_999i64))
+    assert(finality_refresh_due(mut st, opts, 1_300_000i64))
+    let unhashed = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .None }, opts, 0i64)?
+    assert(!finality_refresh_due(mut unhashed, opts, 1_000_000i64))
+}
+
+test "finality from another fork is not adopted" {
+    // The tag names 103 on fork B while the cursor sits at 105 on fork A
+    let st = init_stream_state(cursor_at(105i64), block_stream_defaults(), 0i64)?
+    let seen = mk_head(103i64, 203u64, 2_000i64)
+    let on_a = mk_head(105i64, 105u64, 3_000i64)
+    let on_b = mk_head(105i64, 205u64, 3_000i64)
+    // Still reading fork A: the numbered block disagrees with the tag
+    assert(accept_finalized(mut st, seen, .Some(mk_head(103i64, 103u64, 2_000i64)), .Some(on_a.clone_val())) is .None)
+    // Moved to fork B: the cursor no longer verifies
+    assert(accept_finalized(mut st, seen, .Some(seen.clone_val()), .Some(on_b.clone_val())) is .None)
+    assert(accept_finalized(mut st, seen, .Some(seen.clone_val()), .None) is .None)
+    assert(accept_finalized(mut st, seen, .None, .Some(on_a)) is .None)
     assert(st.finalized is .None)
-    assert(st.pending_finalized is .Some(_))
+
+    rollback_to(mut st, cursor_at(100i64))
+    finish_tick(mut st, on_b)
+    let expected: Option<pkg_types.IndexerCursor> = .Some(pkg_types.IndexerCursor { order_key: 103i64, unique_key: .Some(seen.hash) })
+    assert(accept_finalized(mut st, seen, .Some(seen.clone_val()), .Some(on_b.clone_val())) == expected)
+    assert(st.finalized == expected)
+    // Not news the second time, and never backwards
+    assert(accept_finalized(mut st, seen, .Some(seen.clone_val()), .Some(on_b.clone_val())) is .None)
+    let older = mk_head(90i64, 90u64, 1_000i64)
+    assert(accept_finalized(mut st, older, .Some(older.clone_val()), .Some(on_b)) is .None)
+}
+
+test "a chain final at its head finalizes the cursor itself" {
+    let st = init_stream_state(cursor_at(105i64), block_stream_defaults(), 0i64)?
+    let ahead = mk_head(107i64, 107u64, 2_000i64)
+    assert(accept_finalized(mut st, ahead, .None, .Some(mk_head(105i64, 105u64, 1_000i64))) == .Some(cursor_at(105i64)))
 }

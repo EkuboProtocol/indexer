@@ -795,24 +795,16 @@ export class DAO {
     from: number,
     to: number,
   ): Promise<Map<number, string>> {
-    return (await this.loadStoredBlockDigests(from, to)).hashes;
-  }
-
-  public async loadStoredBlockDigests(from: number, to: number) {
-    const rows = await this.sql<
-      { block_number: string; block_hash: string; num_events: number }[]
-    >`
-      SELECT block_number, block_hash, num_events FROM blocks
+    const rows = await this.sql<{ block_number: string; block_hash: string }[]>`
+      SELECT block_number, block_hash FROM blocks
       WHERE chain_id = ${this.chainId} AND block_number BETWEEN ${from} AND ${to};
     `;
-    const hashes = new Map<number, string>();
-    const counts = new Map<number, number>();
-    for (const row of rows) {
-      const number = Number(row.block_number);
-      hashes.set(number, `0x${BigInt(row.block_hash).toString(16)}`);
-      counts.set(number, row.num_events);
-    }
-    return { hashes, counts };
+    return new Map(
+      rows.map((row) => [
+        Number(row.block_number),
+        `0x${BigInt(row.block_hash).toString(16)}`,
+      ]),
+    );
   }
 
   public async loadFinalizedCursor(): Promise<IndexerCursor | null> {

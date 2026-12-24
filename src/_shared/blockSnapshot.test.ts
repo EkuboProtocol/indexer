@@ -11,6 +11,7 @@ const header = (
 ): ChainHead => ({
   number,
   hash: hash as `0x${string}`,
+  parentHash: `0x${(number - 1).toString(16)}`,
   timestamp: new Date(1000),
   baseFeePerGas: 1n,
 });
@@ -22,7 +23,7 @@ const adapter = (
   fetchBlock: async (n) => header(n),
   fetchFinalized: async () => null,
   readRange: async () => [],
-  completeFresh: async () => {},
+  completeBlocks: async () => {},
   ...over,
 });
 const plan = { from: 91, to: 100, head: header(100) };
@@ -53,7 +54,7 @@ it("resolves missing backfill tails before reading or emitting a range", async (
   expect(reads).toBe(0);
 });
 
-it("detects a cursor reorg between startup verification and window seeding", async () => {
+it("detects that the cursor was replaced", async () => {
   const result = await readSnapshot(adapter(), plan, {
     number: 90,
     hash: "0xaaa",
@@ -75,7 +76,7 @@ it("rejects head events from a different fork before completing them", async () 
         logs: ["event"],
       },
     ],
-    completeFresh: async () => {
+    completeBlocks: async () => {
       completions++;
     },
   });
@@ -94,7 +95,7 @@ it("rejects an incorrect numbered header", async () => {
   ).rejects.toThrow(/valid block 100/);
 });
 
-it("finds common persisted history beyond the polling window", async () => {
+it("finds common stored history however deep it is", async () => {
   const requested: number[] = [];
   const stored = [900, 600, 20].map((n): IndexerCursor => ({
     orderKey: BigInt(n),
@@ -146,7 +147,7 @@ it("rejects malformed successful HTTP responses and mismatched JSON-RPC IDs", ()
   });
 });
 
-it("lands on the finalized block when nothing is stored above the verified block", async () => {
+it("lands on the finalized block when nothing is stored above it", async () => {
   const requested: number[] = [];
   const rpc = adapter({
     fetchBlock: async (n) => {
@@ -160,7 +161,7 @@ it("lands on the finalized block when nothing is stored above the verified block
     orderKey: 960n,
     uniqueKey: "0x3c0",
   });
-  expect(requested).toEqual([20, 960]);
+  expect(requested).toEqual([960]);
 });
 
 it("keeps the stored rollback point when the finalized block is unusable", async () => {
@@ -178,26 +179,34 @@ it("keeps the stored rollback point when the finalized block is unusable", async
   );
 });
 
-it("does not skip orphaned stored rows by landing on the finalized block", async () => {
-  const stored = [900, 20].map((n): IndexerCursor => ({
-    orderKey: BigInt(n),
-    uniqueKey: `0x${n.toString(16)}`,
-  }));
-  const rpc = adapter({
-    fetchBlock: async (n) => header(n, n > 20 ? "0xaaa" : "0x14"),
-  });
+it("prefers a canonical stored block above the finalized one", async () => {
+  const stored: IndexerCursor = { orderKey: 980n, uniqueKey: "0x3d4" };
   expect(
-    await commonStoredCursor(
-      rpc,
-      1000,
-      async (before) => stored.find((c) => c.orderKey < BigInt(before)) ?? null,
-      header(960, "0xaaa"),
-    ),
-  ).toEqual(stored[1]!);
+    await commonStoredCursor(adapter(), 1000, async () => stored, header(960)),
+  ).toEqual(stored);
 });
 
 it("preserves an explicit initial indexing boundary when no stored events exist", async () => {
   expect(
     await commonStoredCursor(adapter(), 1000, async () => ({ orderKey: 500n })),
   ).toEqual({ orderKey: 500n, uniqueKey: "0x1f4" });
+});
+
+it("takes a one-block range's cursor check from the head's parent", async () => {
+  const requested: number[] = [];
+  const rpc = adapter({
+    fetchBlock: async (n) => {
+      requested.push(n);
+      return header(n);
+    },
+  });
+  const read = (hash: string) =>
+    readSnapshot(
+      rpc,
+      { from: 100, to: 100, head: header(100) },
+      { number: 99, hash },
+    );
+  expect((await read("0x63")).cursorChanged).toBe(false);
+  expect((await read("0xaaa")).cursorChanged).toBe(true);
+  expect(requested).toEqual([100, 100]);
 });

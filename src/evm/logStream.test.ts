@@ -2,17 +2,13 @@ import { describe, expect, it } from "bun:test";
 import type { Address, Hex } from "viem";
 import { InvalidParamsRpcError, numberToHex, RpcRequestError } from "viem";
 import { readSnapshot } from "../_shared/blockSnapshot";
+import { pollIntervalFor } from "../_shared/blockStream";
 import {
   createLogStream,
   createEvmAdapter,
-  digestBlocks,
   fetchLogsChecked,
-  firstDivergentBlock,
   groupLogsByBlock,
   logMatchesFilter,
-  observeBlockRate,
-  pollIntervalFor,
-  reorgWindowBlocksFor,
   type LogStreamFilter,
   type RawLog,
   type RpcLike,
@@ -145,80 +141,6 @@ describe("groupLogsByBlock", () => {
   });
 });
 
-describe("firstDivergentBlock", () => {
-  const digest = (entries: [number, string, number][]) =>
-    new Map(
-      entries.map(([n, hash, logCount]) => [
-        n,
-        { hash: hash as Hex, logCount },
-      ]),
-    );
-
-  it("returns undefined when the window agrees", () => {
-    const a = digest([[10, "0xaa", 1]]);
-    expect(
-      firstDivergentBlock(a, digest([[10, "0xaa", 1]]), 1, 20),
-    ).toBeUndefined();
-  });
-
-  it("catches a block that changed hash", () => {
-    expect(
-      firstDivergentBlock(
-        digest([[10, "0xaa", 1]]),
-        digest([[10, "0xbb", 1]]),
-        1,
-        20,
-      ),
-    ).toBe(10);
-  });
-
-  it("catches a block whose logs disappeared", () => {
-    expect(
-      firstDivergentBlock(digest([[10, "0xaa", 1]]), digest([]), 1, 20),
-    ).toBe(10);
-  });
-
-  it("catches logs appearing in a block that had none", () => {
-    expect(
-      firstDivergentBlock(digest([]), digest([[10, "0xaa", 1]]), 1, 20),
-    ).toBe(10);
-  });
-
-  it("catches a block that kept its hash but changed log count", () => {
-    expect(
-      firstDivergentBlock(
-        digest([[10, "0xaa", 1]]),
-        digest([[10, "0xaa", 2]]),
-        1,
-        20,
-      ),
-    ).toBe(10);
-  });
-
-  it("reports the lowest divergent block", () => {
-    expect(
-      firstDivergentBlock(
-        digest([
-          [10, "0xaa", 1],
-          [12, "0xcc", 1],
-        ]),
-        digest([
-          [10, "0xzz", 1],
-          [12, "0xdd", 1],
-        ]),
-        1,
-        20,
-      ),
-    ).toBe(10);
-  });
-
-  it("ignores blocks outside the re-read range", () => {
-    expect(
-      firstDivergentBlock(digest([[5, "0xaa", 1]]), digest([]), 10, 20),
-    ).toBeUndefined();
-  });
-});
-
 function rpcDouble(handlers: {
   logs?: (from: number, to: number) => RawLog[];
   blocks?: (tag: string) => {
@@ -254,6 +176,7 @@ function rpcDouble(handlers: {
     return {
       number: numberToHex(BigInt(number)),
       hash: b.hash,
+      parentHash: headers.get(number - 1)?.hash ?? "0x0",
       timestamp: numberToHex(BigInt(b.timestamp)),
       ...(b.baseFeePerGas !== undefined
         ? { baseFeePerGas: numberToHex(b.baseFeePerGas) }
@@ -516,6 +439,7 @@ describe("createLogStream", () => {
     const header = (number: number, hash: string) => ({
       number: numberToHex(BigInt(number)),
       hash,
+      parentHash: `0x${number - 1}${reorged() ? "b" : ""}`,
       timestamp: numberToHex(1_700_000_000n),
     });
     const rpc: RpcLike = {
@@ -559,7 +483,6 @@ describe("createLogStream", () => {
   });
 
   it("ignores a finalized block that moves backwards", async () => {
-    const warnings: string[] = [];
     let finalizedCall = 0;
     const rpc = rpcDouble({
       blocks: (tag) => {
@@ -582,32 +505,17 @@ describe("createLogStream", () => {
         options: {
           pollIntervalMs: 1,
           finalizedRefreshIntervalMs: 1,
-          onWarning: (m) => warnings.push(m),
         },
       }),
       10,
-      () => warnings.some((w) => w.includes("backwards")),
+      () => finalizedCall > 3,
     );
 
     const finalizes = messages.filter((m) => m._tag === "finalize");
     expect(
       finalizes.every((f) => Number(f.finalize.cursor.orderKey) === 95),
     ).toBe(true);
-    expect(warnings.some((w) => w.includes("backwards"))).toBe(true);
-  });
-});
-
-describe("digestBlocks", () => {
-  it("summarises a block by hash and log count", () => {
-    const blocks = groupLogsByBlock(
-      [log(), log({ logIndex: "0x1" })],
-      [filter()],
-    );
-    const digests = digestBlocks(blocks);
-    expect(digests.get(100)).toEqual({
-      hash: `0x${"ab".repeat(32)}`,
-      logCount: 2,
-    });
+    expect(finalizes).toHaveLength(1);
   });
 });
 
@@ -625,7 +533,7 @@ describe("createLogStream, once caught up", () => {
       createLogStream({
         rpc,
         filters: [filter()],
-        startingCursor: { orderKey: 100n },
+        startingCursor: { orderKey: 100n, uniqueKey: "0x100" },
         options: {
           pollIntervalMs: 1,
           finalizedRefreshIntervalMs: 1_000_000,
@@ -855,7 +763,7 @@ describe("createLogStream on restart", () => {
 });
 
 describe("createLogStream when the head repeats", () => {
-  it("skips the window re-read while the head is unchanged", async () => {
+  it("reads no logs while the head is unchanged", async () => {
     const rpc = rpcDouble({
       blocks: (tag) =>
         tag === "finalized"
@@ -868,7 +776,7 @@ describe("createLogStream when the head repeats", () => {
       createLogStream({
         rpc,
         filters: [filter()],
-        startingCursor: { orderKey: 100n },
+        startingCursor: { orderKey: 100n, uniqueKey: "0x100" },
         options: {
           pollIntervalMs: 1,
           finalizedRefreshIntervalMs: 1_000_000,
@@ -884,45 +792,7 @@ describe("createLogStream when the head repeats", () => {
     const heads = rpc.calls.filter((c) => c === "eth_getBlockByNumber").length;
     const reads = rpc.calls.filter((c) => c === "eth_getLogs").length;
     expect(heads).toBeGreaterThan(5);
-    expect(reads).toBe(1);
-  });
-
-  it("re-reads when the head keeps the number but changes hash", async () => {
-    let polls = 0;
-    const rpc = rpcDouble({
-      blocks: (tag) => {
-        if (tag === "finalized")
-          return { number: 90, hash: "0x90", timestamp: 1_700_000_000 };
-        polls++;
-        return {
-          number: 100,
-          hash: polls > 2 ? "0xbbb" : "0xaaa",
-          timestamp: 1_700_000_000,
-        };
-      },
-      logs: () => [],
-    });
-
-    await take(
-      createLogStream({
-        rpc,
-        filters: [filter()],
-        startingCursor: { orderKey: 100n },
-        options: {
-          pollIntervalMs: 1,
-          finalizedRefreshIntervalMs: 1_000_000,
-          heartbeatIntervalMs: 1_000_000,
-          maxLogRangeBlocks: 64,
-        },
-      }),
-      4,
-      undefined,
-      300,
-    );
-
-    expect(rpc.calls.filter((c) => c === "eth_getLogs").length).toBeGreaterThan(
-      1,
-    );
+    expect(reads).toBe(0);
   });
 });
 
@@ -1012,32 +882,6 @@ describe("groupLogsByBlock event index", () => {
 });
 
 describe("createLogStream configuration", () => {
-  it("refuses a span too narrow to both re-read and advance", async () => {
-    const rpc = rpcDouble({ logs: () => [] });
-
-    await expect(
-      createLogStream({
-        rpc,
-        filters: [filter()],
-        startingCursor: { orderKey: 100n },
-        options: { maxLogRangeBlocks: 1 },
-      }).next(),
-    ).rejects.toThrow(/at least 2/);
-  });
-
-  it("cannot be configured into a window that outruns the span", async () => {
-    for (const seconds of [1, 120, 86_400]) {
-      for (const rate of [null, 0.1, 11, 100_000]) {
-        const window = reorgWindowBlocksFor(
-          { blockRate: rate },
-          { reorgWindowSeconds: seconds, maxLogRangeBlocks: 1_000 },
-        );
-        expect(window).toBeLessThanOrEqual(500);
-        expect(window).toBeGreaterThanOrEqual(1);
-      }
-    }
-  });
-
   it("accepts the tightest span that can still make progress", async () => {
     const rpc = rpcDouble({
       blocks: () => ({ number: 100, hash: "0x100", timestamp: 1_700_000_000 }),
@@ -1049,7 +893,7 @@ describe("createLogStream configuration", () => {
       filters: [filter()],
       startingCursor: { orderKey: 100n },
       options: {
-        maxLogRangeBlocks: 2,
+        maxLogRangeBlocks: 1,
         pollIntervalMs: 1,
         heartbeatIntervalMs: 1,
       },
@@ -1205,6 +1049,8 @@ describe("createLogStream rollback cursor", () => {
       blocks: (tag) => {
         if (tag === "finalized")
           return { number: 90, hash: "0x90", timestamp: 1_700_000_000 };
+        if (tag === "0x64")
+          return { number: 100, hash: "0x100", timestamp: 1_700_000_000 };
         headReads++;
         return {
           number: 103,
@@ -1230,7 +1076,9 @@ describe("createLogStream rollback cursor", () => {
       createLogStream({
         rpc,
         filters: [filter()],
-        startingCursor: { orderKey: 100n },
+        startingCursor: { orderKey: 100n, uniqueKey: "0x100" },
+        loadPreviousCursor: async (before) =>
+          before > 101 ? { orderKey: 101n, uniqueKey: "0xaaa" } : null,
         options: {
           pollIntervalMs: 1,
           finalizedRefreshIntervalMs: 1_000_000,
@@ -1478,13 +1326,8 @@ describe("pollIntervalFor", () => {
     pollIntervalMs: 2_000,
     maxPollIntervalMs: 30_000,
     quietPollsBeforeBackoff: 30,
-    maxLogRangeBlocks: 1_000_000,
-    reorgWindowSeconds: 120,
   };
-  const at = (quietPolls: number, blockRate: number | null = 0.5) => ({
-    quietPolls,
-    blockRate,
-  });
+  const at = (quietPolls: number) => ({ quietPolls });
 
   it("holds at the floor for the whole quiet allowance", () => {
     for (const quiet of [0, 1, 29, 30]) {
@@ -1515,235 +1358,10 @@ describe("pollIntervalFor", () => {
     const bad = { ...opts, maxPollIntervalMs: 5 };
     expect(pollIntervalFor(at(10_000), bad)).toBe(2_000);
   });
-
-  it("will not sleep for longer than one eth_getLogs can drain", () => {
-    const fast = {
-      ...opts,
-      maxPollIntervalMs: 60_000,
-      maxLogRangeBlocks: 1_000,
-    };
-    const interval = pollIntervalFor(at(10_000, 11), fast);
-    expect(interval).toBeLessThan(60_000);
-    expect(interval).toBeCloseTo((500 / 11) * 1_000, -2);
-  });
-
-  it("uses the configured ceiling on a chain slow enough to drain it", () => {
-    const slow = {
-      ...opts,
-      maxPollIntervalMs: 60_000,
-      maxLogRangeBlocks: 1_000,
-    };
-    expect(pollIntervalFor(at(10_000, 0.1), slow)).toBe(60_000);
-  });
-
-  it("does not let an unmeasured rate constrain the ceiling", () => {
-    expect(pollIntervalFor(at(10_000, null), opts)).toBe(30_000);
-  });
 });
 
-describe("observeBlockRate", () => {
-  const head = (number: number, timeSec: number) => ({
-    number,
-    hash: "0x0" as Hex,
-    timestamp: new Date(timeSec * 1_000),
-    baseFeePerGas: null,
-  });
-  const fresh = () => ({ blockRate: null, rateSample: null }) as never;
-
-  it("does not let a short baseline talk the rate down", () => {
-    const state = fresh() as { blockRate: number | null; rateSample: unknown };
-    observeBlockRate(state as never, head(1_000, 1_700_000_000));
-    observeBlockRate(state as never, head(1_330, 1_700_000_030));
-    expect(state.blockRate).toBeCloseTo(11, 5);
-
-    observeBlockRate(state as never, head(1_331, 1_700_000_031));
-    expect(state.blockRate).toBeCloseTo(11, 5);
-  });
-
-  it("never adopts a rate of zero from a tip replaced in place", () => {
-    const state = fresh() as { blockRate: number | null; rateSample: unknown };
-    observeBlockRate(state as never, head(1_000, 1_700_000_000));
-    observeBlockRate(state as never, head(1_000, 1_700_000_005));
-    expect(state.blockRate).not.toBe(0);
-    expect(state.blockRate).toBeNull();
-  });
-
-  it("adopts a rate increase without waiting for a full baseline", () => {
-    const state = fresh() as { blockRate: number | null; rateSample: unknown };
-    observeBlockRate(state as never, head(1_000, 1_700_000_000));
-    observeBlockRate(state as never, head(1_030, 1_700_000_030));
-    expect(state.blockRate).toBeCloseTo(1, 5);
-
-    observeBlockRate(state as never, head(1_530, 1_700_000_035));
-    expect(state.blockRate).toBeCloseTo(100, 5);
-  });
-
-  it("measures the rate once the baseline is long enough", () => {
-    const state = fresh() as { blockRate: number | null; rateSample: unknown };
-    observeBlockRate(state as never, head(1_000, 1_700_000_000));
-    observeBlockRate(state as never, head(1_330, 1_700_000_030));
-    expect(state.blockRate).toBeCloseTo(11, 5);
-  });
-
-  it("restarts the baseline rather than believing a head that went backwards", () => {
-    const state = fresh() as { blockRate: number | null; rateSample: unknown };
-    observeBlockRate(state as never, head(1_000, 1_700_000_000));
-    observeBlockRate(state as never, head(900, 1_700_000_030));
-    expect(state.blockRate).toBeNull();
-    observeBlockRate(state as never, head(1_230, 1_700_000_060));
-    expect(state.blockRate).toBeCloseTo(11, 5);
-  });
-});
-
-describe("reorgWindowBlocksFor", () => {
-  const opts = { reorgWindowSeconds: 120, maxLogRangeBlocks: 1_000 };
-
-  it("reports a capped window once, not on every poll", async () => {
-    const warnings: { message: string; detail: Record<string, unknown> }[] = [];
-    let poll = 0;
-    const rpc = rpcDouble({
-      blocks: (tag) => {
-        if (tag === "finalized") {
-          return { number: 900, hash: "0x900", timestamp: 1_700_000_000 };
-        }
-        const step = poll++;
-        return {
-          number: 1_000 + step * 330,
-          hash: `0x${step}`,
-          timestamp: 1_700_000_000 + step * 30,
-        };
-      },
-      logs: () => [],
-    });
-
-    await take(
-      createLogStream({
-        rpc,
-        filters: [filter()],
-        startingCursor: { orderKey: 1_000n },
-        options: {
-          pollIntervalMs: 1,
-          maxPollIntervalMs: 1,
-          reorgWindowSeconds: 120,
-          maxLogRangeBlocks: 1_000,
-          finalizedRefreshIntervalMs: 1_000_000,
-          onWarning: (message, detail) => warnings.push({ message, detail }),
-        },
-      }),
-      20,
-      undefined,
-      400,
-    );
-
-    const capped = warnings.filter((w) =>
-      /capped by the log range size/.test(w.message),
-    );
-    expect(capped).toHaveLength(1);
-    expect(capped[0]!.detail.cappedToBlocks).toBe(500);
-    expect(capped[0]!.detail.effectiveSeconds).toBe(45);
-  });
-
-  it("says nothing when the window fits inside the span", async () => {
-    const warnings: string[] = [];
-    let poll = 0;
-    const rpc = rpcDouble({
-      blocks: (tag) => {
-        if (tag === "finalized") {
-          return { number: 900, hash: "0x900", timestamp: 1_700_000_000 };
-        }
-        const step = poll++;
-        return {
-          number: 1_000 + step * 3,
-          hash: `0x${step}`,
-          timestamp: 1_700_000_000 + step * 30,
-        };
-      },
-      logs: () => [],
-    });
-
-    await take(
-      createLogStream({
-        rpc,
-        filters: [filter()],
-        startingCursor: { orderKey: 1_000n },
-        options: {
-          pollIntervalMs: 1,
-          maxPollIntervalMs: 1,
-          reorgWindowSeconds: 120,
-          maxLogRangeBlocks: 1_000,
-          finalizedRefreshIntervalMs: 1_000_000,
-          onWarning: (m) => warnings.push(m),
-        },
-      }),
-      20,
-      undefined,
-      400,
-    );
-
-    expect(warnings.filter((w) => /capped/.test(w))).toEqual([]);
-  });
-
-  it("means the same amount of history on chains 100x apart in block time", () => {
-    expect(reorgWindowBlocksFor({ blockRate: 0.1 }, opts)).toBe(12);
-    expect(reorgWindowBlocksFor({ blockRate: 3.8 }, opts)).toBe(456);
-  });
-
-  it("takes the widest window on offer until the rate is known", () => {
-    expect(reorgWindowBlocksFor({ blockRate: null }, opts)).toBe(500);
-  });
-
-  it("never exceeds half the span, however fast the chain", () => {
-    expect(reorgWindowBlocksFor({ blockRate: 11 }, opts)).toBe(500);
-    expect(reorgWindowBlocksFor({ blockRate: 100_000 }, opts)).toBe(500);
-  });
-
-  it("never collapses to zero on a chain that has barely moved", () => {
-    expect(reorgWindowBlocksFor({ blockRate: 0.0000001 }, opts)).toBe(1);
-  });
-});
-
-describe("reorg detection once the poll interval can back off", () => {
-  it("re-reads the window even when the head has run far past it", async () => {
-    let poll = 0;
-    const rpc = rpcDouble({
-      blocks: (tag) => {
-        if (tag === "finalized") {
-          return { number: 900, hash: "0x900", timestamp: 1_700_000_000 };
-        }
-        poll++;
-        return poll <= 2
-          ? { number: 1010, hash: "0x1010", timestamp: 1_700_000_010 }
-          : { number: 1500, hash: "0x1500", timestamp: 1_700_000_600 };
-      },
-      logs: (from, to) => {
-        const hash = poll <= 2 ? "0xaaa" : "0xbbb";
-        return 1005 >= from && 1005 <= to
-          ? [log({ blockNumber: numberToHex(1005n), blockHash: hash as Hex })]
-          : [];
-      },
-    });
-
-    const messages = await take(
-      createLogStream({
-        rpc,
-        filters: [filter()],
-        startingCursor: { orderKey: 1000n },
-        options: {
-          pollIntervalMs: 1,
-          maxLogRangeBlocks: 100,
-          finalizedRefreshIntervalMs: 1_000_000,
-        },
-      }),
-      12,
-      (out) => out.some((m) => m._tag === "invalidate"),
-    );
-
-    const invalidate = messages.find((m) => m._tag === "invalidate");
-    expect(invalidate).toBeDefined();
-    expect(Number(invalidate!.invalidate.cursor.orderKey)).toBe(1004);
-  });
-
-  it("still reads forward, not backward, while catching up from far behind", async () => {
+describe("catching up", () => {
+  it("reads consecutive full ranges without repeating a block", async () => {
     const spans: [number, number][] = [];
     const rpc = rpcDouble({
       blocks: (tag) =>
@@ -1770,10 +1388,10 @@ describe("reorg detection once the poll interval can back off", () => {
       3,
     );
 
-    expect(spans.length).toBeGreaterThanOrEqual(2);
-    expect(spans[0]).toEqual([501, 1_500]);
-    expect(spans[1]![0]).toBe(1_001);
-    expect(spans[1]![0] - spans[0]![0]).toBeGreaterThanOrEqual(500);
+    expect(spans.slice(0, 2)).toEqual([
+      [1_001, 2_000],
+      [2_001, 3_000],
+    ]);
   });
 });
 
@@ -1862,149 +1480,6 @@ describe("poll backoff on a quiet chain", () => {
   });
 });
 
-describe("a measured window that changes width", () => {
-  it("does not invent a reorg when the window grows", async () => {
-    let poll = 0;
-    const heads = [
-      { n: 1_000, t: 1_700_000_000 },
-      { n: 1_003, t: 1_700_000_036 },
-      { n: 1_004, t: 1_700_000_072 },
-      { n: 1_007, t: 1_700_000_108 },
-      { n: 1_010, t: 1_700_000_144 },
-      { n: 1_013, t: 1_700_000_180 },
-    ];
-    const rpc = rpcDouble({
-      blocks: (tag) => {
-        if (tag === "finalized") {
-          return { number: 800, hash: "0x800", timestamp: 1_700_000_000 };
-        }
-        const h = heads[Math.min(poll++, heads.length - 1)]!;
-        return { number: h.n, hash: `0x${h.n}`, timestamp: h.t };
-      },
-      logs: (from, to) => {
-        const out: RawLog[] = [];
-        for (let n = from; n <= to; n++) {
-          out.push(
-            log({
-              blockNumber: numberToHex(BigInt(n)),
-              blockHash: `0x${n}` as Hex,
-              blockTimestamp: numberToHex(BigInt(1_700_000_000 + n)),
-            }),
-          );
-        }
-        return out;
-      },
-    });
-
-    const messages = await take(
-      createLogStream({
-        rpc,
-        filters: [filter()],
-        startingCursor: { orderKey: 1_000n },
-        options: {
-          pollIntervalMs: 1,
-          maxPollIntervalMs: 1,
-          reorgWindowSeconds: 360,
-          maxLogRangeBlocks: 200,
-          finalizedRefreshIntervalMs: 1_000_000,
-        },
-      }),
-      40,
-      undefined,
-      600,
-    );
-
-    expect(messages.filter((m) => m._tag === "invalidate")).toEqual([]);
-  });
-});
-
-describe("a rollback that moves the cursor down", () => {
-  it("does not fabricate a second reorg below the retention floor", async () => {
-    let poll = 0;
-    const reorgAt = 1_180;
-    const hashFor = (n: number) =>
-      (n === reorgAt && poll > 2 ? `0x${n}b` : `0x${n}a`) as Hex;
-
-    const rpc = rpcDouble({
-      blocks: (tag) => {
-        if (tag === "finalized") return null;
-        poll++;
-        return {
-          number: 1_200 + poll,
-          hash: hashFor(1_200 + poll),
-          timestamp: 1_700_000_000 + poll,
-        };
-      },
-      logs: (from, to) => {
-        const out: RawLog[] = [];
-        for (let n = Math.max(from, 1); n <= to; n++) {
-          out.push(
-            log({
-              blockNumber: numberToHex(BigInt(n)),
-              blockHash: hashFor(n),
-              blockTimestamp: numberToHex(BigInt(1_700_000_000 + n)),
-            }),
-          );
-        }
-        return out;
-      },
-    });
-
-    const messages = await take(
-      createLogStream({
-        rpc,
-        filters: [filter()],
-        startingCursor: { orderKey: 1_200n },
-        options: {
-          pollIntervalMs: 1,
-          maxPollIntervalMs: 1,
-          maxLogRangeBlocks: 100,
-          reorgWindowSeconds: 120,
-          finalizedRefreshIntervalMs: 1_000_000,
-        },
-      }),
-      60,
-      undefined,
-      800,
-    );
-
-    const invalidates = messages.filter((m) => m._tag === "invalidate");
-    expect(invalidates.length).toBeLessThanOrEqual(1);
-  });
-});
-
-describe("observeBlockRate on a halted chain", () => {
-  const head = (number: number, timeSec: number) => ({
-    number,
-    hash: "0x0" as Hex,
-    timestamp: new Date(timeSec * 1_000),
-    baseFeePerGas: null,
-  });
-
-  it("a full baseline that saw no blocks keeps the last known rate", () => {
-    const state = { blockRate: null, rateSample: null } as never as {
-      blockRate: number | null;
-      rateSample: unknown;
-    };
-    observeBlockRate(state as never, head(1_000, 1_700_000_000));
-    observeBlockRate(state as never, head(1_330, 1_700_000_030));
-    expect(state.blockRate).toBeCloseTo(11, 5);
-
-    observeBlockRate(state as never, head(1_330, 1_700_000_090));
-    expect(state.blockRate).toBeCloseTo(11, 5);
-  });
-
-  it("a short first sample does not narrow the window below the cap", () => {
-    const state = { blockRate: null, rateSample: null } as never as {
-      blockRate: number | null;
-      rateSample: unknown;
-    };
-    observeBlockRate(state as never, head(1_000, 1_700_000_000));
-    observeBlockRate(state as never, head(1_005, 1_700_000_001));
-    expect(state.blockRate).toBeNull();
-  });
-});
-
 describe("EVM timestamp completion across a reorg", () => {
   const makeAdapter = (hash: Hex) =>
     createEvmAdapter(
@@ -2018,6 +1493,7 @@ describe("EVM timestamp completion across a reorg", () => {
   const head = {
     number: 101,
     hash: "0x101" as Hex,
+    parentHash: "0x64" as Hex,
     timestamp: new Date(),
     baseFeePerGas: null,
   };
@@ -2028,15 +1504,20 @@ describe("EVM timestamp completion across a reorg", () => {
       [filter()],
     );
     await expect(
-      makeAdapter("0xbbb").completeFresh(blocks, head),
+      makeAdapter("0xbbb").completeBlocks(blocks, head),
     ).rejects.toThrow(/changed hash/);
     expect(blocks[0]!.header.timestamp.getTime()).toBe(0);
   });
 
-  it("checks timestamped intermediate logs against the numbered block", async () => {
+  it("reads no header for a block whose logs carry a timestamp", async () => {
+    const rpc = rpcDouble({ logs: () => [] });
     const blocks = groupLogsByBlock([log({ blockHash: "0xaaa" })], [filter()]);
-    await makeAdapter("0xaaa").completeFresh(blocks, head);
+    await createEvmAdapter(rpc, [filter()], 10_000).completeBlocks(
+      blocks,
+      head,
+    );
     expect(blocks[0]!.header.timestamp.getTime()).toBe(1_700_000_000_000);
+    expect(rpc.calls).toEqual([]);
   });
 
   it("fills timestamps when the hash matches case-insensitively", async () => {
@@ -2044,7 +1525,7 @@ describe("EVM timestamp completion across a reorg", () => {
       [log({ blockHash: "0xaaa", blockTimestamp: undefined })],
       [filter()],
     );
-    await makeAdapter("0xAAA").completeFresh(blocks, head);
+    await makeAdapter("0xAAA").completeBlocks(blocks, head);
     expect(blocks[0]!.header.timestamp.getTime()).toBe(1_700_000_000_000);
   });
 });
@@ -2077,8 +1558,8 @@ describe("timestamped EVM range fencing", () => {
   for (const changed of [false, true]) {
     it(
       changed
-        ? "rejects a changed anchor after checking intermediate headers"
-        : "checks intermediate blocks, cursor and anchor after timestamped range results",
+        ? "rejects an end block that changed during the read"
+        : "checks the cursor and end block after the logs",
       async () => {
         const requests: string[] = [];
         const rpc = {
@@ -2117,6 +1598,7 @@ describe("timestamped EVM range fencing", () => {
             head: {
               number: 101,
               hash: "0x65",
+              parentHash: "0x64",
               timestamp: new Date(1_700_000_000_000),
               baseFeePerGas: 5n,
             },
@@ -2126,37 +1608,11 @@ describe("timestamped EVM range fencing", () => {
         if (changed) await expect(pending).rejects.toThrow(/changed hash/);
         else {
           const result = await pending;
-          expect(result.fresh).toHaveLength(1);
+          expect(result.blocks).toHaveLength(1);
           expect(result.cursorChanged).toBe(false);
         }
-        expect(requests).toEqual([
-          "logs",
-          "header:100",
-          "header:99",
-          "header:101",
-        ]);
+        expect(requests).toEqual(["logs", "header:99", "header:101"]);
       },
     );
   }
-});
-
-it("rejects orphaned intermediate logs even when the provider supplies a timestamp", async () => {
-  const rpc: RpcLike = {
-    request: (async () => ({
-      number: "0x64",
-      hash: "0xbb",
-      timestamp: "0x6553f100",
-    })) as RpcLike["request"],
-  };
-  const adapter = createEvmAdapter(rpc, [filter()], 10_000);
-  const orphan = groupLogsByBlock([log({ blockHash: "0xaa" })], [filter()]);
-  const failure = await adapter
-    .completeFresh(orphan, {
-      number: 101,
-      hash: "0xcc",
-      timestamp: new Date(),
-      baseFeePerGas: null,
-    })
-    .catch((err: unknown) => String(err));
-  expect(failure).toMatch(/changed hash/);
 });

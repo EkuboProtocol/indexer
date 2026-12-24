@@ -930,7 +930,7 @@ pub fn capture_launchy_forward(
         fail pkg_types.IndexerError.StaleSnapshot("Launchy capture end changed")
     }
     let blocks = adapter.read_range(boundary.number + 1i64, through.number, .Some(t_head.hash_hex.clone()))?
-    adapter.complete_fresh(mut blocks, t_head.clone_val())?
+    adapter.complete_blocks(mut blocks, t_head.clone_val())?
     let filtered: Vec<pkg_types.StreamStarknetBlock> = []
     for i in 0u64..blocks.len() {
         let has_launchy = false

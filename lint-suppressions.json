@@ -39,7 +39,7 @@
       "count": 6
     },
     "typescript(no-unnecessary-type-assertion)": {
-      "count": 2
+      "count": 1
     }
   },
   "src/_shared/blockStream.test.ts": {
@@ -47,7 +47,7 @@
       "count": 3
     },
     "typescript(no-unnecessary-type-assertion)": {
-      "count": 6
+      "count": 5
     }
   },
   "src/_shared/dao.ts": {
@@ -87,10 +87,10 @@
   },
   "src/evm/logStream.test.ts": {
     "typescript(await-thenable)": {
-      "count": 9
+      "count": 8
     },
     "typescript(no-unnecessary-type-assertion)": {
-      "count": 31
+      "count": 24
     },
     "typescript(only-throw-error)": {
       "count": 1

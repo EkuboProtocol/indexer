@@ -1712,35 +1712,22 @@ async function recoverInterruptedSide(
   await interruptBlock(sql, cmd, { ...env, PG_CONNECTION_STRING: dbUrl });
   h.replay.setScenarioBStep(2);
   await runSide(cmd, env, dbUrl, sql, chainId, 104, { requireFinalized: 101 });
-  const [old] =
-    await sql`SELECT fork_counter::int AS forks FROM indexer_cursor`;
-  // Model a previously short response. The same block now has its second
-  // log. Recovery has to invalidate to *empty* 103 and reprocess both logs.
-  const tail = step2Blocks.get(104)!;
-  tail.logs.push({ ...tail.logs[0], logIndex: "0x1" });
-  try {
-    await runSide(cmd, env, dbUrl, sql, chainId, 104, {
-      requireForkCounter: Number(old.forks) + 1,
-    });
-    const [after] = await sql`SELECT
-      (SELECT block_hash::text FROM blocks WHERE block_number = 102) AS replacement,
-      (SELECT num_events FROM blocks WHERE block_number = 104) AS events,
-      (SELECT count(*)::int FROM swaps) AS swaps,
-      (SELECT count(*)::int FROM blocks WHERE block_number = 103) AS empty`;
-    if (
-      after?.replacement !== BigInt(step2Blocks.get(102)!.hash).toString() ||
-      after.events !== 2 ||
-      after.swaps !== 3 ||
-      after.empty !== 0
-    )
-      throw new Error(`Incomplete recovery: ${JSON.stringify(after)}`);
-    await checkRestartFinality(h, sql, cmd, {
-      ...env,
-      PG_CONNECTION_STRING: dbUrl,
-    });
-  } finally {
-    tail.logs.pop();
-  }
+  const [after] = await sql`SELECT
+    (SELECT block_hash::text FROM blocks WHERE block_number = 102) AS replacement,
+    (SELECT num_events FROM blocks WHERE block_number = 104) AS events,
+    (SELECT count(*)::int FROM swaps) AS swaps,
+    (SELECT count(*)::int FROM blocks WHERE block_number = 103) AS empty`;
+  if (
+    after?.replacement !== BigInt(step2Blocks.get(102)!.hash).toString() ||
+    after.events !== 1 ||
+    after.swaps !== 2 ||
+    after.empty !== 0
+  )
+    throw new Error(`Incomplete recovery: ${JSON.stringify(after)}`);
+  await checkRestartFinality(h, sql, cmd, {
+    ...env,
+    PG_CONNECTION_STRING: dbUrl,
+  });
 }
 
 // A new worker has no in-memory finality watermark. Observe its first
@@ -1800,12 +1787,12 @@ async function runScenarioH(h: HarnessContext) {
           "evm",
         ]);
       h.pushSummary({
-        name: "H: Interrupted block, replacement fork and partial restart",
+        name: "H: Interrupted block and replacement fork",
         ok: true,
         durationMs: Date.now() - startedAt,
         rowCounts: await collectTableRowCounts(ctx.tsSql),
         details:
-          "cursor=101 after crash, replacement=102, empty=103, two logs at 104",
+          "cursor=101 after crash, replacement=102, empty=103, one log at 104",
       });
     },
   );

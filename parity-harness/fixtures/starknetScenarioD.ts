@@ -149,6 +149,7 @@ export interface StarknetEmittedEvent {
 export interface StarknetBlockHeader {
   block_hash: Hex;
   block_number: number;
+  parent_hash: Hex;
   timestamp: number;
   l2_gas_price: { price_in_fri: Hex };
 }
@@ -276,18 +277,21 @@ export function buildStarknetScenarioDFixture(): StarknetFixture {
   blocks.set(lb.number - 1, {
     block_hash: "0x19172555",
     block_number: lb.number - 1,
+    parent_hash: "0x19172554",
     timestamp: lb.time - 30,
     l2_gas_price: { price_in_fri: "0x1000" },
   });
   blocks.set(lb.number, {
     block_hash: hash1,
     block_number: lb.number,
+    parent_hash: "0x19172555",
     timestamp: lb.time,
     l2_gas_price: { price_in_fri: "0x1000" },
   });
   blocks.set(lb.number + 1, {
     block_hash: hash2,
     block_number: lb.number + 1,
+    parent_hash: hash1,
     timestamp: lb.time + 30,
     l2_gas_price: { price_in_fri: "0x1200" },
   });
@@ -879,7 +883,6 @@ export function buildStarknetScenarioDFixture(): StarknetFixture {
     POLL_INTERVAL_MS: "100",
     MAX_POLL_INTERVAL_MS: "200",
     QUIET_POLLS_BEFORE_BACKOFF: "100",
-    REORG_WINDOW_SECONDS: "120",
     NO_BLOCKS_TIMEOUT_MS: "0",
     LOG_LEVEL: "error",
   };

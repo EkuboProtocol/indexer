@@ -57,7 +57,7 @@ export async function captureLaunchyForward(
     throw new Error("Launchy capture boundary changed");
   return {
     through: { ...through, time: head.timestamp.getTime() / 1000 },
-    blocks: snapshot.fresh.filter((block) =>
+    blocks: snapshot.blocks.filter((block) =>
       block.logs.some((event) =>
         event.filterIds.some((id) => id > coreFilters.length),
       ),

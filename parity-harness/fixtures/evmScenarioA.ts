@@ -1400,7 +1400,6 @@ export function buildScenarioAFixture(): ScenarioAFixture {
     POLL_INTERVAL_MS: "100",
     MAX_POLL_INTERVAL_MS: "200",
     QUIET_POLLS_BEFORE_BACKOFF: "100",
-    REORG_WINDOW_SECONDS: "120",
     NO_BLOCKS_TIMEOUT_MS: "0",
     LOG_LEVEL: "error",
   };

@@ -370,6 +370,7 @@ pub fn parse_block_response(body: str) -> Option<pkg_types.ChainHead> fails { pk
     }
     let num_hex: Option<str> = .None
     let hash_raw: Option<str> = .None
+    let parent_raw: Option<str> = .None
     let ts_hex: Option<str> = .None
     let base_fee_hex: Option<str> = .None
 
@@ -394,6 +395,13 @@ pub fn parse_block_response(body: str) -> Option<pkg_types.ChainHead> fails { pk
                     e => fail pkg_types.IndexerError.Rpc("Invalid block.hash: ${e}"),
                 }
                 hash_raw = .Some(move s)
+            }
+        } else if k == "parentHash" {
+            if !cur_is_null(f.value) {
+                let s = try { f.value.as_str()? } catch {
+                    e => fail pkg_types.IndexerError.Rpc("Invalid block.parentHash: ${e}"),
+                }
+                parent_raw = .Some(move s)
             }
         } else if k == "timestamp" {
             if !cur_is_null(f.value) {
@@ -424,12 +432,20 @@ pub fn parse_block_response(body: str) -> Option<pkg_types.ChainHead> fails { pk
         .Some(bf) => .Some(parse_u256_from_hex_strict(bf)?),
         .None => .None,
     }
+    let parent_hash: Option<uint.U256> = match parent_raw {
+        .Some(ph) => {
+            let (_hex, h) = canonical_block_hash_hex(ph)?
+            .Some(h)
+        }
+        .None => .None,
+    }
     .Some(pkg_types.ChainHead {
         number,
         hash_hex,
         hash,
         timestamp_ms: timestamp_sec * 1000i64,
         base_fee_per_gas,
+        parent_hash,
     })
 }
 

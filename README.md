@@ -187,12 +187,11 @@ outage does not become a restart loop either.
 
 With more than one EVM endpoint, `src/evm/stickyRpc.ts` sends every request to
 the current one, and changes it only at the top of a stream loop turn, before
-the finalized refresh and the plan. Plan, range read, reconciliation, stored-
-history recovery and the finality announcement therefore always share one
-endpoint. viem's `fallback()` is not used for this because it picks per request,
+the plan. Plan, range read, stored-history recovery and the finality check
+therefore always share one endpoint. viem's `fallback()` is not used for this because it picks per request,
 which could fence one provider's logs with another's head (the A -> B -> A case
 below). To the stream, a switch between turns is a changed view between turns,
-which the cursor check and the window diff already handle.
+which the cursor check already handles.
 
 - It leaves the current endpoint after a failed read, or when that endpoint's
   head is more than `RPC_STALE_HEAD_SECONDS` (default 120) behind the wall clock
@@ -229,19 +228,21 @@ reads (A -> B -> A) violates this assumption. A single URL alone cannot enforce
 this contract; do not put an uncoordinated multi-provider proxy behind it.
 Starknet requires the equivalent consistency for its paginated event reads.
 
-Each range is fenced by its ending block hash: read the ending header, fetch all
-logs/pages and fresh event headers, verify the previous cursor, then re-read the
-ending header. Nothing is emitted until those checks succeed. A missing or
-incorrect trailing header cannot advance the cursor. Events in the ending block
-must agree with its header. Starknet also pins the event query's `to_block` to
-that hash. Cursor verification and stored-history recovery remain necessary for
-real chain reorgs, including those that happen while the indexer is offline.
+Each block range is read once, starting right above the cursor. It is fenced by
+its ending block hash: read the ending header, fetch all logs or pages, verify the
+previous cursor, then re-read the ending header. Nothing is emitted until those
+checks succeed. A missing or incorrect trailing header cannot advance the cursor.
+Events in the ending block must agree with its header. Starknet also pins the
+event query's `to_block` to that hash.
 
-EVM verifies the header of every fresh event-bearing block, including blocks
-whose logs carry timestamps. This catches intermediate logs from an orphaned fork.
-The ending header is reused for its timestamp and base fee. Historical base fees
-are not stored in `blocks`; the head fee remains on `indexer_cursor` for quoting.
-Starknet still completes fresh event-bearing blocks from its block API.
+When the range is the single block after the cursor, the ending header's parent
+hash is the cursor check, so that lookup is skipped. Headers of intermediate event
+blocks are read only for a timestamp the logs did not carry; Starknet always needs
+them. Historical base fees are not stored in `blocks`; the head fee remains on
+`indexer_cursor` for quoting.
+
+A poll therefore costs one call when the head has not moved, three when it moved by
+one block and four otherwise, plus those timestamp lookups.
 
 These checks rely on the provider contract above. They detect observed branch
 changes and malformed results; they do not cryptographically prove event
@@ -269,42 +270,34 @@ bounds pages per range. Configure the range and cap for the provider in use.
 
 ### Reorgs, restart, and finality
 
-The stream re-reads an event window below the cursor and compares hashes and
-counts. It also verifies the saved cursor hash, which commits to the history below
-it. A deeper reorg therefore cannot be hidden merely by falling outside the
-polling window. Recovery uses a matching block in the window when possible;
-otherwise it walks persisted event-bearing blocks backwards until a canonical
-hash matches. Without a verified checkpoint it rebuilds from the configured initial indexing
-boundary (block zero if none is supplied), rather than guessing a rewind depth.
-An unavailable checkpoint stops recovery.
+Nothing at or below the cursor is read again. The cursor's hash commits to its
+whole ancestry, so finding it still canonical proves the stored prefix, and finding
+it replaced starts recovery. Recovery walks the stored event-bearing blocks and the
+last confirmed finalized block, highest first, until a hash matches the chain, then
+rolls back to that block and reads forward. Without a verified checkpoint it rebuilds
+from the configured initial indexing boundary (block zero if none is supplied),
+rather than guessing a rewind depth. An unavailable checkpoint stops recovery.
 
-Startup verifies the persisted cursor and waits for a head covering it before seeding the window. If its hash is
-missing, recovery replays from verified stored history. A second check during the
-range catches a reorg between startup verification and seeding. The seeded window
-is then checked against the `blocks` table: an event-bearing block at or below the
-cursor that is missing, has a different hash, or contains fewer filter matches than the new read is rolled back and
-re-indexed. Without that, a block skipped just before a restart -- a provider
-whose log index lagged its head for one read -- was adopted as already emitted and
-lost for good (EKU-272, Ethereum block 25739240). Adding a filter address and restarting
-therefore rolls back one window on the first read, because the chain now reports
-events the store never took. That is expected and bounded, not a fault. Rollback clears
-orphaned head/gas metadata and any finalized cursor above the rollback height.
+Startup makes the same check on the persisted cursor. A cursor stored without a hash
+is replaced by verified stored history. Rollback clears orphaned head/gas metadata
+and any finalized cursor above the rollback height.
 
-Newly reported finality remains pending until the previous window has been
-reconciled and the worker has indexed through the candidate. The worker checks
-the candidate's numbered header, then verifies the cursor hash again. This also
-applies on quiet polls. A replica that catches up to a replacement fork between
-reads must not advance finality over a cursor on the old fork. The candidate
-stays pending until the two hashes agree with one history. It cannot move the read
-floor first and hide a reorg that happened just before finalization. Current RPC
-finality is not used to bound recovery of previously stored, possibly orphaned
-events. EVM uses `finalized`; Starknet uses `l1_accepted`.
+Because a range is read once, an answer that is silently short is not repaired
+later: the provider contract above is what guarantees completeness. For the same
+reason, adding a filter address and restarting does not index its past events.
+Re-index the chain from the needed block instead.
+
+Finality is read every five minutes, only when the worker is caught up. EVM uses
+`finalized`; Starknet uses `l1_accepted`. The finalized block is re-read by number and
+then the cursor by hash, so a replica on another fork cannot finalize blocks this
+worker never indexed. If either differs, the reading is dropped and tried again next
+time. Finality only gives recovery a landing block and protects stored history from
+deletion; it does not affect which blocks are read.
 
 #### Rollback limits
 
 Every rollback deletes the stored blocks above its target, and the cascade deletes
-their events. Window rollbacks are bounded by the re-read window, but stored-history
-recovery is not: an RPC endpoint answering for the wrong chain, or with corrupt
+their events. Recovery has no depth limit of its own: an RPC endpoint answering for the wrong chain, or with corrupt
 hashes, fails every stored block and lands on the initial boundary, deleting the
 chain's whole history. Before deleting anything, the worker refuses:
 
@@ -314,14 +307,10 @@ chain's whole history. Before deleting anything, the worker refuses:
   endpoint is wrong or finality itself failed. The walk stops at that block rather
   than reading every stored block first. This is the persisted cursor, not the
   endpoint's current finalized block: rows orphaned while the worker was down can
-  sit below the latter and are still removed. Window rollbacks are not bounded by
-  finality, because re-indexing a block the store missed, or events a newly added
-  filter address now matches, legitimately deletes canonical finalized rows; on
-  chains that finalize within a few blocks the first window after a restart reaches
-  below the persisted finalized block.
+  sit below the latter and are still removed.
 - any rollback deeper than `MAX_REORG_DEPTH` blocks below the persisted cursor, when
-  that is set. It is unset by default; if set, it must be at least the re-read window
-  (at most half `GET_LOGS_RANGE_SIZE`) or a filter change can never be re-indexed.
+  that is set. It is unset by default. Recovery lands on a stored event block, so on
+  a quiet chain a shallow reorg can still roll back far.
 
 A refusal logs `evt: "rollback_refused"` with the reason, block numbers, finalized
 block and limit, then exits without deleting anything. The in-process chain supervisor restarts
@@ -331,11 +320,6 @@ alerts. Fix the endpoint first. Only if the chain really did reorg past the
 persisted cursor should an operator, under a separately authorized database change,
 clear `finalized_order_key` for that chain (or raise `MAX_REORG_DEPTH`) and let the
 next start roll back.
-
-`REORG_WINDOW_SECONDS` (default 120) determines the inexpensive comparison window
-from the observed block rate. It is capped at half `GET_LOGS_RANGE_SIZE` to ensure
-forward progress. A smaller window can make recovery replay more history; cursor
-verification remains active regardless of that cap.
 
 ### Polling and backoff
 

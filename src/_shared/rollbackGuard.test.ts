@@ -16,6 +16,7 @@ const hex = (n: number): `0x${string}` => `0x${n.toString(16)}`;
 const header = (number: number, hash = hex(number)): ChainHead => ({
   number,
   hash,
+  parentHash: hex(number - 1),
   timestamp: new Date(1000),
   baseFeePerGas: null,
 });
@@ -27,7 +28,7 @@ const adapter = (
   fetchBlock,
   fetchFinalized: async () => null,
   readRange: async () => [],
-  completeFresh: async () => {},
+  completeBlocks: async () => {},
 });
 
 let db: PGlite;

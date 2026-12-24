@@ -13,6 +13,7 @@ import {
 import { StaleSnapshotError } from "../_shared/blockSnapshot";
 
 const BLOCK_NUMBER = 14_555_766;
+const PARENT_HASH = `0x${"a".repeat(64)}` as const;
 const BLOCK_TIMESTAMP = 1_788_870_514;
 const BLOCK_HASH =
   "0xe2e6b27298293e43981bc78a466ed6c4435cda64fceb1b849a151581e942a7" as Hex;
@@ -52,6 +53,7 @@ function header(over: Record<string, unknown> = {}) {
   return {
     block_hash: BLOCK_HASH,
     block_number: BLOCK_NUMBER,
+    parent_hash: PARENT_HASH,
     timestamp: BLOCK_TIMESTAMP,
     ...over,
   };
@@ -258,16 +260,17 @@ describe("groupEventsByBlock positions", () => {
   });
 });
 
-describe("completeFresh", () => {
+describe("completeBlocks", () => {
   it("takes the block timestamp from the header read", async () => {
     const { rpc } = rpcReturning({ starknet_getBlockWithTxHashes: [header()] });
     const adapter = createStarknetAdapter({ rpc, filters: [coreFilter] });
     const blocks = groupEventsByBlock([emitted()], [coreFilter]);
 
     expect(blocks[0]!.header.timestamp.getTime()).toBe(0);
-    await adapter.completeFresh(blocks, {
+    await adapter.completeBlocks(blocks, {
       number: BLOCK_NUMBER + 5,
       hash: "0xff",
+      parentHash: PARENT_HASH,
       timestamp: new Date(),
       baseFeePerGas: null,
     });
@@ -282,9 +285,10 @@ describe("completeFresh", () => {
       [coreFilter],
     );
 
-    await adapter.completeFresh(blocks, {
-      number: BLOCK_NUMBER,
+    await adapter.completeBlocks(blocks, {
+      number: BLOCK_NUMBER + 5,
       hash: BLOCK_HASH,
+      parentHash: PARENT_HASH,
       timestamp: new Date(),
       baseFeePerGas: null,
     });
@@ -299,9 +303,10 @@ describe("completeFresh", () => {
     const blocks = groupEventsByBlock([emitted()], [coreFilter]);
 
     await expect(
-      adapter.completeFresh(blocks, {
-        number: BLOCK_NUMBER,
+      adapter.completeBlocks(blocks, {
+        number: BLOCK_NUMBER + 5,
         hash: BLOCK_HASH,
+        parentHash: PARENT_HASH,
         timestamp: new Date(),
         baseFeePerGas: null,
       }),
@@ -313,9 +318,10 @@ describe("completeFresh", () => {
     const adapter = createStarknetAdapter({ rpc, filters: [coreFilter] });
     const blocks = groupEventsByBlock([emitted()], [coreFilter]);
 
-    await adapter.completeFresh(blocks, {
+    await adapter.completeBlocks(blocks, {
       number: BLOCK_NUMBER,
       hash: BLOCK_HASH,
+      parentHash: PARENT_HASH,
       timestamp: new Date(),
       baseFeePerGas: 28_776_978_417n,
     });
@@ -332,13 +338,30 @@ describe("completeFresh", () => {
       [coreFilter],
     );
 
-    await adapter.completeFresh(blocks, {
-      number: BLOCK_NUMBER,
+    await adapter.completeBlocks(blocks, {
+      number: BLOCK_NUMBER + 5,
       hash: BLOCK_HASH,
+      parentHash: PARENT_HASH,
       timestamp: new Date(),
       baseFeePerGas: null,
     });
     expect(calls).toHaveLength(1);
+  });
+
+  it("reads no header for the end block, which is already in hand", async () => {
+    const { rpc, calls } = rpcReturning({});
+    const adapter = createStarknetAdapter({ rpc, filters: [coreFilter] });
+    await adapter.completeBlocks(
+      groupEventsByBlock([emitted()], [coreFilter]),
+      {
+        number: BLOCK_NUMBER,
+        hash: BLOCK_HASH,
+        parentHash: PARENT_HASH,
+        timestamp: new Date(),
+        baseFeePerGas: null,
+      },
+    );
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -420,6 +443,7 @@ describe("fetchHead", () => {
         {
           block_hash: BLOCK_HASH,
           block_number: BLOCK_NUMBER,
+          parent_hash: PARENT_HASH,
           timestamp: BLOCK_TIMESTAMP,
           l2_gas_price: { price_in_fri: "0x6b33dd7f1" },
         },
@@ -430,6 +454,7 @@ describe("fetchHead", () => {
     expect(await adapter.fetchHead()).toEqual({
       number: BLOCK_NUMBER,
       hash: `0x00${BLOCK_HASH.slice(2)}`,
+      parentHash: PARENT_HASH,
       timestamp: new Date(BLOCK_TIMESTAMP * 1000),
       baseFeePerGas: 28_776_978_417n,
     });
@@ -438,7 +463,12 @@ describe("fetchHead", () => {
   it("asks for l1_accepted as the finalized block", async () => {
     const { rpc, calls } = rpcReturning({
       starknet_getBlockWithTxHashes: [
-        { block_hash: BLOCK_HASH, block_number: 1, timestamp: 1 },
+        {
+          block_hash: BLOCK_HASH,
+          block_number: 1,
+          parent_hash: PARENT_HASH,
+          timestamp: 1,
+        },
       ],
     });
     const adapter = createStarknetAdapter({ rpc, filters: [coreFilter] });
@@ -745,7 +775,7 @@ describe("reads at the tip", () => {
   it("treats a cited block whose header the node cannot find as a stale snapshot", async () => {
     const error = await withBlockNotFound((adapter) =>
       rejection(
-        adapter.completeFresh(
+        adapter.completeBlocks(
           [
             {
               header: {
@@ -758,8 +788,9 @@ describe("reads at the tip", () => {
             },
           ],
           {
-            number: BLOCK_NUMBER,
+            number: BLOCK_NUMBER + 5,
             hash: BLOCK_HASH,
+            parentHash: PARENT_HASH,
             timestamp: new Date(0),
             baseFeePerGas: null,
           },

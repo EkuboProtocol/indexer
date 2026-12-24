@@ -205,6 +205,7 @@ describe("StickyRpc switching", () => {
   const headAt = (number: number, genesisSec: number): ChainHead => ({
     number,
     hash: hashOf(number),
+    parentHash: hashOf(number - 1),
     timestamp: new Date((genesisSec + number) * 1000),
     baseFeePerGas: null,
   });

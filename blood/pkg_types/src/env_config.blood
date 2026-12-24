@@ -57,7 +57,7 @@ pub fn EnvMap.set_if_absent(mut e: EnvMap, key: str, val: str) {
     }
 }
 
-priv fn known_host_env_keys_a() -> [str; 67] {
+priv fn known_host_env_keys_a() -> [str; 66] {
     [
         "NODE_ENV",
         "PG_CONNECTION_STRING",
@@ -82,7 +82,6 @@ priv fn known_host_env_keys_a() -> [str; 67] {
         "POLL_INTERVAL_MS",
         "MAX_POLL_INTERVAL_MS",
         "QUIET_POLLS_BEFORE_BACKOFF",
-        "REORG_WINDOW_SECONDS",
         "RPC_STALE_HEAD_SECONDS",
         "RPC_FAILBACK_MINUTES",
         "RPC_PROBE_INTERVAL_SECONDS",

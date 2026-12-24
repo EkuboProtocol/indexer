@@ -26,43 +26,41 @@ export function sameHash(a: string, b: string): boolean {
   return BigInt(a) === BigInt(b);
 }
 
+/**
+ * Reads the planned range between two looks at its end block, so everything in
+ * it belongs to that block's ancestry, and reports whether the cursor does too.
+ */
 export async function readSnapshot<T>(
   adapter: ChainAdapter<T>,
   plan: { from: number; to: number; head: ChainHead },
   cursor: { number: number; hash: string | null },
 ): Promise<{
   blocks: StreamBlock<T>[];
-  fresh: StreamBlock<T>[];
   anchor: ChainHead;
   cursorChanged: boolean;
 }> {
-  const anchor = requireHeader(
-    plan.to === plan.head.number
-      ? plan.head
-      : await adapter.fetchBlock(plan.to),
-    plan.to,
-    StaleSnapshotError,
-  );
-  const blocks = await adapter.readRange(plan.from, plan.to, anchor.hash);
-  validateRangeBlocks(blocks, plan.from, anchor);
-  const fresh = blocks.filter(
-    (block) => Number(block.header.blockNumber) > cursor.number,
-  );
-  await adapter.completeFresh(fresh, anchor);
+  const read = async (number: number) =>
+    requireHeader(await adapter.fetchBlock(number), number, StaleSnapshotError);
 
-  const cursorBlock =
+  const anchor =
+    plan.to === plan.head.number
+      ? requireHeader(plan.head, plan.to, StaleSnapshotError)
+      : await read(plan.to);
+  const blocks =
+    plan.from <= plan.to
+      ? await adapter.readRange(plan.from, plan.to, anchor.hash)
+      : [];
+  validateRangeBlocks(blocks, plan.from, anchor);
+  await adapter.completeBlocks(blocks, anchor);
+
+  // The end block names its parent, so a one-block range needs no cursor read.
+  const cursorHash =
     cursor.hash === null
       ? null
-      : requireHeader(
-          await adapter.fetchBlock(cursor.number),
-          cursor.number,
-          StaleSnapshotError,
-        );
-  const end = requireHeader(
-    await adapter.fetchBlock(anchor.number),
-    anchor.number,
-    StaleSnapshotError,
-  );
+      : anchor.number === cursor.number + 1
+        ? anchor.parentHash
+        : (await read(cursor.number)).hash;
+  const end = await read(anchor.number);
   if (!sameHash(anchor.hash, end.hash)) {
     throw new StaleSnapshotError(
       `Block ${anchor.number} changed hash during the range read; retry the snapshot`,
@@ -70,10 +68,8 @@ export async function readSnapshot<T>(
   }
   return {
     blocks,
-    fresh,
     anchor,
-    cursorChanged:
-      cursorBlock !== null && !sameHash(cursor.hash!, cursorBlock.hash),
+    cursorChanged: cursorHash !== null && !sameHash(cursor.hash!, cursorHash),
   };
 }
 

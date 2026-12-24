@@ -6,29 +6,21 @@ import { logger } from "./logger";
  *
  * Every rollback deletes the `blocks` rows above its target, and the cascade
  * takes every event with them. The target comes from the stream, which believes
- * the provider. Window rollbacks are bounded by the re-read window, but stored-
- * history recovery is not: a provider answering for the wrong chain or with
- * corrupt hashes fails every stored block and lands on the initial boundary --
- * the whole chain's history, deleted in one transaction.
+ * the provider: one answering for the wrong chain or with corrupt hashes fails
+ * every stored block and lands on the initial boundary -- the whole chain's
+ * history, deleted in one transaction.
  *
  * Two bounds:
  *
  * - Persisted finality, always, on the stored-history walk. `finalized_order_key`
- *   is written only after the stream reconciled and indexed the history beneath
+ *   is written only after the stream verified and indexed the history beneath
  *   it, so a stored block at or below it that no longer verifies means the
  *   provider is wrong, or finality itself failed; either needs a person, not a
  *   DELETE. This is not the provider's *current* finalized block: rows orphaned
  *   while the worker was down can sit below that and must still be removed.
- *   Only the walk is bounded this way, because only the walk is a pure hash
- *   comparison. A window rollback can legitimately delete canonical finalized
- *   rows to re-index them -- a block the store missed, or events a newly added
- *   filter address now matches -- and the first window after a restart is not
- *   yet floored at finality, which on chains finalizing in a few blocks puts it
- *   below the persisted cursor's finalized block.
  * - `MAX_REORG_DEPTH`, when the operator sets one, in blocks below the persisted
  *   cursor, on the walk and on every delete. Unset by default: the right number
- *   is chain- and operator-specific, and it must be at least the re-read window
- *   or a filter change could never be re-indexed.
+ *   is chain- and operator-specific.
  *
  * A refusal throws before anything is deleted. The worker exits, and every
  * restart re-derives the same rollback from the same provider answer and

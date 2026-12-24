@@ -87,7 +87,6 @@ const stream = createLogStream({
     pollIntervalMs: 50,
     maxPollIntervalMs: 50,
     maxLogRangeBlocks: CHUNK,
-    reorgWindowSeconds: 120,
   },
 });
 

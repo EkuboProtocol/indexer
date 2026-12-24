@@ -178,7 +178,6 @@ export async function createStarknetEntrypoint(
         ],
         startingCursor: streamOptions.startingCursor,
         loadPreviousCursor: streamOptions.loadPreviousCursor,
-        loadStoredBlocks: streamOptions.loadStoredBlocks,
         options: {
           pollIntervalMs: positiveInt("POLL_INTERVAL_MS", 2_000),
           maxPollIntervalMs: positiveInt("MAX_POLL_INTERVAL_MS", 30_000),
@@ -187,7 +186,6 @@ export async function createStarknetEntrypoint(
             30,
           ),
           maxLogRangeBlocks: positiveInt("GET_LOGS_RANGE_SIZE", 500),
-          reorgWindowSeconds: positiveInt("REORG_WINDOW_SECONDS", 120),
           onWarning: (message, detail) => logger.warn({ message, ...detail }),
         },
       });

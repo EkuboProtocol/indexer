@@ -1,6 +1,6 @@
 /// Starknet JSON-RPC v0.10 client, strict envelope validation, event filtering,
 /// `group_events_by_block` (fail-closed v0.10 transaction_index/event_index floor),
-/// `read_range` pagination with continuation token loop guard, and `complete_fresh`
+/// `read_range` pagination with continuation token loop guard, and `complete_blocks`
 /// header/timestamp verification.
 /// Mirrors `src/starknet/eventStream.ts`, `src/_shared/rpcEnvelope.ts`, and `src/_shared/rpcRecords.ts`.
 namespace pkg_starknet
@@ -385,6 +385,13 @@ pub fn parse_block_header_json(result_json: str) -> Option<pkg_types.ChainHead> 
     }
     let bh_u256 = parse_felt_str(bh_raw)?
     let bh_canon = canonical_felt(bh_u256)
+    let parent_opt = try { cur.opt_str("parent_hash")? } catch {
+        e => fail pkg_types.IndexerError.Rpc("Invalid parent_hash: ${e}"),
+    }
+    let parent_hash: Option<uint.U256> = match parent_opt {
+        .Some(raw) => .Some(parse_felt_str(raw)?),
+        .None => .None,
+    }
 
     let base_fee: Option<uint.U256> = .None
     let gas_opt = try { cur.opt_field("l2_gas_price")? } catch {
@@ -408,6 +415,7 @@ pub fn parse_block_header_json(result_json: str) -> Option<pkg_types.ChainHead> 
         hash: bh_u256,
         timestamp_ms: ts_sec * 1_000i64,
         base_fee_per_gas: base_fee,
+        parent_hash,
     })
 }
 
@@ -853,7 +861,7 @@ pub fn StarknetAdapter.read_range(
 /// Fills block timestamps from `starknet_getBlockWithTxHashes`, verifies block hashes
 /// match the event read (raising `StaleSnapshot` on mismatch or missing block), and
 /// stamps `head.base_fee_per_gas` onto the head block only.
-pub fn StarknetAdapter.complete_fresh(
+pub fn StarknetAdapter.complete_blocks(
     adapter: StarknetAdapter,
     mut blocks: Vec<pkg_types.StreamStarknetBlock>,
     head: pkg_types.ChainHead,
@@ -862,7 +870,11 @@ pub fn StarknetAdapter.complete_fresh(
         let bn = blocks[i].header.number
         let expected_hash = blocks[i].header.hash
         let expected_hash_hex = blocks[i].header.hash_hex.clone()
-        let header_opt = adapter.fetch_block(bn)?
+        let header_opt: Option<pkg_types.ChainHead> = if bn == head.number {
+            .Some(head.clone_val())
+        } else {
+            adapter.fetch_block(bn)?
+        }
         let .Some(header) = header_opt else {
             fail pkg_types.IndexerError.StaleSnapshot(
                 "Could not read block ${bn}, whose events are already in hand"

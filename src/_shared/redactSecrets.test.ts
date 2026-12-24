@@ -153,7 +153,7 @@ describe("the indexer logger", () => {
       async readRange() {
         return [];
       },
-      async completeFresh() {},
+      async completeBlocks() {},
     };
     const stream = createBlockStream({
       adapter,
