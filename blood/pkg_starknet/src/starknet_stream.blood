@@ -8,7 +8,6 @@ namespace pkg_starknet
 pub const BLOCK_NOT_FOUND_CODE: i64 = 24i64
 pub const DEFAULT_CHUNK_SIZE: u64 = 1_000u64
 pub const DEFAULT_MAX_PAGES: u64 = 200u64
-pub const MAX_COMPUTE_EVENT_ID_INDEX: i64 = 65_536i64
 
 /// JSON-RPC error returned by a Starknet node (`error: { code, message }`).
 @derive(Eq, Show)
@@ -218,62 +217,6 @@ pub fn selector_prefilter(filters: [StarknetStreamFilter]) -> Option<Vec<uint.U2
     if out.is_empty() { .None } else { .Some(move out) }
 }
 
-/// Exact parity with `requireRepresentableIndex` in `src/_shared/blockStream.ts`.
-pub fn require_representable_index(idx: i64, block_number: i64, label: str) -> i32 fails { pkg_types.IndexerError } {
-    if idx < 0i64 || idx >= MAX_COMPUTE_EVENT_ID_INDEX {
-        fail pkg_types.IndexerError.Validation(
-            "Block ${block_number} has ${label} ${idx}, which compute_event_id cannot represent (must be integer in 0..65535)"
-        )
-    }
-    idx.to_i32()
-}
-
-/// Exact parity with `recordEventIdentity` in `src/_shared/rpcRecords.ts`.
-pub fn record_event_identity(
-    mut seen_blocks: Map<i64, uint.U256>,
-    mut seen_events: Map<str, uint.U256>,
-    block_number: i64,
-    block_hash: uint.U256,
-    tx_index: i64,
-    ev_index: i64,
-) fails { pkg_types.IndexerError } {
-    if block_number < 0i64 {
-        fail pkg_types.IndexerError.Rpc("Invalid event block number ${block_number}")
-    }
-    if seen_blocks.get_view(block_number) is .Some(held) {
-        if held != block_hash {
-            fail pkg_types.IndexerError.Rpc("Mixed block hashes for block ${block_number}")
-        }
-    } else {
-        seen_blocks.insert(block_number, block_hash)
-    }
-    let event_key = "${block_number}:${tx_index}:${ev_index}"
-    if seen_events.contains(event_key) {
-        fail pkg_types.IndexerError.Rpc("Duplicate event position ${event_key}")
-    }
-    seen_events.insert(move event_key, block_hash)
-}
-
-/// Exact parity with `requireBlockInRange` in `src/_shared/rpcRecords.ts`.
-pub fn require_block_in_range(number: i64, from_block: i64, to_block: i64) fails { pkg_types.IndexerError } {
-    if number < from_block || number > to_block {
-        fail pkg_types.IndexerError.Rpc(
-            "RPC returned block ${number} outside requested range ${from_block}..${to_block}"
-        )
-    }
-}
-
-/// Exact parity with `checkContinuationToken` in `src/_shared/rpcRecords.ts`.
-pub fn check_continuation_token(token_opt: Option<str>, mut seen: Map<str, bool>) fails { pkg_types.IndexerError } {
-    let .Some(token) = token_opt else { return }
-    if token.is_empty() || seen.contains(token) {
-        fail pkg_types.IndexerError.Rpc(
-            "starknet_getEvents returned an invalid or repeated continuation token"
-        )
-    }
-    seen.insert(token.clone(), true)
-}
-
 priv fn sort_blocks_by_number(mut blocks: Vec<pkg_types.StreamStarknetBlock>) {
     let n = blocks.len()
     if n <= 1u64 { return }
@@ -329,7 +272,6 @@ pub fn group_events_by_block(
     filters: [StarknetStreamFilter],
 ) -> Vec<pkg_types.StreamStarknetBlock> fails { pkg_types.IndexerError } {
     let block_index_by_num = Map.new<i64, u64>()
-    let seen_blocks = Map.new<i64, uint.U256>()
     let seen_events = Map.new<str, uint.U256>()
     let blocks: Vec<pkg_types.StreamStarknetBlock> = []
 
@@ -358,9 +300,9 @@ pub fn group_events_by_block(
             )
         }
 
-        record_event_identity(mut seen_blocks, mut seen_events, bn, bh_u256, tx_idx_raw, ev_idx_raw)?
-        let tx_index = require_representable_index(tx_idx_raw, bn, "the transaction index")?
-        let ev_index = require_representable_index(ev_idx_raw, bn, "the index within its transaction")?
+        pkg_types.record_event_identity(mut seen_events, bn, bh_u256, "${tx_idx_raw}:${ev_idx_raw}")?
+        let tx_index = pkg_types.require_representable_index(tx_idx_raw, bn, "the transaction index")?
+        let ev_index = pkg_types.require_representable_index(ev_idx_raw, bn, "the index within its transaction")?
 
         let b_idx: u64 = match block_index_by_num.get_view(bn) {
             .Some(existing) => existing + 0u64,
@@ -796,7 +738,7 @@ pub fn StarknetRpc.get_events(
     let events: Vec<EmittedEvent> = []
     let continuation_token: Option<str> = .None
     let pages: u64 = 0u64
-    let tokens = Map.new<str, bool>()
+    let tokens = Set.new<str>()
 
     while true {
         pages += 1u64
@@ -832,13 +774,13 @@ pub fn StarknetRpc.get_events(
             let .Some(bn) = ev.block_number else {
                 fail pkg_types.IndexerError.Rpc("Numbered event range returned an event without a block number")
             }
-            require_block_in_range(bn, from_block, to_block)?
+            pkg_types.require_block_in_range(bn, from_block, to_block)?
             if ev.block_hash is .None {
                 fail pkg_types.IndexerError.Rpc("Numbered event range returned an event without a block hash")
             }
             events.push(move ev)
         }
-        check_continuation_token(next_token.clone(), mut tokens)?
+        pkg_types.check_continuation_token(next_token.clone(), mut tokens)?
         match next_token {
             .None => break,
             .Some(tok) => continuation_token = .Some(move tok),
@@ -938,12 +880,4 @@ pub fn StarknetAdapter.complete_fresh(
             blocks[i].header.base_fee_per_gas = head.base_fee_per_gas
         }
     }
-}
-
-/// Mirrors `parseStarknetBlockHeader` in `src/starknet.ts`.
-pub fn parse_starknet_block_header(block: pkg_types.StreamStarknetBlock) -> Option<pkg_types.ChainHead> {
-    if block.header.number < 0i64 || block.header.hash_hex.is_empty() {
-        return .None
-    }
-    .Some(block.header.clone_val())
 }

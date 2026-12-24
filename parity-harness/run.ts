@@ -39,7 +39,7 @@ function printUsageAndExit(): never {
   console.log(`Usage: bun parity-harness/run.ts [options]
   --ts-only              Verify Bun TS baseline only (no Blood binary needed)
   --blood-bin <path>     Run side-by-side differential parity against Blood binary
-  --scenarios A,B,C,D,E  Comma-separated subset of scenarios (default: all)
+  --scenarios A,B,...,H  Comma-separated subset of scenarios (default: all)
   --keep-containers      Leave postgres:18 Docker containers running on exit`);
   process.exit(0);
 }
@@ -83,7 +83,7 @@ function parseArgs(argv: string[]): CliArgs {
   const state: CliArgs = {
     tsOnly: false,
     bloodBin: null,
-    scenarios: new Set(["A", "B", "C", "D", "E", "F", "G"]),
+    scenarios: new Set(["A", "B", "C", "D", "E", "F", "G", "H"]),
     keepContainers: false,
   };
 
@@ -1659,6 +1659,158 @@ async function runScenarioG(h: HarnessContext): Promise<void> {
   );
 }
 
+// Hold the worker inside the block transaction after its event writes but
+// before its cursor update. The only database used here is the disposable
+// scenario database. A timeout or a test failure cannot leave the lock held.
+async function interruptBlock(
+  sql: Sql,
+  cmd: string[],
+  env: Record<string, string>,
+) {
+  await sql`CREATE FUNCTION pause_checkpoint() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      PERFORM pg_advisory_xact_lock(404, 102);
+      RAISE EXCEPTION 'interrupted checkpoint';
+    END
+  $$`;
+  await sql`CREATE TRIGGER pause_checkpoint BEFORE UPDATE ON indexer_cursor
+    FOR EACH ROW WHEN (NEW.order_key = 102) EXECUTE FUNCTION pause_checkpoint()`;
+  // withDbPair uses a single connection per side.
+  await sql`SELECT pg_advisory_lock(404, 102)`;
+  const child = spawnManaged(cmd, env, tmpdir());
+  try {
+    await waitFor("uncommitted block 102", async () => {
+      if (child.proc.exitCode !== null) throw new Error(await child.stderr());
+      const rows = await sql`SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
+        AND classid = 404 AND objid = 102 AND NOT granted
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+      return rows.length === 1;
+    });
+    child.proc.kill("SIGKILL");
+    await child.proc.exited;
+  } finally {
+    await sql`SELECT pg_advisory_unlock(404, 102)`;
+    await child.stop();
+    await sql`DROP TRIGGER pause_checkpoint ON indexer_cursor`;
+  }
+  const [before] = await sql`SELECT order_key::int AS cursor,
+    (SELECT count(*)::int FROM blocks WHERE block_number >= 102) AS uncommitted,
+    (SELECT count(*)::int FROM swaps) AS swaps FROM indexer_cursor`;
+  if (before?.cursor !== 101 || before.uncommitted !== 0 || before.swaps !== 0)
+    throw new Error("Partial block survived the interrupted transaction");
+}
+
+async function recoverInterruptedSide(
+  h: HarnessContext,
+  sql: Sql,
+  dbUrl: string,
+  cmd: string[],
+) {
+  const { chainId, step2Blocks } = h.scenarioB;
+  const env = { ...h.scenarioB.env, EVM_RPC_URL: `${h.baseUrl}/evm/b` };
+  h.replay.setScenarioBStep(1);
+  await interruptBlock(sql, cmd, { ...env, PG_CONNECTION_STRING: dbUrl });
+  h.replay.setScenarioBStep(2);
+  await runSide(cmd, env, dbUrl, sql, chainId, 104, { requireFinalized: 101 });
+  const [old] =
+    await sql`SELECT fork_counter::int AS forks FROM indexer_cursor`;
+  // Model a previously short response. The same block now has its second
+  // log. Recovery has to invalidate to *empty* 103 and reprocess both logs.
+  const tail = step2Blocks.get(104)!;
+  tail.logs.push({ ...tail.logs[0], logIndex: "0x1" });
+  try {
+    await runSide(cmd, env, dbUrl, sql, chainId, 104, {
+      requireForkCounter: Number(old.forks) + 1,
+    });
+    const [after] = await sql`SELECT
+      (SELECT block_hash::text FROM blocks WHERE block_number = 102) AS replacement,
+      (SELECT num_events FROM blocks WHERE block_number = 104) AS events,
+      (SELECT count(*)::int FROM swaps) AS swaps,
+      (SELECT count(*)::int FROM blocks WHERE block_number = 103) AS empty`;
+    if (
+      after?.replacement !== BigInt(step2Blocks.get(102)!.hash).toString() ||
+      after.events !== 2 ||
+      after.swaps !== 3 ||
+      after.empty !== 0
+    )
+      throw new Error(`Incomplete recovery: ${JSON.stringify(after)}`);
+    await checkRestartFinality(h, sql, cmd, {
+      ...env,
+      PG_CONNECTION_STRING: dbUrl,
+    });
+  } finally {
+    tail.logs.pop();
+  }
+}
+
+// A new worker has no in-memory finality watermark. Observe its first
+// finality write so a cursor already at the target cannot satisfy the test.
+async function checkRestartFinality(
+  h: HarnessContext,
+  sql: Sql,
+  cmd: string[],
+  env: Record<string, string>,
+) {
+  await sql`CREATE TABLE observed_finality (height bigint, hash numeric)`;
+  await sql`CREATE FUNCTION observe_finality() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      INSERT INTO observed_finality VALUES (NEW.finalized_order_key, NEW.finalized_unique_key);
+      RETURN NEW;
+    END
+  $$`;
+  await sql`CREATE TRIGGER observe_finality AFTER UPDATE OF finalized_order_key ON indexer_cursor
+    FOR EACH ROW WHEN (OLD.order_key = NEW.order_key) EXECUTE FUNCTION observe_finality()`;
+  const previous = h.scenarioB.step2Finalized;
+  h.scenarioB.step2Finalized = 100;
+  const child = spawnManaged(cmd, env, tmpdir());
+  try {
+    await waitFor("finality after restart", async () => {
+      if (child.proc.exitCode !== null) throw new Error(await child.stderr());
+      const [row] =
+        await sql`SELECT height::int, hash::text FROM observed_finality`;
+      if (!row) return false;
+      const expectedHash = BigInt(h.scenarioB.step2Blocks.get(previous)!.hash);
+      if (row.height !== previous || row.hash !== expectedHash.toString())
+        throw new Error(
+          `Finalized checkpoint changed to ${row.height} at ${row.hash}`,
+        );
+      return true;
+    });
+  } finally {
+    h.scenarioB.step2Finalized = previous;
+    await child.stop();
+  }
+}
+
+async function runScenarioH(h: HarnessContext) {
+  const startedAt = Date.now();
+  await withDbPair(
+    h.pgTs,
+    h.pgBlood,
+    h.templateDb,
+    "scenario_h",
+    async (ctx) => {
+      await recoverInterruptedSide(h, ctx.tsSql, ctx.tsUrl, [
+        "bun",
+        resolve(ROOT, "src/evm.ts"),
+      ]);
+      if (ctx.bloodUrl && ctx.bloodSql && h.args.bloodBin)
+        await recoverInterruptedSide(h, ctx.bloodSql, ctx.bloodUrl, [
+          h.args.bloodBin,
+          "evm",
+        ]);
+      h.pushSummary({
+        name: "H: Interrupted block, replacement fork and partial restart",
+        ok: true,
+        durationMs: Date.now() - startedAt,
+        rowCounts: await collectTableRowCounts(ctx.tsSql),
+        details:
+          "cursor=101 after crash, replacement=102, empty=103, two logs at 104",
+      });
+    },
+  );
+}
+
 async function runRequestedScenarios(ctx: HarnessContext): Promise<void> {
   const { scenarios } = ctx.args;
   if (scenarios.has("A")) await runScenarioA(ctx);
@@ -1674,6 +1826,7 @@ async function runRequestedScenarios(ctx: HarnessContext): Promise<void> {
   }
   if (scenarios.has("F")) await runScenarioF(ctx);
   if (scenarios.has("G")) await runScenarioG(ctx);
+  if (scenarios.has("H")) await runScenarioH(ctx);
 }
 
 async function stopContainers(

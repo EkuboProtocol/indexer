@@ -12,7 +12,6 @@ export const parseLimitOrderKey = combineParsers({
   token1: { index: 1, parser: parseAddress },
   tick: { index: 2, parser: parseI129 },
 });
-export type LimitOrderKey = GetParserType<typeof parseLimitOrderKey>;
 
 export const parseOrderPlaced = combineParsers({
   owner: { index: 0, parser: parseAddress },

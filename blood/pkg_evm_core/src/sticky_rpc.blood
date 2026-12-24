@@ -85,7 +85,6 @@ pub fn StickyRpc.new(
 }
 
 pub fn StickyRpc.current_index(s: StickyRpc) -> u64 { s.index }
-pub fn StickyRpc.current_label(s: StickyRpc) -> str { s.endpoints[s.index].label.clone() }
 pub fn StickyRpc.current_url(s: StickyRpc) -> str { s.endpoints[s.index].url.clone() }
 pub fn StickyRpc.current_suspect_log_count(s: StickyRpc) -> u64 { s.endpoints[s.index].suspect_log_count }
 pub fn StickyRpc.current_endpoint(s: StickyRpc) -> EvmRpcEndpoint {
@@ -256,32 +255,9 @@ pub fn StickyRpc.before_tick(
     false
 }
 
-/// Pass-through helpers guaranteed to talk to `s.current_endpoint()` only.
-pub fn StickyRpc.eth_chain_id(s: StickyRpc) -> i64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    evm_eth_chain_id(s.current_url())?
-}
-
 pub fn StickyRpc.eth_get_block_by_number(
     s: StickyRpc,
     tag: EvmBlockTag,
 ) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     evm_eth_get_block_by_number(s.current_endpoint(), tag)?
-}
-
-pub fn StickyRpc.eth_get_logs(
-    s: StickyRpc,
-    from_block: i64,
-    to_block: i64,
-    addresses: [abi.Address20],
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    evm_eth_get_logs(s.current_url(), from_block, to_block, addresses)?
-}
-
-pub fn StickyRpc.eth_call(
-    s: StickyRpc,
-    to: abi.Address20,
-    data: [u8],
-    block_tag: EvmBlockTag,
-) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    evm_eth_call(s.current_url(), to, data, block_tag)?
 }

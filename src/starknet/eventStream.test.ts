@@ -343,6 +343,19 @@ describe("completeFresh", () => {
 });
 
 describe("readRange", () => {
+  it.each([null, ""])(
+    "rejects a malformed events page (%p)",
+    async (events) => {
+      const { rpc } = rpcReturning({ starknet_getEvents: [{ events }] });
+      const adapter = createStarknetAdapter({ rpc, filters: [coreFilter] });
+      const failure = await adapter
+        .readRange(1, 2)
+        .catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect(String(failure)).toMatch(/array/);
+    },
+  );
+
   it("follows the continuation token to the end", async () => {
     const { rpc, calls } = rpcReturning({
       starknet_getEvents: [

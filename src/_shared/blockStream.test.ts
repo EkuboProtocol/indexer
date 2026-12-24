@@ -400,11 +400,13 @@ function faultyChain(opts: {
   tip: number;
   lagging: () => number;
   regress: () => number;
+  produce?: () => boolean;
 }) {
   let tip = opts.tip;
   const adapter: ChainAdapter<string> = {
     label: "fixture",
     async fetchHead() {
+      if (opts.produce?.()) tip++;
       return head(Math.max(1, tip - opts.regress()));
     },
     async fetchBlock(n) {
@@ -501,6 +503,8 @@ it("converges on every event-bearing block through lagging reads, head regressio
   let faulty = true;
   const chain = faultyChain({
     tip: 20,
+    // Time advances independently of whether a poll emits a message.
+    produce: () => faulty && random() < 0.5,
     lagging: () =>
       faulty && random() < 0.3 ? 1 + Math.floor(random() * 3) : 0,
     regress: () =>
@@ -516,14 +520,12 @@ it("converges on every event-bearing block through lagging reads, head regressio
       loadStoredBlocks: store.loadStoredBlocks,
       options,
     });
-    await runUntil(stream, store, () => {
-      if (random() < 0.5) chain.advance();
-      return random() < 0.1;
-    });
+    await runUntil(stream, store, () => random() < 0.1);
     restarts++;
   }
 
   faulty = false;
+  chain.advance();
   await runUntil(
     createBlockStream({
       adapter: chain.adapter,
@@ -538,5 +540,146 @@ it("converges on every event-bearing block through lagging reads, head regressio
   expect(restarts).toBeGreaterThan(10);
   expect([...store.blocks.keys()].sort((a, b) => a - b)).toEqual(
     expectedBlocks(11, chain.tip),
+  );
+});
+
+function historyAdapter(
+  overrides: Partial<ChainAdapter<string>>,
+): ChainAdapter<string> {
+  return {
+    label: "history",
+    fetchHead: async () => head(101),
+    fetchBlock: async (n) => head(n),
+    fetchFinalized: async () => null,
+    readRange: async () => [block(99, head(99).hash)],
+    async completeFresh() {},
+    ...overrides,
+  };
+}
+
+it("waits for a lagging replica to cover the restart cursor before seeding", async () => {
+  let polls = 0;
+  const reads: number[] = [];
+  const stream = createBlockStream({
+    startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
+    adapter: historyAdapter({
+      fetchHead: async () => head(++polls === 1 ? 98 : 101),
+      readRange: async (_, to) => {
+        reads.push(to);
+        return to < 99 ? [] : [block(99, head(99).hash)];
+      },
+    }),
+    options,
+  });
+  const next = await stream.next();
+  await stream.return(undefined);
+  expect(reads).toEqual([101]);
+  expect(next.value?._tag).toBe("data");
+});
+
+it("replays a partial same-hash block on restart and anchors the empty predecessor", async () => {
+  const stream = createBlockStream({
+    startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
+    adapter: historyAdapter({
+      readRange: async () => [
+        { ...block(99, head(99).hash), logs: ["a", "b"] },
+      ],
+    }),
+    loadStoredBlocks: async () => ({
+      from: 90,
+      hashes: new Map([[99, head(99).hash]]),
+      counts: new Map([[99, 1]]),
+    }),
+    options,
+  });
+  const next = await stream.next();
+  await stream.return(undefined);
+  expect(next.value).toEqual({
+    _tag: "invalidate",
+    invalidate: { cursor: { orderKey: 98n, uniqueKey: head(98).hash } },
+  });
+});
+
+it("does not extend a hashless rollback after a second, deeper fork", async () => {
+  let fork = false;
+  const stream = createBlockStream({
+    startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
+    adapter: historyAdapter({
+      fetchBlock: async (n) => (fork && n > 80 ? head(n, "0xff") : head(n)),
+      fetchHead: async () => (fork ? head(101, "0xff") : head(101)),
+      readRange: async () => (fork ? [] : [block(99, head(99).hash)]),
+    }),
+    loadPreviousCursor: async () => ({
+      orderKey: 80n,
+      uniqueKey: head(80).hash,
+    }),
+    loadStoredBlocks: async () => ({ from: 81, hashes: new Map() }),
+    options,
+  });
+  const first = await stream.next();
+  expect(first.value?._tag).toBe("invalidate");
+  fork = true;
+  const second = await stream.next();
+  await stream.return(undefined);
+  expect(second.value).toEqual({
+    _tag: "invalidate",
+    invalidate: { cursor: { orderKey: 80n, uniqueKey: head(80).hash } },
+  });
+});
+
+it("replays a mid-backfill fork when a newer endpoint disagrees with the cursor", async () => {
+  let switched = false;
+  const canonical = (n: number) =>
+    switched && n > 100 ? head(n, `0xb${n}`) : head(n);
+  const stream = createBlockStream({
+    startingCursor: { orderKey: 99n, uniqueKey: head(99).hash },
+    options: {
+      ...options,
+      maxLogRangeBlocks: 6,
+      finalizedRefreshIntervalMs: 30_000,
+    },
+    endpoints: {
+      async beforeTick({ cursorBlock }) {
+        if (switched || cursorBlock <= 100) return false;
+        switched = true;
+        return true;
+      },
+    },
+    adapter: historyAdapter({
+      fetchHead: async () => canonical(155),
+      fetchBlock: async (n) => canonical(n),
+      fetchFinalized: async () => (switched ? head(100) : null),
+      readRange: async (from, to) =>
+        [100, 101, 102, 103, 104, 105]
+          .filter((n) => n >= from && n <= to)
+          .map((n) => block(n, canonical(n).hash)),
+    }),
+    loadPreviousCursor: async () => ({
+      orderKey: 100n,
+      uniqueKey: head(100).hash,
+    }),
+  });
+  const positions = new Map<number, string>();
+  const rewinds: number[] = [];
+  let finalized = false;
+  for await (const message of stream) {
+    if (message._tag === "invalidate") {
+      const landing = Number(message.invalidate.cursor.orderKey);
+      rewinds.push(landing);
+      for (const key of positions.keys())
+        if (key > landing) positions.delete(key);
+    } else if (message._tag === "finalize") {
+      finalized = message.finalize.cursor.orderKey === 100n;
+    } else if (message._tag === "data") {
+      const [b] = message.data.data;
+      if (b.logs.length)
+        positions.set(Number(b.header.blockNumber), b.header.blockHash);
+      if (b.header.blockNumber >= 106n) break;
+    }
+  }
+  expect(rewinds).toEqual([100]);
+  expect(finalized).toBe(true);
+  expect([...positions.values()]).toEqual(
+    [100, 101, 102, 103, 104, 105].map((n) => canonical(n).hash),
   );
 });

@@ -532,7 +532,7 @@ test "log stream discovers addresses before matching same transaction logs" {
 // 8. RPC envelope, URL validation, EIP-1898 eth_call, and StickyRpc offline tests
 // ---------------------------------------------------------------------------
 
-test "evm rpc envelope url validation and eip1898 request encoding" {
+test "evm rpc envelope and url validation" {
     let urls = require_evm_rpc_urls(.Some("https://eth.example.com/a, https://eth.llamarpc.com/b"))?
     assert urls.len() == 2u64
     assert is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/secret") == true
@@ -547,12 +547,6 @@ test "evm rpc envelope url validation and eip1898 request encoding" {
     let rpc_err = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32005,\"message\":\"limit\"}}")? }
     assert rpc_err is .Err(_)
     assert parse_chain_id_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")? == 4663i64
-
-    let to = abi.Address20.with_last_byte(0x42u8)
-    let hash_hex = "0x1111111111111111111111111111111111111111111111111111111111111111"
-    let call_json = build_eth_call_request(to, hex_bytes("0xabcd"), .BlockHash { hash_hex: hash_hex.clone(), require_canonical: true })?
-    assert call_json.contains("\"blockHash\":\"${hash_hex}\"")
-    assert call_json.contains("\"requireCanonical\":true")
 }
 
 test "sticky rpc refuses wrong chain id and fails over on read error" {
@@ -660,7 +654,7 @@ test "v2 core pool initialized emits mev capture pool key when extension matches
     }
 }
 
-test "parse block get logs and eth call responses" {
+test "parse block and log responses" {
     let block_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0xa\",\"hash\":\"0xABCDEF0000000000000000000000000000000000000000000000000000000001\",\"timestamp\":\"0x65f00000\",\"baseFeePerGas\":\"0x3b9aca00\"}}"
     let .Some(head) = parse_block_response(block_json)? else { assert false; return }
     assert head.number == 10i64
@@ -678,9 +672,6 @@ test "parse block get logs and eth call responses" {
     assert logs[0u64].transaction_index == 1i64
     assert logs[0u64].log_index == 2i64
     assert logs[0u64].data == [0x12u8, 0x34u8]
-
-    let call_bytes = parse_eth_call_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0xdeadbeef\"}")?
-    assert call_bytes == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
 }
 
 test "sticky rpc stale head switch behind cursor reject and failback" {
@@ -953,4 +944,19 @@ test "tls 1.2 curl fallback config escaping trailer parsing and error helpers" {
     assert !f_str.contains("SuperSecret")
     assert !f_str.contains(q_secret)
     assert !f_str.contains("QuerySecret")
+}
+
+test "non-array RPC records cannot advance an empty range" {
+    let invalid: Vec<str> = ["null", "\"\""]
+    for i in 0u64..invalid.len() {
+        let value = invalid[i]
+        let rejected = try {
+            let _ = parse_get_logs_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${value}}")?
+            false
+        } catch {
+            pkg_types.IndexerError.Rpc(_) => true,
+            _ => false,
+        }
+        assert rejected
+    }
 }

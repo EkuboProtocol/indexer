@@ -1144,3 +1144,18 @@ test "process_block_events resets PendingPositionFeesCollected across tx and blo
     let (ops2, _) = process_block_events(mut state, blk1_reorg)?
     assert(ops2.is_empty())
 }
+
+test "non-array RPC records cannot advance an empty range" {
+    let invalid: Vec<str> = ["null", "\"\""]
+    for i in 0u64..invalid.len() {
+        let value = invalid[i]
+        let rejected = try {
+            let _ = parse_get_events_page_json("{\"events\":${value}}")?
+            false
+        } catch {
+            pkg_types.IndexerError.Rpc(_) => true,
+            _ => false,
+        }
+        assert rejected
+    }
+}

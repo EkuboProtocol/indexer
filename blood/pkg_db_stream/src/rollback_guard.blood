@@ -265,73 +265,8 @@ pub fn assert_alchemy_log_range(
 }
 
 // ---------------------------------------------------------------------------
-// RPC record checks (`src/_shared/rpcRecords.ts` + `requireRepresentableIndex`)
-// ---------------------------------------------------------------------------
-
-pub const MAX_EVENT_INDEX: i64 = 65_536i64
-
-/// Checks `0 <= event_index < 65_536` matching `compute_event_id` 16-bit packing limit.
-pub fn require_representable_index(
-    event_index: i64,
-    block_number: i64,
-    numbering: str,
-) -> i64 fails { pkg_types.IndexerError } {
-    if event_index < 0i64 || event_index >= MAX_EVENT_INDEX {
-        fail pkg_types.IndexerError.Validation(
-            "Block ${block_number} contains an event at index ${event_index}, which compute_event_id cannot represent (the limit is ${MAX_EVENT_INDEX}). event_index is ${numbering}, so a block reaching that many cannot be indexed without re-basing event_id."
-        )
-    }
-    event_index
-}
-
-/// Checks `from <= number <= to` and `number >= 0`.
-pub fn require_block_in_range(number: i64, from: i64, to: i64) fails { pkg_types.IndexerError } {
-    if number < from || number > to {
-        fail pkg_types.IndexerError.Rpc("RPC returned block ${number} outside requested range ${from}..${to}")
-    }
-}
-
-/// Rejects empty or repeated Starknet continuation tokens.
-pub fn check_continuation_token(token: Option<str>, mut seen: Set<str>) fails { pkg_types.IndexerError } {
-    let .Some(tok) = token else { return }
-    if tok.is_empty() || seen.contains(tok) {
-        fail pkg_types.IndexerError.Rpc("starknet_getEvents returned an invalid or repeated continuation token")
-    }
-    let _ = seen.insert(tok.clone())
-}
-
-/// Records `(block_number, block_hash, event_position)` and rejects mixed hashes for the same
-/// block or duplicate event positions.
-pub fn record_event_identity(
-    mut seen: Map<str, str>,
-    block_number: i64,
-    block_hash: uint.U256,
-    event_position: str,
-) fails { pkg_types.IndexerError } {
-    if block_number < 0i64 {
-        fail pkg_types.IndexerError.Rpc("Invalid event block number ${block_number}")
-    }
-    let hash_dec = std.text.show(block_hash)
-    let block_key = "block:${block_number}"
-    if seen.get_view(block_key) is .Some(held) {
-        if "$held" != hash_dec {
-            fail pkg_types.IndexerError.Rpc("Mixed block hashes for block ${block_number}")
-        }
-    } else {
-        seen.insert(move block_key, hash_dec.clone())
-    }
-    let event_key = "${block_number}:${event_position}"
-    if seen.contains(event_key) {
-        fail pkg_types.IndexerError.Rpc("Duplicate event position ${event_key}")
-    }
-    seen.insert(move event_key, move hash_dec)
-}
-
-// ---------------------------------------------------------------------------
 // Runtime cursor controller (`src/runtime.ts`)
 // ---------------------------------------------------------------------------
-
-pub const MAX_REORG_RETRIES: u32 = 3u32
 
 /// Initializes or loads the persisted cursor inside a transaction.
 /// Returns `(cursor, initialized_fresh_cursor)`.
@@ -452,46 +387,4 @@ pub fn runtime_commit_block_tx(
     }
     pkg_types.pg_commit(mut conn)?
     written
-}
-
-/// Handles `"Starting cursor is not canonical"` recovery (up to `MAX_REORG_RETRIES = 3`),
-/// resetting cursor to `loadFinalizedCursor` + `deleteOldBlockNumbers(finalized + 1)` + `writeCursor`.
-/// Returns `(new_cursor, next_reorg_retries)`.
-pub fn runtime_recover_non_canonical_cursor(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    current_cursor: pkg_types.IndexerCursor,
-    reorg_retries: u32,
-    original_err: str,
-) -> (pkg_types.IndexerCursor, u32) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    if reorg_retries >= MAX_REORG_RETRIES {
-        fail pkg_types.IndexerError.NonCanonicalCursor(
-            "Cursor is not canonical and max retries (${MAX_REORG_RETRIES}) exceeded: ${original_err}"
-        )
-    }
-    let finalized_opt = dao_load_finalized_cursor(mut conn, chain_id)?
-    let .Some(finalized_cursor) = finalized_opt else {
-        fail pkg_types.IndexerError.NonCanonicalCursor(
-            "Cursor is not canonical and no finalized cursor is available to recover to. Manual intervention may be required. Original error: ${original_err}"
-        )
-    }
-    pkg_types.pg_begin(mut conn)?
-    try {
-        dao_delete_old_block_numbers(mut conn, chain_id, finalized_cursor.order_key + 1i64)?
-    } catch {
-        e => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail e
-        }
-    }
-    let written = try {
-        dao_write_cursor(mut conn, chain_id, finalized_cursor, current_cursor, .None)?
-    } catch {
-        e => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail e
-        }
-    }
-    pkg_types.pg_commit(mut conn)?
-    (written, reorg_retries + 1u32)
 }

@@ -159,7 +159,10 @@ Chainlink jobs are disabled when the interval is zero/unset or the config is emp
 
 ## Block streams
 
-EVM and Starknet share `src/_shared/blockStream.ts`. The adapters read filtered
+Production EVM and Starknet workers share the Blood stream core in
+`blood/pkg_db_stream`. The TypeScript reference workers share
+`src/_shared/blockStream.ts`. See the [correctness argument and RPC evidence](docs/INDEXING-ENGINE-CORRECTNESS.md).
+The adapters read filtered
 ranges of events; only event-bearing blocks need event processing. Empty ranges
 still write a durable cursor and head, without inserting empty `blocks` rows.
 
@@ -227,15 +230,15 @@ this contract; do not put an uncoordinated multi-provider proxy behind it.
 Starknet requires the equivalent consistency for its paginated event reads.
 
 Each range is fenced by its ending block hash: read the ending header, fetch all
-logs/pages and missing timestamps, verify the previous cursor, then re-read the
+logs/pages and fresh event headers, verify the previous cursor, then re-read the
 ending header. Nothing is emitted until those checks succeed. A missing or
 incorrect trailing header cannot advance the cursor. Events in the ending block
 must agree with its header. Starknet also pins the event query's `to_block` to
 that hash. Cursor verification and stored-history recovery remain necessary for
 real chain reorgs, including those that happen while the indexer is offline.
 
-EVM uses timestamps supplied with logs and fetches intermediate headers only
-when a timestamp is unavailable or invalid; fallback headers are hash-checked.
+EVM verifies the header of every fresh event-bearing block, including blocks
+whose logs carry timestamps. This catches intermediate logs from an orphaned fork.
 The ending header is reused for its timestamp and base fee. Historical base fees
 are not stored in `blocks`; the head fee remains on `indexer_cursor` for quoting.
 Starknet still completes fresh event-bearing blocks from its block API.
@@ -256,7 +259,7 @@ unsupported indices fail before processing instead of producing wrong IDs.
 Duplicate event positions, mixed hashes for one block, events outside the requested
 range, and unhashed events in a numbered Starknet range are rejected. Starknet
 pagination rejects repeated or invalid continuation tokens. Malformed JSON-RPC
-envelopes, including mismatched response IDs, are retried as transport failures.
+envelopes, including mismatched response IDs, fail the read and can trigger retry or failover.
 
 `SUSPECT_LOG_COUNT` defaults to 10,000. EVM responses with exactly that many logs
 are split and re-read; a single block still hitting the configured cap is refused
@@ -275,11 +278,11 @@ hash matches. Without a verified checkpoint it rebuilds from the configured init
 boundary (block zero if none is supplied), rather than guessing a rewind depth.
 An unavailable checkpoint stops recovery.
 
-Startup verifies the persisted cursor before seeding the window. If its hash is
+Startup verifies the persisted cursor and waits for a head covering it before seeding the window. If its hash is
 missing, recovery replays from verified stored history. A second check during the
 range catches a reorg between startup verification and seeding. The seeded window
 is then checked against the `blocks` table: an event-bearing block at or below the
-cursor that is missing from it, or stored under another hash, is rolled back and
+cursor that is missing, has a different hash, or contains fewer filter matches than the new read is rolled back and
 re-indexed. Without that, a block skipped just before a restart -- a provider
 whose log index lagged its head for one read -- was adopted as already emitted and
 lost for good (EKU-272, Ethereum block 25739240). Adding a filter address and restarting

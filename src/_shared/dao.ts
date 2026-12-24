@@ -37,12 +37,6 @@ export interface NonfungibleTokenTransfer {
   to: AddressValue;
 }
 
-export interface OrderTransferInsert {
-  id: bigint;
-  from: AddressValue;
-  to: AddressValue;
-}
-
 export interface PositionMintedWithReferrerInsert {
   tokenId: NumericValue;
   referrer: AddressValue;
@@ -801,16 +795,24 @@ export class DAO {
     from: number,
     to: number,
   ): Promise<Map<number, string>> {
-    const rows = await this.sql<{ block_number: string; block_hash: string }[]>`
-      SELECT block_number, block_hash FROM blocks
+    return (await this.loadStoredBlockDigests(from, to)).hashes;
+  }
+
+  public async loadStoredBlockDigests(from: number, to: number) {
+    const rows = await this.sql<
+      { block_number: string; block_hash: string; num_events: number }[]
+    >`
+      SELECT block_number, block_hash, num_events FROM blocks
       WHERE chain_id = ${this.chainId} AND block_number BETWEEN ${from} AND ${to};
     `;
-    return new Map(
-      rows.map((row) => [
-        Number(row.block_number),
-        `0x${BigInt(row.block_hash).toString(16)}`,
-      ]),
-    );
+    const hashes = new Map<number, string>();
+    const counts = new Map<number, number>();
+    for (const row of rows) {
+      const number = Number(row.block_number);
+      hashes.set(number, `0x${BigInt(row.block_hash).toString(16)}`);
+      counts.set(number, row.num_events);
+    }
+    return { hashes, counts };
   }
 
   public async loadFinalizedCursor(): Promise<IndexerCursor | null> {
@@ -915,16 +917,22 @@ export class DAO {
         ? null
         : BigInt(expectedCursor.uniqueKey);
 
+    // After a restart a lagging replica can report an older finalized block.
+    // Preserve the durable height and hash together, under the cursor CAS.
+    const height = finalizedCursor.orderKey;
     const { count } = await this.sql`
       UPDATE indexer_cursor
-        SET finalized_order_key = ${
-          finalizedCursor.orderKey
-        }, finalized_unique_key = ${this.numeric(
-          uniqueKey,
-        )}, last_updated = NOW()
+        SET finalized_order_key = GREATEST(finalized_order_key, ${height}),
+            finalized_unique_key = CASE WHEN finalized_order_key > ${height}
+              THEN finalized_unique_key ELSE ${this.numeric(uniqueKey)} END,
+            last_updated = NOW()
       WHERE chain_id = ${this.chainId}
         AND order_key = ${expectedCursor.orderKey}
-        AND unique_key IS NOT DISTINCT FROM ${this.numeric(expectedUniqueKey)};
+        AND unique_key IS NOT DISTINCT FROM ${this.numeric(expectedUniqueKey)}
+        AND ${height} <= order_key
+        AND (finalized_order_key IS DISTINCT FROM ${height}
+          OR finalized_unique_key IS NULL
+          OR finalized_unique_key IS NOT DISTINCT FROM ${this.numeric(uniqueKey)});
     `;
 
     if (!count) {
@@ -957,7 +965,6 @@ export class DAO {
     number,
     hash,
     time,
-    baseFeePerGas,
     numEvents,
   }: {
     number: number;

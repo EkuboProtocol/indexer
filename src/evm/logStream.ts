@@ -1,3 +1,4 @@
+import { StaleSnapshotError } from "../_shared/blockSnapshot";
 import type { Address, Hex, PublicClient } from "viem";
 import { BaseError, hexToBigInt, hexToNumber, numberToHex } from "viem";
 import type { DiscoveredAddressSource, IndexerCursor } from "../_shared/dao";
@@ -7,6 +8,7 @@ import {
 } from "../_shared/rpcRecords";
 import {
   createBlockStream,
+  countFilterMatches,
   digestBlocks,
   firstDivergentBlock,
   maxReorgWindowBlocks,
@@ -322,12 +324,20 @@ export async function fetchLogsChecked(
     );
   }
 
-  // Only a count landing *exactly* on the cap is ambiguous. More than the cap
-  // proves no cap was applied, so the response is complete and believing it is
-  // correct -- and inside Alchemy's block-range limit there is no result cap at
-  // all, so this is reachable. Treating "over" like "at" would stall a chain on
-  // any single block genuinely carrying that many logs.
-  if (logs.length !== suspectLogCount) return logs;
+  if (!Array.isArray(logs))
+    throw new Error("eth_getLogs result must be an array");
+  // Only the configured cap is detectable. Validate each accepted leaf
+  // before concatenating it with its sibling, even for a one-block leaf.
+  if (logs.length !== suspectLogCount) {
+    for (const log of logs) {
+      requireBlockInRange(hexToNumber(log.blockNumber), fromBlock, toBlock);
+      if (log.removed)
+        throw new Error(
+          "eth_getLogs returned a removed log in a numbered range",
+        );
+    }
+    return logs;
+  }
 
   if (fromBlock === toBlock) {
     throw new Error(
@@ -456,16 +466,11 @@ async function completeBlocks(
 ): Promise<void> {
   for (const block of blocks) {
     const number = Number(block.header.blockNumber);
-    if (
-      number !== head.number &&
-      Number.isFinite(block.header.timestamp.getTime()) &&
-      block.header.timestamp.getTime() > 0
-    )
-      continue;
+    // A timestamp does not establish which fork produced this log.
     const filled =
       number === head.number ? head : await fetchBlockByNumber(rpc, number);
     if (!filled) {
-      throw new Error(
+      throw new StaleSnapshotError(
         `Could not verify event-bearing block ${block.header.blockNumber}`,
       );
     }
@@ -473,7 +478,7 @@ async function completeBlocks(
       filled.number !== Number(block.header.blockNumber) ||
       filled.hash.toLowerCase() !== block.header.blockHash.toLowerCase()
     ) {
-      throw new Error(
+      throw new StaleSnapshotError(
         `Block ${block.header.blockNumber} changed hash between the log read (${block.header.blockHash}) and the header read (${filled.hash}); refusing to timestamp its logs from a different block`,
       );
     }
@@ -514,15 +519,6 @@ export async function fetchLogsForAddresses(
         addresses: args.addresses.slice(i, i + MAX_ADDRESSES_PER_GET_LOGS),
       })),
     );
-  }
-  for (const log of logs) {
-    requireBlockInRange(
-      hexToNumber(log.blockNumber),
-      args.fromBlock,
-      args.toBlock,
-    );
-    if (log.removed)
-      throw new Error("eth_getLogs returned a removed log in a numbered range");
   }
   return logs;
 }
@@ -621,6 +617,7 @@ export function createEvmAdapter(
 
   return {
     label: "evm",
+    countEvents: countFilterMatches,
     fetchHead: () => fetchBlockByTag(rpc, "latest"),
     fetchFinalized: () => fetchBlockByTag(rpc, "finalized"),
     fetchBlock: (blockNumber) => fetchBlockByNumber(rpc, blockNumber),
