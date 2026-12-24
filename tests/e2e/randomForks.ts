@@ -132,21 +132,23 @@ function endpoint(
       finalized,
     );
   // Reading the head starts a turn. The view may change once within it, to a
-  // newer or an older one, so a replaced view never comes back.
+  // newer or an older one, so a replaced view never comes back. Settling on the
+  // final chain is such a change too.
   const changeView = (turn: boolean) => {
-    if (!turn && (switched || !random.chance(0.1))) return;
-    current = source.view();
+    if (!turn && (switched || !(calm() || random.chance(0.1)))) return;
+    current = calm() ? source.chain : source.view();
     switched = !turn;
   };
   return (request) => {
     const tag = request.params?.[0];
     const block = request.method === "eth_getBlockByNumber";
+    const turn = block && tag === "latest";
     if (calm()) {
-      current = source.chain;
+      changeView(turn);
     } else {
       if (random.chance(failures)) return new Response("down", { status: 503 });
       if (block && random.chance(failures)) return { result: null };
-      changeView(block && tag === "latest");
+      changeView(turn);
       // The finalized tag can come from a replica that is further along.
       if (tag === "finalized" && random.chance(0.4))
         return answerEvm(viewOf(source.chain), request);

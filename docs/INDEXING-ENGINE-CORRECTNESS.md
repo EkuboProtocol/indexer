@@ -106,7 +106,7 @@ The [stream tests](../blood/pkg_db_stream/src/pkg_db_stream_tests.blood) cover a
 
 ### Randomized histories
 
-The `forks` test runs the built binary against random chains that keep reorganizing while it indexes them. The endpoint serves current or stale views, changes views at most once within a turn, fails and returns null blocks, and the worker is killed at random. The final chain is then compared with PostgreSQL. On 2026-12-24 it passed 240 histories holding 125,622 event blocks, with 1,433 rollbacks and 1,118 restarts. CI runs 24.
+The `forks` test runs the built binary against random chains that keep reorganizing while it indexes them. The endpoint serves current or stale views, changes views at most once within a turn (settling on the final chain counts as that change), fails and returns null blocks, and the worker is killed at random. The final chain is then compared with PostgreSQL. On 2026-12-24 it passed 240 histories holding 125,622 event blocks, with 1,433 rollbacks and 1,118 restarts. CI runs 24.
 
 It notices the errors it is meant to find: removing the end recheck, the cursor check or the cursor's part in the finality check each made it fail. It also found the last of these as a real defect. A finalized block at or above the cursor was accepted without checking the cursor, so an orphaned cursor could be recorded as final. Later rollbacks were then refused and the worker stopped until someone intervened. No event was lost.
 
