@@ -1,157 +1,6 @@
 /// Identifier/literal quoting, cache-key helpers, buffered flush/read framing, and deadline I/O.
 namespace pg
 
-/// Offset of the first ASCII control byte (`< 0x20` or `0x7f`) or `"` in `bs[from..n]`, or `n`.
-@overflow(wrap)
-priv fn pg_find_ident_stop(bs: [u8], from: u64, n: u64) -> u64 {
-    let i: u64 = from
-    if i < n && n - i >= 32u64 {
-        let v_sp: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
-        let v_del: simd<u8, 32> = std.simd.u8x32.splat(0x7fu8)
-        let v_qt: simd<u8, 32> = std.simd.u8x32.splat(34u8)
-        let lim: u64 = n - 32u64
-        while i <= lim {
-            let v: simd<u8, 32> = std.simd.u8x32.load(bs, i)
-            let m: u32 = ((v < v_sp) | (v == v_del) | (v == v_qt)).bitmask()
-            if m != 0u32 { return i + m.to_u64().trailing_zeros() }
-            i += 32u64
-        }
-        if i < n {
-            let v: simd<u8, 32> = std.simd.u8x32.load(bs, lim)
-            let skip: u32 = (i - lim).to_u32()
-            let m: u32 = ((v < v_sp) | (v == v_del) | (v == v_qt)).bitmask() & (0xffff_ffffu32 << skip)
-            if m != 0u32 { return lim + m.to_u64().trailing_zeros() }
-        }
-        return n
-    }
-    while i < n {
-        let b: u8 = bs[i]
-        if b < 0x20u8 || b == 0x7fu8 || b == 34u8 { return i }
-        i += 1u64
-    }
-    n
-}
-
-/// Wraps a `<= 21`-byte validated UTF-8 slice in ASCII quote byte `q` inside a 24-byte stack buffer
-/// so the returned `str` stays inline in SSO (`0` heap allocations).
-@inline
-priv fn pg_wrap_sso(bs: [u8], q: u8) -> str requires bs.len <= 21u64 {
-    let n: u64 = bs.len
-    let tmp: [u8; 24] = [q; 24]
-    let i: u64 = 0u64
-    while i < n { tmp[i + 1u64] = bs[i]; i += 1u64 }
-    std.text.from_utf8_slice(tmp[0u64..n + 2u64]) ?? ""
-}
-
-/// Quotes and validates a PostgreSQL identifier (for `LISTEN`, `UNLISTEN`, `NOTIFY`, `SAVEPOINT`).
-/// Rejects empty identifiers, embedded NUL bytes, and ASCII control characters, wrapping the
-/// result in double quotes with any embedded `"` doubled.
-pub fn quote_ident(ident: str) -> str fails { Error } {
-    let bs: [u8] = ident
-    let n: u64 = bs.len()
-    if n == 0u64 {
-        fail Error.Config("SQL identifier must not be empty")
-    }
-    let first: u64 = pg_find_ident_stop(bs, 0u64, n)
-    if first >= n {
-        if n <= 21u64 { return pg_wrap_sso(bs, '"') }
-        let out: str = std.text.with_capacity(n.saturating_add(2u64))
-        out.push("\"")
-        out.push(ident)
-        out.push("\"")
-        return out
-    }
-    // Reject any NUL/control byte anywhere (first bad byte wins, preserving exact error precedence).
-    let esc_count: u64 = 0u64
-    let scan: u64 = first
-    while scan < n {
-        let b: u8 = bs[scan]
-        if b == 0u8 { fail Error.Config("NUL byte not allowed in SQL identifier") }
-        if b < 0x20u8 || b == 0x7fu8 { fail Error.Config("control character not allowed in SQL identifier") }
-        esc_count += 1u64
-        scan = pg_find_ident_stop(bs, scan + 1u64, n)
-    }
-    let total: u64 = n.saturating_add(esc_count).saturating_add(2u64)
-    if esc_count == 1u64 {
-        let out: str = std.text.with_capacity(total)
-        out.push("\"")
-        if first > 0u64 { out.push(ident[0u64..first]) }
-        out.push("\"\"")
-        if first + 1u64 < n { out.push(ident[(first + 1u64)..n]) }
-        out.push("\"")
-        return out
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let _: u64 = out.write_spare(total, |mut w: std.bytes.SpareWriter| {
-        w.push('"')
-        let at: u64 = 0u64
-        let hit: u64 = first
-        while hit < n {
-            if hit > at { w.push_bytes(bs[at..hit]) }
-            w.push('"'); w.push('"')
-            at = hit + 1u64
-            hit = std.bytes.find_byte(bs, at, n, '"')
-        }
-        if n > at { w.push_bytes(bs[at..n]) }
-        w.push('"')
-    })
-    out.into_str() ?? "\"\""
-}
-
-/// Quotes a PostgreSQL string literal (rejecting embedded NUL bytes).
-/// Uses `E'...'` with doubled backslashes when `\` is present so quoting stays safe regardless of
-/// `standard_conforming_strings`, and plain `'...'` otherwise; embedded `'` is always doubled.
-pub fn quote_literal(s: str) -> str fails { Error } {
-    let bs: [u8] = s
-    let n: u64 = bs.len()
-    let first: u64 = std.bytes.find_byte3(bs, 0u64, n, 0u8, '\\', '\'')
-    if first >= n {
-        if n <= 21u64 { return pg_wrap_sso(bs, '\'') }
-        let out: str = std.text.with_capacity(n.saturating_add(2u64))
-        out.push("'")
-        out.push(s)
-        out.push("'")
-        return out
-    }
-    let esc_count: u64 = 0u64
-    let has_bs: bool = false
-    let pos: u64 = first
-    while pos < n {
-        let b: u8 = bs[pos]
-        if b == 0u8 { fail Error.Config("NUL byte not allowed in SQL literal") }
-        if b == '\\' { has_bs = true }
-        esc_count += 1u64
-        pos = std.bytes.find_byte3(bs, pos + 1u64, n, 0u8, '\\', '\'')
-    }
-    let total: u64 = n.saturating_add(esc_count).saturating_add(if has_bs { 3u64 } else { 2u64 })
-    if esc_count == 1u64 {
-        let out: str = std.text.with_capacity(total)
-        out.push(if has_bs { "E'" } else { "'" })
-        if first > 0u64 { out.push(s[0u64..first]) }
-        out.push(if has_bs { "\\\\" } else { "''" })
-        if first + 1u64 < n { out.push(s[(first + 1u64)..n]) }
-        out.push("'")
-        return out
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let _: u64 = out.write_spare(total, |mut w: std.bytes.SpareWriter| {
-        if has_bs { w.push('E') }
-        w.push('\'')
-        let at: u64 = 0u64
-        let hit: u64 = first
-        while hit < n {
-            if hit > at { w.push_bytes(bs[at..hit]) }
-            let b: u8 = bs[hit]
-            w.push(b); w.push(b)
-            at = hit + 1u64
-            hit = if has_bs { std.bytes.find_byte2(bs, at, n, '\'', '\\') } else { std.bytes.find_byte(bs, at, n, '\'') }
-        }
-        if n > at { w.push_bytes(bs[at..n]) }
-        w.push('\'')
-    })
-    out.into_str() ?? "''"
-}
-
 @inline
 priv fn sqlstate_invalidates(code: str) -> bool {
     code == "0A000" || code == "26000"
@@ -239,14 +88,6 @@ priv fn conn_flush_interleaved(mut c: Conn, drain_async: bool) needs { std.sys.N
     }
 }
 
-priv fn conn_flush_pipelined(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    conn_flush_interleaved(mut c, false)?
-}
-
-priv fn conn_flush_copy(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    conn_flush_interleaved(mut c, true)?
-}
-
 priv fn conn_compact_rx(mut c: Conn) {
     if c.rx_pos == c.rx.len() && c.rx_pos > 0u64 {
         c.rx.clear()
@@ -323,25 +164,6 @@ priv fn conn_read_msg(mut c: Conn) -> BackendMsg needs { std.sys.Net, std.sys.Po
     conn_decode_ready_frame(mut c, tag, body_len)?
 }
 
-priv fn conn_read_non_async(mut c: Conn) -> BackendMsg needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    while true {
-        let msg: BackendMsg = conn_read_msg(mut c)?
-        if inbox_record_async(mut c.inbox, move msg) is .Some(other) {
-            return move other
-        }
-    }
-    .EmptyQueryResponse
-}
-
-priv fn try_decode_buffered_msg(mut c: Conn) -> Option<BackendMsg> fails { Error } {
-    let avail: u64 = c.rx.len() - c.rx_pos
-    if avail < 5u64 { return .None }
-    let (tag, body_len): (u8, u64) = conn_peek_header(mut c)?
-    if avail - 5u64 < body_len { return .None }
-    c.rx_pos += 5u64
-    .Some(conn_decode_ready_frame(mut c, tag, body_len)?)
-}
-
 priv fn read_msg_preserving_err(mut c: Conn, mut first_err: Option<ServerError>) -> BackendMsg needs { std.sys.Net, std.sys.Poll } fails { Error } {
     try {
         conn_read_msg(mut c)?
@@ -383,17 +205,9 @@ priv fn conn_send_simple_query(mut c: Conn, sql: str) needs { std.sys.Net, std.s
     conn_flush_interleaved(mut c, true)?
 }
 
-priv fn conn_mark_closed(mut c: Conn) {
-    c.closed = true
-}
-
 priv fn conn_protocol_err(mut c: Conn, msg: str) -> Error {
     c.closed = true
     Error.Protocol(msg.clone())
-}
-
-priv fn conn_set_tx_status(mut c: Conn, status: TxStatus) {
-    c.tx_status = status
 }
 
 priv fn has_mechanism(mechs: [str], want: str) -> bool {

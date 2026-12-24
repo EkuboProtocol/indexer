@@ -48,6 +48,46 @@ priv fn make_raw_log(
 // 1. Verify EVERY single Solidity event topic0 hash against std.crypto.keccak256
 // ---------------------------------------------------------------------------
 
+priv const TOPIC_POOL_INITIALIZED_HEX: str = "0x5e4688b340694b7c7fd30047fd082117dc46e32acfbf81a44bb1fac0ae65154d"
+priv const TOPIC_V2_POSITION_UPDATED_HEX: str = "0xa2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c"
+priv const TOPIC_V2_POSITION_FEES_COLLECTED_HEX: str = "0xbb3992d83c721f12a8f32242e0d21c3613949c6a69d2a35deecdf6943a61c8b2"
+priv const TOPIC_PROTOCOL_FEES_WITHDRAWN_HEX: str = "0x8fc241308ffc17817e6a8c6a52a8f7cd4931dfca0c539fd35a630311c7e4c57b"
+priv const TOPIC_FEES_ACCUMULATED_HEX: str = "0xf7e050d866774820d81a86ca676f3afe7bc72603ee893f82e99c08fbde39af6c"
+priv const TOPIC_EXTENSION_REGISTERED_HEX: str = "0xec1256266e470abb868620c851f6bde2a3ff602549dcad318ab9ccfcb2977f14"
+priv const TOPIC_ERC721_TRANSFER_HEX: str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+priv const TOPIC_V2_ORDER_UPDATED_HEX: str = "0x7c8a7287149dd38ccf269c60c4074a91adb99a9df90bff524e1f75d3e99e1b0b"
+priv const TOPIC_V2_ORDER_PROCEEDS_WITHDRAWN_HEX: str = "0x7fce005f86d524b780c41f8bf45b002bef31a9d576e64498b27aedef4ff7220a"
+priv const TOPIC_INCENTIVES_FUNDED_HEX: str = "0x15cbc3785d6c225df42bdfaec854f81d0afcccdcefaeabef19179ed59d52f3d5"
+priv const TOPIC_INCENTIVES_REFUNDED_HEX: str = "0xd6206cb67c5fd50198d5d210338167aed7b5ec0c9ada8ca37adb3f74ea03395d"
+priv const TOPIC_TOKEN_WRAPPER_DEPLOYED_HEX: str = "0xd156160e7e47c8bdc4102917387c735d32cac065a445a0389a8952835f77478c"
+priv const TOPIC_V3_POSITION_UPDATED_HEX: str = "0x704b3ab4a76158ad4d66625a2a43be81edbffd24630e8fde5174e97035370a07"
+priv const TOPIC_V3_POSITION_FEES_COLLECTED_HEX: str = "0xd76ec32fbc3f07c70828b4f94343ee73279d0e8d4d2f28b018a4e67f37497753"
+priv const TOPIC_POOL_BOOSTED_HEX: str = "0x2e7673084df1be3c83415d000644819451eb77966bda2a98c67d31dee56ebe66"
+priv const TOPIC_AUCTION_COMPLETED_HEX: str = "0x2d50ec660e39ff48690ec5ef501c1df8110c6d30b38adfec2995a319358a130d"
+priv const TOPIC_AUCTION_FUNDS_ADDED_HEX: str = "0x5e903e9ddb719f1714bc8780c5156eec7492104d2dde2aa280310d4f7e8d0ce8"
+priv const TOPIC_BOOST_STARTED_HEX: str = "0x9e7c14ac24847369f48b68eb1f9f041ebe1f648093f9392c8991f929025d211b"
+priv const TOPIC_CREATOR_PROCEEDS_COLLECTED_HEX: str = "0xb75a46bbbb7e0009c4fdbf46dda025b371c337f652d7d0df1c4e7ceb437c07a9"
+priv const TOPIC_V3_ORDER_UPDATED_HEX: str = "0x8c8c473f31171bbd0f7702c5c4b1f7167c5f452722221d077b38fcf066624083"
+priv const TOPIC_V3_ORDER_PROCEEDS_WITHDRAWN_HEX: str = "0x31d26f11bb53cdacb84bf1c4daef5696f62c14d2eb3e05ec5679d62b24097b8e"
+priv const TOPIC_VE33_STAKE_CHANGED_HEX: str = "0xe30a8323d4882743c752c0b61e6da19a7e15afea9f3c981a1a086db1a6bffe59"
+priv const TOPIC_VE33_VOTE_WEIGHT_APPLIED_HEX: str = "0xc4004428c51fff8ba2e6eecd21dc7d2cfe349f256f2d98acb137a72d55de6960"
+priv const TOPIC_VE33_POOL_FEES_ACCOUNTED_HEX: str = "0x23ae092c9dd23f53abf5116513af892e1836000eca8f93733c03bb182be9b4d2"
+priv const TOPIC_VE33_POOL_FEES_CLAIMED_HEX: str = "0x26650f1483531e928b75354f3e8f908cbcc0d84f1d6d11a1c608155a7ce996ec"
+priv const TOPIC_VE33_EMISSIONS_SCHEDULED_HEX: str = "0xaad4f405839f8758804fbbf8981d213da9cfe9d0e0e7cdaac48718f26977eea2"
+priv const TOPIC_VE33_POOL_EMISSIONS_ACCRUED_HEX: str = "0x1c496d1d044c3c56bc013ba0ca2ea50152732330b9529be0368bad6f1d1f22e1"
+priv const TOPIC_VE33_REWARDS_CLAIMED_HEX: str = "0x8d77ba9053ca52d3ea8052b0f50c82694f9a09f4fde822c5c262becb2885183b"
+
+/// Decodes and handles a matched EVM log, returning all `DaoOp`s in exact execution order.
+priv fn decode_and_handle(
+    proc: EvmProcessor,
+    key: pkg_types.EventKey,
+    log: pkg_types.StreamEvmLog,
+) -> Vec<pkg_types.DaoOp> fails { pkg_types.IndexerError } {
+    let ops: Vec<pkg_types.DaoOp> = []
+    decode_and_handle_into(proc, key, log, mut ops)?
+    ops
+}
+
 test "all V2 and V3 topic0 constants match std crypto keccak256" {
     assert abi.format_fixed_hex_32(topic0_of(SIG_POOL_INITIALIZED).to_be_bytes()) == TOPIC_POOL_INITIALIZED_HEX
     assert abi.format_fixed_hex_32(topic0_of(SIG_V2_POSITION_UPDATED).to_be_bytes()) == TOPIC_V2_POSITION_UPDATED_HEX
@@ -266,7 +306,7 @@ test "normalize v2 pool key handles concentrated and legacy stableswap" {
 // 5. Protocol fees and positions fee config
 // ---------------------------------------------------------------------------
 
-test "protocol fees compute fee and withdrawal delta without overflow" {
+test "protocol fees compute without overflow" {
     let half = EVM_POOL_FEE_DENOMINATOR.shr(1u64)
     assert compute_fee_default(uint.U256.ZERO, uint.U256.ZERO)? == uint.U256.ZERO
     assert compute_fee_default(uint.U256.ONE.shl(128u64), uint.U256.ZERO)? == uint.U256.ZERO
@@ -281,14 +321,6 @@ test "protocol fees compute fee and withdrawal delta without overflow" {
     let fee_eq = try { compute_fee_default(uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? }
     assert fee_eq is .Err(_)
 
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), half, uint.U256.ZERO, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.ZERO
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.ZERO, half, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.ZERO
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), half, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.from_u64(50u64)
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), uint.U256.ZERO, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? == uint.U256.ZERO
-    assert calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(100i64), half, uint.U256.from_u64(10u64), EVM_POOL_FEE_DENOMINATOR)? == uint.U256.from_u64(5u64)
-
-    let neg = try { calculate_withdrawal_protocol_fee_delta(abi.I256.from_i64(-1i64), uint.U256.ZERO, uint.U256.ONE, EVM_POOL_FEE_DENOMINATOR)? }
-    assert neg is .Err(_)
 }
 
 test "parse positions protocol fee configs handles valid and invalid entries" {
@@ -558,7 +590,7 @@ test "sticky rpc refuses wrong chain id and fails over on read error" {
         suspect_log_count: 20_000u64,
     }
     let eps: Vec<StickyEndpoint> = [ep_a, ep_b]
-    let sticky = StickyRpc.new(move eps, StickyRpcOptions.defaults(4663i64), 1_000_000i64)?
+    let sticky = StickyRpc.new(move eps, StickyRpcOptions { expected_chain_id: 4663i64 }, 1_000_000i64)?
 
     // Wrong chainId must fail immediately
     let wrong_res = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -576,12 +608,12 @@ test "sticky rpc refuses wrong chain id and fails over on read error" {
         StickyEndpoint { label: "http://a.test", url: "http://a.test/a", suspect_log_count: 10_000u64 },
         StickyEndpoint { label: "http://b.test", url: "http://b.test/b", suspect_log_count: 20_000u64 },
     ]
-    let sticky2 = StickyRpc.new(move eps2, StickyRpcOptions.defaults(4663i64), 1_000_000i64)?
+    let sticky2 = StickyRpc.new(move eps2, StickyRpcOptions { expected_chain_id: 4663i64 }, 1_000_000i64)?
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
         sticky2.start(1_000_000i64)?
     }
-    assert sticky2.current_index() == 0u64
+    assert sticky2.index == 0u64
     assert sticky2.current_suspect_log_count() == 10_000u64
 }
 
@@ -700,7 +732,7 @@ test "sticky rpc stale head switch behind cursor reject and failback" {
         http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
         sticky.start(now_ms)?
     }
-    assert sticky.current_index() == 0u64
+    assert sticky.index == 0u64
 
     // Pre-mark B verified (verification itself is tested separately against wrong & valid chainIds)
     // because `Client.Stub` matches static routes by path rather than request body.
@@ -716,7 +748,7 @@ test "sticky rpc stale head switch behind cursor reject and failback" {
         }, now_ms)?
     }
     assert switched == true
-    assert sticky.current_index() == 1u64
+    assert sticky.index == 1u64
     assert sticky.current_suspect_log_count() == 25_000u64
 
     // Failback probe when A is behind cursor (100 < 150) must stay on B
@@ -729,7 +761,7 @@ test "sticky rpc stale head switch behind cursor reject and failback" {
         }, now_ms + 2_000i64)?
     }
     assert stayed == false
-    assert sticky.current_index() == 1u64
+    assert sticky.index == 1u64
 
     // Failback probe after cooldown when A >= cursor must switch back to A
     let failed_back = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -741,7 +773,7 @@ test "sticky rpc stale head switch behind cursor reject and failback" {
         }, now_ms + 40_000i64)?
     }
     assert failed_back == true
-    assert sticky.current_index() == 0u64
+    assert sticky.index == 0u64
 }
 
 test "v3 positions protocol fee withholding and ve33 vote weight applied" {
@@ -956,4 +988,33 @@ test "non-array RPC records cannot advance an empty range" {
         }
         assert rejected
     }
+}
+
+test "EVM RPC URLs are a list without duplicates and Alchemy ranges are capped" {
+    let list = require_evm_rpc_urls(.Some("https://a.example/v2/k, https://b.example/?dkey=d"))?
+    assert(list.len() == 2u64)
+    assert(list[0u64] == "https://a.example/v2/k")
+    assert(list[1u64] == "https://b.example/?dkey=d")
+
+    let dup_failed = false
+    let _ = try { require_evm_rpc_urls(.Some("https://a.example,https://a.example"))? } catch {
+        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("twice")); dup_failed = true; let empty: Vec<str> = []; empty }
+        _ => { assert(false); let empty: Vec<str> = []; empty }
+    }
+    assert(dup_failed)
+
+    assert(is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/abc"))
+    assert(is_alchemy_rpc_url("https://alchemyapi.io/v2/abc"))
+    assert(!is_alchemy_rpc_url("https://rpc.example/v2/abc"))
+
+    let alchemy_urls: Vec<str> = ["https://eth-mainnet.g.alchemy.com/v2/abc"]
+    let ok_cap = try { assert_alchemy_log_range(alchemy_urls, 10_000i64, "GET_LOGS_RANGE_SIZE")?; true } catch { _ => false }
+    assert(ok_cap)
+
+    let over_cap = false
+    let _ = try { assert_alchemy_log_range(alchemy_urls, 10_001i64, "GET_LOGS_RANGE_SIZE")? } catch {
+        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("10000")); over_cap = true }
+        _ => assert(false),
+    }
+    assert(over_cap)
 }

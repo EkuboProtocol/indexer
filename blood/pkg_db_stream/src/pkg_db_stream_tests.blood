@@ -209,21 +209,9 @@ test "rollback guard refusal message and depth checks" {
 // Stream endpoints & RPC records
 // ---------------------------------------------------------------------------
 
-test "stream endpoints validation and alchemy cap" {
+test "the Starknet RPC URL is validated without leaking it" {
     let single = require_starknet_rpc_url(.Some(" https://rpc.example/v2/key "))?
     assert(single == "https://rpc.example/v2/key")
-
-    let list = require_evm_rpc_urls(.Some("https://a.example/v2/k, https://b.example/?dkey=d"))?
-    assert(list.len() == 2u64)
-    assert(list[0u64] == "https://a.example/v2/k")
-    assert(list[1u64] == "https://b.example/?dkey=d")
-
-    let dup_failed = false
-    let _ = try { require_evm_rpc_urls(.Some("https://a.example,https://a.example"))? } catch {
-        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("twice")); dup_failed = true; let empty: Vec<str> = []; empty }
-        _ => { assert(false); let empty: Vec<str> = []; empty }
-    }
-    assert(dup_failed)
 
     let secret_url = "wss://rpc.example/secret-token-123"
     let leaked = false
@@ -237,21 +225,6 @@ test "stream endpoints validation and alchemy cap" {
         _ => { assert(false); "" }
     }
     assert(scheme_failed && !leaked)
-
-    assert(is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/abc"))
-    assert(is_alchemy_rpc_url("https://alchemyapi.io/v2/abc"))
-    assert(!is_alchemy_rpc_url("https://rpc.example/v2/abc"))
-
-    let alchemy_urls: Vec<str> = ["https://eth-mainnet.g.alchemy.com/v2/abc"]
-    let ok_cap = try { assert_alchemy_log_range(alchemy_urls, 10_000i64, "GET_LOGS_RANGE_SIZE")?; true } catch { _ => false }
-    assert(ok_cap)
-
-    let over_cap = false
-    let _ = try { assert_alchemy_log_range(alchemy_urls, 10_001i64, "GET_LOGS_RANGE_SIZE")? } catch {
-        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("10000")); over_cap = true }
-        _ => assert(false),
-    }
-    assert(over_cap)
 }
 
 test "rpc record validation and representable index" {
@@ -521,7 +494,7 @@ test "run_migrations disables worker io_timeout_ms during slow DDL and restores 
                 let conn = pg.connect(cfg)?
                 defer conn.close()
                 assert(conn.io_timeout_ms() == 100u64)
-                let applied = run_migrations_quiet(mut conn, tmp_dir)?
+                let applied = run_migrations(mut conn, tmp_dir)?
                 assert(applied == 1u64)
                 // Caller's worker io_timeout_ms is restored after migrations finish!
                 assert(conn.io_timeout_ms() == 100u64)

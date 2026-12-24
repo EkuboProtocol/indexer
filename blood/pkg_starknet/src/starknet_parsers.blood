@@ -56,16 +56,6 @@ pub fn parse_felt_str(raw: str) -> uint.U256 fails { pkg_types.IndexerError } {
     }
 }
 
-/// Canonicalizes a felt string to `0x` + 64 lowercase hex characters.
-pub fn canonical_felt_str(raw: str) -> str fails { pkg_types.IndexerError } {
-    canonical_felt(parse_felt_str(raw)?)
-}
-
-/// Compares two felt strings numerically.
-pub fn felt_str_equals(a: str, b: str) -> bool fails { pkg_types.IndexerError } {
-    parse_felt_str(a)? == parse_felt_str(b)?
-}
-
 /// Checked conversion of a signed `abi.I256` tick/bound to `i32`.
 pub fn i256_to_i32(v: abi.I256, label: str) -> i32 fails { pkg_types.IndexerError } {
     let neg = v.is_negative()

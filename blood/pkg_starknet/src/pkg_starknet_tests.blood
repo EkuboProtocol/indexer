@@ -569,7 +569,7 @@ test "parseRpcEnvelope validates strict JSON-RPC 2.0 contract" {
 test "StarknetRpc and StarknetAdapter over stubbed HTTP client" {
     let stub_cfg = http.ClientStubConfig.empty()
     provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
-        let rpc = StarknetRpc.with_options("https://rpc.example/v0_10", 2u64, 0u64, 5_000u64)
+        let rpc = StarknetRpc { url: "https://rpc.example/v0_10", retries: 2u64, retry_delay_ms: 0u64, timeout_ms: 5_000u64 }
         let adapter = StarknetAdapter.new(rpc, [test_core_filter()], 1000u64, 5u64)?
 
         // 1. chain_id verification
@@ -688,6 +688,16 @@ test "StarknetRpc and StarknetAdapter over stubbed HTTP client" {
 // ---------------------------------------------------------------------------
 // Launchy selectors, filters, and real mainnet fixture tests
 // ---------------------------------------------------------------------------
+
+/// Helper to look up a field value by key inside `LaunchyEventInsert.fields`.
+priv fn launchy_field_get(rec: pkg_types.LaunchyEventInsert, key: str) -> Option<str> {
+    for i in 0u64..rec.fields.len() {
+        if rec.fields[i].key == key {
+            return .Some(rec.fields[i].val.clone())
+        }
+    }
+    .None
+}
 
 test "snKeccak Launchy selectors match deployed Starknet mainnet hashes" {
     let sels = launchy_selectors()
@@ -1015,56 +1025,6 @@ test "Launchy startup plan checksum and boundary validation" {
         _ => false,
     }
     assert(bad_sha)
-}
-
-test "decode_launchy_block_with_maps emits HolderRewardPaid for token created earlier in same block" {
-    let sels = launchy_selectors()
-    let tok_addr = u("0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3")
-    let tx0 = u("0x4bb92bbe884fe1284f7137491eefa6685bc01da6584ca73a0eb753a406072bc")
-    let tx1 = u("0x75d07befe417536e2149c85219c032e44dd56e3d20a4a30c889f2bb3fb1ed55")
-
-    let created_ev = pkg_types.StreamStarknetEvent {
-        address: LAUNCHY_FACTORY,
-        keys: [sels.created],
-        data: u_vec([
-            "0x20bb338c8bd058538d4cdaed0a21eae609c221998020ff96d5ff1cb4960100c",
-            "0x74657374",
-            "0x747374",
-            "0x33b2e3c9fd0803ce8000000",
-            "0x0",
-            "0x5689cf18dcf1c8e23619f3b6830bbebb780582c0ffc95677835679f1ffda7a3",
-        ]),
-        transaction_hash: tx0,
-        transaction_index: 0i32,
-        event_index: 4i32,
-        filter_ids: [31u32],
-    }
-    let payout_ev = pkg_types.StreamStarknetEvent {
-        address: tok_addr,
-        keys: [sels.payout, u("0x20bb338c8bd058538d4cdaed0a21eae609c221998020ff96d5ff1cb4960100c")],
-        data: u_vec(["0x64", "0x0"]),
-        transaction_hash: tx1,
-        transaction_index: 1i32,
-        event_index: 8i32,
-        filter_ids: [30u32],
-    }
-    let classes = Map.new<str, uint.U256>()
-    classes.insert(canonical_felt(LAUNCHY_FACTORY), LAUNCHY_FACTORY_CLASS)
-    classes.insert(canonical_felt(tok_addr), LAUNCHY_TOKEN_CLASS)
-    // Empty `reward_factories` simulates DB before block commit: payout must discover same-block creation!
-    let empty_factories = Map.new<str, uint.U256>()
-    let blk = pkg_types.StreamStarknetBlock {
-        header: pkg_types.ChainHead {
-            number: 19_173_103i64,
-            hash_hex: test_block_hash(),
-            hash: u(test_block_hash()),
-            timestamp_ms: 1_790_000_000_000i64,
-            base_fee_per_gas: .None,
-        },
-        logs: [created_ev, payout_ev],
-    }
-    let ops = decode_launchy_block_with_maps(blk, 19_173_103i64, classes, empty_factories)?
-    assert(ops.len() == 2u64)
 }
 
 test "process_block_events resets PendingPositionFeesCollected across tx and block boundaries" {

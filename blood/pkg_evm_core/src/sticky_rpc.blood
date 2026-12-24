@@ -1,10 +1,6 @@
 /// Ordered list of EVM RPC endpoints read strictly one at a time (EKU-502).
 namespace pkg_evm_core
 
-pub const DEFAULT_RPC_STALE_HEAD_MS: i64 = 120_000i64
-pub const DEFAULT_RPC_FAILBACK_MS: i64 = 900_000i64
-pub const DEFAULT_RPC_PROBE_INTERVAL_MS: i64 = 30_000i64
-
 @derive(Eq, Show)
 pub struct StickyEndpoint {
     /// Safe to log: origin only, never the path or query that hold a key.
@@ -31,15 +27,6 @@ pub struct StickyRpcOptions {
     pub stale_head_ms: i64 = 120_000i64
     pub failback_ms: i64 = 900_000i64
     pub probe_interval_ms: i64 = 30_000i64
-}
-
-pub fn StickyRpcOptions.defaults(expected_chain_id: i64) -> StickyRpcOptions {
-    StickyRpcOptions {
-        expected_chain_id,
-        stale_head_ms: DEFAULT_RPC_STALE_HEAD_MS,
-        failback_ms: DEFAULT_RPC_FAILBACK_MS,
-        probe_interval_ms: DEFAULT_RPC_PROBE_INTERVAL_MS,
-    }
 }
 
 @derive(Eq, Show)
@@ -83,7 +70,6 @@ pub fn StickyRpc.new(
     }
 }
 
-pub fn StickyRpc.current_index(s: StickyRpc) -> u64 { s.index }
 pub fn StickyRpc.current_url(s: StickyRpc) -> str { s.endpoints[s.index].url.clone() }
 pub fn StickyRpc.current_suspect_log_count(s: StickyRpc) -> u64 { s.endpoints[s.index].suspect_log_count }
 pub fn StickyRpc.current_endpoint(s: StickyRpc) -> EvmRpcEndpoint {

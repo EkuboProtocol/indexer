@@ -38,35 +38,6 @@ pub fn topic0_of(sig: str) -> uint.U256 {
     uint.U256.from_be_bytes(std.crypto.keccak256(sig))
 }
 
-pub const TOPIC_POOL_INITIALIZED_HEX: str = "0x5e4688b340694b7c7fd30047fd082117dc46e32acfbf81a44bb1fac0ae65154d"
-pub const TOPIC_V2_POSITION_UPDATED_HEX: str = "0xa2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c"
-pub const TOPIC_V2_POSITION_FEES_COLLECTED_HEX: str = "0xbb3992d83c721f12a8f32242e0d21c3613949c6a69d2a35deecdf6943a61c8b2"
-pub const TOPIC_PROTOCOL_FEES_WITHDRAWN_HEX: str = "0x8fc241308ffc17817e6a8c6a52a8f7cd4931dfca0c539fd35a630311c7e4c57b"
-pub const TOPIC_FEES_ACCUMULATED_HEX: str = "0xf7e050d866774820d81a86ca676f3afe7bc72603ee893f82e99c08fbde39af6c"
-pub const TOPIC_EXTENSION_REGISTERED_HEX: str = "0xec1256266e470abb868620c851f6bde2a3ff602549dcad318ab9ccfcb2977f14"
-pub const TOPIC_ERC721_TRANSFER_HEX: str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
-pub const TOPIC_V2_ORDER_UPDATED_HEX: str = "0x7c8a7287149dd38ccf269c60c4074a91adb99a9df90bff524e1f75d3e99e1b0b"
-pub const TOPIC_V2_ORDER_PROCEEDS_WITHDRAWN_HEX: str = "0x7fce005f86d524b780c41f8bf45b002bef31a9d576e64498b27aedef4ff7220a"
-pub const TOPIC_INCENTIVES_FUNDED_HEX: str = "0x15cbc3785d6c225df42bdfaec854f81d0afcccdcefaeabef19179ed59d52f3d5"
-pub const TOPIC_INCENTIVES_REFUNDED_HEX: str = "0xd6206cb67c5fd50198d5d210338167aed7b5ec0c9ada8ca37adb3f74ea03395d"
-pub const TOPIC_TOKEN_WRAPPER_DEPLOYED_HEX: str = "0xd156160e7e47c8bdc4102917387c735d32cac065a445a0389a8952835f77478c"
-pub const TOPIC_V3_POSITION_UPDATED_HEX: str = "0x704b3ab4a76158ad4d66625a2a43be81edbffd24630e8fde5174e97035370a07"
-pub const TOPIC_V3_POSITION_FEES_COLLECTED_HEX: str = "0xd76ec32fbc3f07c70828b4f94343ee73279d0e8d4d2f28b018a4e67f37497753"
-pub const TOPIC_POOL_BOOSTED_HEX: str = "0x2e7673084df1be3c83415d000644819451eb77966bda2a98c67d31dee56ebe66"
-pub const TOPIC_AUCTION_COMPLETED_HEX: str = "0x2d50ec660e39ff48690ec5ef501c1df8110c6d30b38adfec2995a319358a130d"
-pub const TOPIC_AUCTION_FUNDS_ADDED_HEX: str = "0x5e903e9ddb719f1714bc8780c5156eec7492104d2dde2aa280310d4f7e8d0ce8"
-pub const TOPIC_BOOST_STARTED_HEX: str = "0x9e7c14ac24847369f48b68eb1f9f041ebe1f648093f9392c8991f929025d211b"
-pub const TOPIC_CREATOR_PROCEEDS_COLLECTED_HEX: str = "0xb75a46bbbb7e0009c4fdbf46dda025b371c337f652d7d0df1c4e7ceb437c07a9"
-pub const TOPIC_V3_ORDER_UPDATED_HEX: str = "0x8c8c473f31171bbd0f7702c5c4b1f7167c5f452722221d077b38fcf066624083"
-pub const TOPIC_V3_ORDER_PROCEEDS_WITHDRAWN_HEX: str = "0x31d26f11bb53cdacb84bf1c4daef5696f62c14d2eb3e05ec5679d62b24097b8e"
-pub const TOPIC_VE33_STAKE_CHANGED_HEX: str = "0xe30a8323d4882743c752c0b61e6da19a7e15afea9f3c981a1a086db1a6bffe59"
-pub const TOPIC_VE33_VOTE_WEIGHT_APPLIED_HEX: str = "0xc4004428c51fff8ba2e6eecd21dc7d2cfe349f256f2d98acb137a72d55de6960"
-pub const TOPIC_VE33_POOL_FEES_ACCOUNTED_HEX: str = "0x23ae092c9dd23f53abf5116513af892e1836000eca8f93733c03bb182be9b4d2"
-pub const TOPIC_VE33_POOL_FEES_CLAIMED_HEX: str = "0x26650f1483531e928b75354f3e8f908cbcc0d84f1d6d11a1c608155a7ce996ec"
-pub const TOPIC_VE33_EMISSIONS_SCHEDULED_HEX: str = "0xaad4f405839f8758804fbbf8981d213da9cfe9d0e0e7cdaac48718f26977eea2"
-pub const TOPIC_VE33_POOL_EMISSIONS_ACCRUED_HEX: str = "0x1c496d1d044c3c56bc013ba0ca2ea50152732330b9529be0368bad6f1d1f22e1"
-pub const TOPIC_VE33_REWARDS_CLAIMED_HEX: str = "0x8d77ba9053ca52d3ea8052b0f50c82694f9a09f4fde822c5c262becb2885183b"
-
 // ---------------------------------------------------------------------------
 // Processor descriptor & concrete enum (no closures needed)
 // ---------------------------------------------------------------------------
@@ -1038,17 +1009,6 @@ pub fn decode_and_handle_into(
     }
 }
 
-/// Decodes and handles a matched EVM log, returning all `DaoOp`s in exact execution order.
-pub fn decode_and_handle(
-    proc: EvmProcessor,
-    key: pkg_types.EventKey,
-    log: pkg_types.StreamEvmLog,
-) -> Vec<pkg_types.DaoOp> fails { pkg_types.IndexerError } {
-    let ops: Vec<pkg_types.DaoOp> = []
-    decode_and_handle_into(proc, key, log, mut ops)?
-    ops
-}
-
 // ---------------------------------------------------------------------------
 // V2 processor builder
 // ---------------------------------------------------------------------------
@@ -1290,28 +1250,3 @@ pub fn create_log_processors_v3(cfg: LogProcessorConfigV3) -> Vec<EvmProcessor> 
     out
 }
 
-/// Processes every log in `block` sequentially through its matched processors (1-indexed `filter_ids`).
-pub fn process_evm_block(
-    processors: [EvmProcessor],
-    block: pkg_types.StreamEvmBlock,
-) -> Vec<pkg_types.DaoOp> fails { pkg_types.IndexerError } {
-    let ops: Vec<pkg_types.DaoOp> = []
-    for li in 0u64..block.logs.len() {
-        let log = block.logs[li]
-        let key = pkg_types.EventKey {
-            block_number: block.header.number,
-            transaction_index: log.transaction_index,
-            event_index: log.log_index,
-            emitter: address_to_u256(log.address),
-            transaction_hash: log.transaction_hash,
-        }
-        for fi in 0u64..log.filter_ids.len() {
-            let fid = log.filter_ids[fi]
-            if fid == 0u32 || fid.to_u64() > processors.len() {
-                fail pkg_types.IndexerError.Validation("Invalid filter id ${fid}")
-            }
-            decode_and_handle_into(processors[fid.to_u64() - 1u64], key, log, mut ops)?
-        }
-    }
-    ops
-}

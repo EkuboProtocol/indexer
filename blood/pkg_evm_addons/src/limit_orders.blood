@@ -7,7 +7,6 @@ pub const MAX_LIMIT_ORDER_LEVEL: i32 = 887228i32
 priv const TAKE_LOG_BYTES: u64 = 104u64
 priv const SET_BATCH_HEADER_BYTES: u64 = 60u64
 priv const SET_BATCH_OP_BYTES: u64 = 96u64
-priv const SET_BATCH_FOOTER_BYTES: u64 = 32u64
 priv const SET_BATCH_BASE_BYTES: u64 = 92u64
 
 pub const ALCHEMY_PAYG_MAX_LOG_RANGE: i64 = 10_000i64
@@ -72,15 +71,6 @@ pub struct LimitOrdersCatchUpConfig {
     pub starting_cursor_block_number: i64
     pub deploy_block_override: Option<i64> = .None
     pub initialized_fresh_cursor: bool = false
-}
-
-@derive(Copy, Eq, Show)
-pub struct LimitOrdersCatchUpResult {
-    pub deploy_block: i64
-    pub target_block: i64
-    pub chunks_processed: u64
-    pub blocks_with_events: u64
-    pub events_processed: u64
 }
 
 @derive(Eq, Show)
@@ -319,15 +309,6 @@ pub fn parse_limit_orders_log(data: [u8]) -> ParsedLimitOrdersLog fails { pkg_ty
     fail pkg_types.IndexerError.Decode("Unexpected LimitOrders log byte length: ${byte_length}")
 }
 
-/// Decodes a `0x`-prefixed hex LimitOrders log payload into `ParsedLimitOrdersLog`.
-pub fn parse_limit_orders_log_hex(data_hex: str) -> ParsedLimitOrdersLog fails { pkg_types.IndexerError } {
-    if data_hex.len() <= 2u64 {
-        fail pkg_types.IndexerError.Decode("Invalid LimitOrders log hex data: ${data_hex}")
-    }
-    let bs = parse_hex_bytes_strict(data_hex, "LimitOrders log")?
-    parse_limit_orders_log(bs.view_of())?
-}
-
 /// Parses a LimitOrders log payload straight into its `pkg_types.DaoOp`.
 pub fn parse_limit_orders_log_to_op(
     key: pkg_types.EventKey,
@@ -377,94 +358,6 @@ pub fn decode_limit_orders_manager_transfer(
 // ---------------------------------------------------------------------------
 // Encoders
 // ---------------------------------------------------------------------------
-
-priv const MASK_UINT128: uint.U256 = uint.U256.from_limbs([
-    0xffffffffffffffffu64,
-    0xffffffffffffffffu64,
-    0u64,
-    0u64,
-])
-
-@overflow(wrap)
-priv fn i32_low_24(v: i32) -> uint.U256 {
-    let u: u64 = v.to_i64().to_u64() & 0xffffffu64
-    uint.U256.from_u64(u)
-}
-
-pub fn encode_pool_balance_update_word(delta0: abi.I256, delta1: abi.I256) -> uint.U256 {
-    let d0 = delta0.raw.bit_and(MASK_UINT128).shl(128u64)
-    let d1 = delta1.raw.bit_and(MASK_UINT128)
-    d0.bit_or(d1)
-}
-
-pub fn encode_limit_order_take_log(
-    token0: abi.Address20,
-    token1: abi.Address20,
-    amount: abi.I256,
-    consume_all: bool,
-    is_token1: bool,
-    start_level: i32,
-    limit_level: i32,
-    delta0: abi.I256,
-    delta1: abi.I256,
-) -> Vec<u8> {
-    let params = amount.raw.bit_and(MASK_UINT128).shl(128u64)
-        .bit_or(if consume_all { uint.U256.ONE.shl(49u64) } else { uint.U256.ZERO })
-        .bit_or(if is_token1 { uint.U256.ONE.shl(48u64) } else { uint.U256.ZERO })
-        .bit_or(i32_low_24(start_level).shl(24u64))
-        .bit_or(i32_low_24(limit_level))
-    let update = encode_pool_balance_update_word(delta0, delta1)
-    let out: Vec<u8> = Vec.with_capacity(TAKE_LOG_BYTES)
-    push_address_20(mut out, token0)
-    push_address_20(mut out, token1)
-    push_u256_word(mut out, params)
-    push_u256_word(mut out, update)
-    out
-}
-
-@derive(Copy, Eq, Show)
-pub struct LimitOrderSetOpInput {
-    pub salt: uint.U256
-    pub is_token1: bool
-    pub level: i32
-    pub size: uint.U256
-    pub placed: bool
-    pub previous_level: i32
-    pub removed: uint.U256
-    pub filled: uint.U256
-}
-
-pub fn encode_limit_order_set_batch_log(
-    owner: abi.Address20,
-    token0: abi.Address20,
-    token1: abi.Address20,
-    operations: [LimitOrderSetOpInput],
-    delta0: abi.I256,
-    delta1: abi.I256,
-) -> Vec<u8> fails { pkg_types.IndexerError } {
-    if operations.is_empty() {
-        fail pkg_types.IndexerError.Validation("SetBatch log requires at least one operation")
-    }
-    let out: Vec<u8> = Vec.with_capacity(SET_BATCH_BASE_BYTES + operations.len() * SET_BATCH_OP_BYTES)
-    push_address_20(mut out, owner)
-    push_address_20(mut out, token0)
-    push_address_20(mut out, token1)
-    for i in 0u64..operations.len() {
-        let op = operations[i]
-        let params = (if op.is_token1 { uint.U256.ONE.shl(136u64) } else { uint.U256.ZERO })
-            .bit_or(i32_low_24(op.level).shl(112u64))
-            .bit_or(op.size.bit_and(MASK_UINT112))
-        let result = (if op.placed { uint.U256.ONE.shl(248u64) } else { uint.U256.ZERO })
-            .bit_or(i32_low_24(op.previous_level).shl(224u64))
-            .bit_or(op.removed.bit_and(MASK_UINT112).shl(112u64))
-            .bit_or(op.filled.bit_and(MASK_UINT112))
-        push_u256_word(mut out, op.salt)
-        push_u256_word(mut out, params)
-        push_u256_word(mut out, result)
-    }
-    push_u256_word(mut out, encode_pool_balance_update_word(delta0, delta1))
-    out
-}
 
 // ---------------------------------------------------------------------------
 // Processor validation & filter descriptors
@@ -641,39 +534,6 @@ pub fn next_limit_orders_chunk_plan(
         }
     }
     .Some(LimitOrdersChunkPlan { chunk_start, chunk_end, active_emitters: move active })
-}
-
-/// Binary searches `[low_block, high_block]` via `eth_getCode` to find the first block
-/// where `address` has non-empty runtime bytecode.
-pub fn discover_contract_deploy_block_binary_search(
-    rpc_url: str,
-    address: abi.Address20,
-    low_block: i64,
-    high_block: i64,
-) -> i64 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    if low_block < 0i64 || high_block < low_block {
-        fail pkg_types.IndexerError.Validation("Invalid binary search range [${low_block}, ${high_block}]")
-    }
-    let high_code = rpc_eth_get_code(rpc_url, address, high_block)?
-    if high_code.is_empty() {
-        fail pkg_types.IndexerError.Rpc("Contract ${address.to_checksum()} has no code at block ${high_block}")
-    }
-    let low_code = rpc_eth_get_code(rpc_url, address, low_block)?
-    if !low_code.is_empty() {
-        return low_block
-    }
-    let lo = low_block
-    let hi = high_block
-    while lo + 1i64 < hi {
-        let mid = lo + (hi - lo) / 2i64
-        let mid_code = rpc_eth_get_code(rpc_url, address, mid)?
-        if mid_code.is_empty() {
-            lo = mid
-        } else {
-            hi = mid
-        }
-    }
-    hi
 }
 
 // ---------------------------------------------------------------------------

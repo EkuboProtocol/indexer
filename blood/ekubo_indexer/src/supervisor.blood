@@ -70,12 +70,6 @@ pub fn NoBlocksWatchdog.new_unarmed() -> NoBlocksWatchdog {
     NoBlocksWatchdog.new(0i64)
 }
 
-pub fn NoBlocksWatchdog.clone_handle(w: NoBlocksWatchdog) -> NoBlocksWatchdog {
-    NoBlocksWatchdog {
-        last_ms: std.sync.Shared.share<std.sync.Mutex<i64>>(w.last_ms),
-    }
-}
-
 pub fn NoBlocksWatchdog.release(move w: NoBlocksWatchdog) {
     let NoBlocksWatchdog { last_ms } = move w
     std.sync.Shared.release_mutex<i64>(move last_ms)

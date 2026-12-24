@@ -278,19 +278,3 @@ pub fn run_migrations(
     }
 }
 
-/// Same as `run_migrations` without printing progress lines.
-pub fn run_migrations_quiet(
-    mut conn: pg.Conn,
-    migrations_dir: str,
-) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
-    let saved_timeout = conn.io_timeout_ms()
-    conn.set_io_timeout_ms(0u64)
-    let res: Result<u64, pkg_types.IndexerError> = try {
-        run_migrations_impl(mut conn, migrations_dir, false)?
-    }
-    conn.set_io_timeout_ms(saved_timeout)
-    match res {
-        .Ok(n) => n,
-        .Err(e) => fail e,
-    }
-}

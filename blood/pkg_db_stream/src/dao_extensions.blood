@@ -1103,62 +1103,6 @@ pub fn dao_insert_evm_limit_order_set_batch(
     insert_limit_order_level_deltas(mut conn, chain_id, key, event_id, ev.token0, ev.token1, ev.level_deltas)?
 }
 
-pub fn dao_load_limit_order_synced_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    emitter: uint.U256,
-) -> Option<i64> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_numeric_u256(emitter)]
-    let res = dao_query_checked(
-        mut conn,
-        "SELECT synced_block_number FROM limit_order_sync_state WHERE chain_id = $1 AND emitter = $2",
-        params,
-        "loadLimitOrderSyncedBlock",
-    )?
-    if res.rows.is_empty() {
-        return .None
-    }
-    .Some(pkg_types.cell_req_i64(res.rows[0u64], 0u64, "synced_block_number")?)
-}
-
-pub fn dao_upsert_limit_order_synced_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    emitter: uint.U256,
-    synced_block_number: i64,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 3] = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(emitter),
-        pkg_types.param_i64(synced_block_number),
-    ]
-    let _ = dao_exec_checked(
-        mut conn,
-        "INSERT INTO limit_order_sync_state (chain_id, emitter, synced_block_number) VALUES ($1, $2, $3) ON CONFLICT (chain_id, emitter) DO UPDATE SET synced_block_number = EXCLUDED.synced_block_number WHERE EXCLUDED.synced_block_number > limit_order_sync_state.synced_block_number",
-        params,
-        "upsertLimitOrderSyncedBlock",
-    )?
-}
-
-pub fn dao_advance_limit_order_synced_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    emitter: uint.U256,
-    synced_block_number: i64,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 3] = [
-        pkg_types.param_i64(synced_block_number),
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(emitter),
-    ]
-    let _ = dao_exec_checked(
-        mut conn,
-        "UPDATE limit_order_sync_state SET synced_block_number = $1 WHERE chain_id = $2 AND emitter = $3 AND synced_block_number < $1",
-        params,
-        "advanceLimitOrderSyncedBlock",
-    )?
-}
-
 // ---------------------------------------------------------------------------
 // ZeroSeedLaunch
 // ---------------------------------------------------------------------------
@@ -1817,28 +1761,6 @@ priv fn launchy_field_opt(fields: [pkg_types.LaunchyField], key: str) -> Option<
         }
     }
     .None
-}
-
-pub fn dao_launchy_reward_factory(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    key: pkg_types.EventKey,
-    token_class: uint.U256,
-) -> Option<uint.U256> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 6] = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(key.emitter),
-        pkg_types.param_numeric_u256(token_class),
-        pkg_types.param_i64(key.block_number),
-        pkg_types.param_i32(key.transaction_index),
-        pkg_types.param_i32(key.event_index),
-    ]
-    let sql = "SELECT factory FROM starknet_launchy_events WHERE chain_id = $1 AND token = $2 AND token_class = $3 AND kind = 'created' AND (fields->>'deployed_class')::numeric = $3 AND event_id < compute_event_id($4, $5, $6)"
-    let res = dao_query_checked(mut conn, sql, params, "launchyRewardFactory")?
-    if res.rows.is_empty() {
-        return .None
-    }
-    .Some(pkg_types.cell_req_u256(res.rows[0u64], 0u64, "factory")?)
 }
 
 pub fn dao_has_ready_launchy_coverage(

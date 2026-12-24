@@ -161,8 +161,6 @@ pub fn assert_recovery_walk_allowed(
 // Stream endpoint validation
 // ---------------------------------------------------------------------------
 
-pub const ALCHEMY_PAYG_MAX_LOG_RANGE: i64 = 10_000i64
-
 priv fn has_whitespace(s: str) -> bool {
     for i in 0u64..s.len() {
         let b = s.byte(i)
@@ -199,68 +197,9 @@ pub fn require_rpc_url(value: Option<str>, name: str) -> str fails { pkg_types.I
     url
 }
 
-/// Parses `EVM_RPC_URL` as an ordered, non-empty, duplicate-free list of HTTP(S) URLs.
-pub fn require_evm_rpc_urls(value: Option<str>) -> Vec<str> fails { pkg_types.IndexerError } {
-    let raw = value ?? ""
-    let parts = raw.split(",")
-    let entries: Vec<str> = []
-    for i in 0u64..parts.len() {
-        entries.push(pkg_types.trim_ws(parts[i]))
-    }
-    if entries.len() == 1u64 && entries[0u64].is_empty() {
-        fail pkg_types.IndexerError.Config("Missing EVM_RPC_URL")
-    }
-    for i in 0u64..entries.len() {
-        if entries[i].is_empty() {
-            fail pkg_types.IndexerError.Config("EVM_RPC_URL must not contain an empty entry")
-        }
-    }
-    let urls: Vec<str> = []
-    let seen = Set.new<str>()
-    for i in 0u64..entries.len() {
-        let u = require_rpc_url(.Some(entries[i].clone()), "EVM_RPC_URL")?
-        if !seen.insert(u.clone()) {
-            fail pkg_types.IndexerError.Config("EVM_RPC_URL lists an endpoint twice")
-        }
-        urls.push(move u)
-    }
-    urls
-}
-
 /// Validates `STARKNET_RPC_URL` as a single HTTP(S) RPC URL.
 pub fn require_starknet_rpc_url(value: Option<str>) -> str fails { pkg_types.IndexerError } {
     require_rpc_url(value, "STARKNET_RPC_URL")?
-}
-
-/// True when `url` points at an Alchemy hostname (`alchemy.com` / `alchemyapi.io` or subdomains).
-pub fn is_alchemy_rpc_url(url: str) -> bool {
-    let parsed_opt: Option<std.url.UrlView> = try { .Some(std.url.parse_view(url)?) } catch {
-        std.Malformed { .. } => .None,
-    }
-    let .Some(parsed) = parsed_opt else { return false }
-    let host = std.text.lower("${parsed.host}")
-    host == "alchemy.com"
-        || host.ends_with(".alchemy.com")
-        || host == "alchemyapi.io"
-        || host.ends_with(".alchemyapi.io")
-}
-
-/// Refuses log range sizes exceeding Alchemy PAYG's 10,000-block `eth_getLogs` cap.
-pub fn assert_alchemy_log_range(
-    urls: [str],
-    range_blocks: i64,
-    setting_name: str,
-) fails { pkg_types.IndexerError } {
-    if range_blocks <= ALCHEMY_PAYG_MAX_LOG_RANGE {
-        return
-    }
-    for i in 0u64..urls.len() {
-        if is_alchemy_rpc_url(urls[i]) {
-            fail pkg_types.IndexerError.Config(
-                "${setting_name} (${range_blocks}) exceeds Alchemy's ${ALCHEMY_PAYG_MAX_LOG_RANGE}-block eth_getLogs limit"
-            )
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -2,13 +2,12 @@ namespace abi
 
 test "i256 arithmetic and to_signed_i256" {
     assert I256.ZERO.to_dec_str() == "0"
-    assert I256.from_i64(-1i64).to_dec_str() == "-1"
-    assert I256.from_i64(-9223372036854775808i64).to_dec_str() == "-9223372036854775808"
-    assert I256.MIN.is_negative()
-    assert I256.MAX.is_positive()
-    assert I256.MIN.lt(I256.from_i64(-1i64))
-    assert I256.from_i64(-1i64).lt(I256.ZERO)
-    assert I256.ZERO.lt(I256.ONE)
+    let neg_one = I256.parse_dec("-1")?
+    let min = I256.from_twos(I256_SIGN_BIT)
+    assert min.is_negative()
+    assert min.to_dec_str() == "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+    assert I256.cmp(min, neg_one) == .Less
+    assert I256.cmp(neg_one, I256.ZERO) == .Less
 
     // 32-bit sign extension of 0xffffffff -> -1
     let neg1 = to_signed_i256(uint.U256.from_u64(0xffffffffu64), 32u32)

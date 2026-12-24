@@ -93,10 +93,6 @@ pub fn hex_u64_minimal(v: u64) -> str {
     abi.format_hex_u64(v)
 }
 
-pub fn same_address(a: abi.Address20, b: abi.Address20) -> bool {
-    a == b
-}
-
 pub fn address_from_topic_u256(topic: uint.U256) -> abi.Address20 {
     let be = topic.to_be_bytes()
     let arr: [u8; 20] = [0u8; 20]
@@ -316,12 +312,6 @@ pub fn push_i64_word(mut out: Vec<u8>, v: i64) {
     out.push(((u >> 16u64) & 0xffu64).to_u8())
     out.push(((u >> 8u64) & 0xffu64).to_u8())
     out.push((u & 0xffu64).to_u8())
-}
-
-pub fn push_address_20(mut out: Vec<u8>, addr: abi.Address20) {
-    for i in 0u64..20u64 {
-        out.push(addr.bytes[i])
-    }
 }
 
 pub fn push_address_word(mut out: Vec<u8>, addr: abi.Address20) {
@@ -593,22 +583,6 @@ pub fn json_rpc_post(
     }
 }
 
-/// Executes `eth_call` at `"latest"` and returns raw return bytes.
-pub fn rpc_eth_call_latest(
-    rpc_url: str,
-    to: abi.Address20,
-    calldata: [u8],
-) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    let to_hex = to.to_hex_lower()
-    let data_hex = abi.encode_hex_prefixed(calldata)
-    let params = "[{\"to\":\"${to_hex}\",\"data\":\"${data_hex}\"},\"latest\"]"
-    let val = json_rpc_post(rpc_url, "eth_call", params)?
-    match json_as_str(val) {
-        .Some(hex_str) => parse_hex_bytes_strict(hex_str, "eth_call result")?,
-        .None => fail pkg_types.IndexerError.Rpc("eth_call returned non-string result"),
-    }
-}
-
 /// Executes `eth_call` pinned to `{ "blockHash": block_hash_hex, "requireCanonical": true }`.
 pub fn rpc_eth_call_at_block_hash(
     rpc_url: str,
@@ -626,21 +600,3 @@ pub fn rpc_eth_call_at_block_hash(
     }
 }
 
-/// Executes `eth_getCode` at a specific block number and returns raw runtime bytecode.
-pub fn rpc_eth_get_code(
-    rpc_url: str,
-    address: abi.Address20,
-    block_number: i64,
-) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    if block_number < 0i64 {
-        fail pkg_types.IndexerError.Validation("block_number must be non-negative, got ${block_number}")
-    }
-    let addr_hex = address.to_hex_lower()
-    let block_hex = hex_u64_minimal(block_number.to_u64())
-    let params = "[\"${addr_hex}\",\"${block_hex}\"]"
-    let val = json_rpc_post(rpc_url, "eth_getCode", params)?
-    match json_as_str(val) {
-        .Some(hex_str) => parse_hex_bytes_strict(hex_str, "eth_getCode result")?,
-        .None => fail pkg_types.IndexerError.Rpc("eth_getCode returned non-string result"),
-    }
-}

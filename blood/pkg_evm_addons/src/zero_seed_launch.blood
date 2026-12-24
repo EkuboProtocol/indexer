@@ -2,17 +2,6 @@
 /// validation, and filter descriptors.
 namespace pkg_evm_addons
 
-pub const ZERO_SEED_LAUNCH_SOURCE_COMMIT: str = "853b608ec26d4c80bdad6e394cb8ba686e1ae615"
-
-pub const ZERO_SEED_LAUNCH_EXTENSION_HEX: str = "0x517621Ea1bf51F31826819b118fa4dfEb4D198D2"
-pub const ZERO_SEED_LAUNCH_PERIPHERY_HEX: str = "0x52378E3Cf26554bc83bBA4fa9ADe6d70Cfa23921"
-pub const ZERO_SEED_LAUNCH_CORE_HEX: str = "0x00000000000014aA86C5d3c41765bb24e11bd701"
-pub const ZERO_SEED_LAUNCH_CODEHASH_HEX: str =
-    "0xa66e365089d80b017edeb98237831260bf9e1b7d5f3965d42be5672de6b0d70e"
-
-pub const EMPTY_RUNTIME_CODEHASH_HEX: str =
-    "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
-
 pub const ZERO_SEED_LAUNCH_EXTENSION_ADDRESS: abi.Address20 = abi.Address20 {
     bytes: [
         0x51u8, 0x76u8, 0x21u8, 0xeau8, 0x1bu8, 0xf5u8, 0x1fu8, 0x31u8, 0x82u8, 0x68u8,

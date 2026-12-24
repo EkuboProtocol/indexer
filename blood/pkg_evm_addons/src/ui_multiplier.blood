@@ -142,13 +142,6 @@ pub fn is_execution_failure_code(code: i64) -> bool {
     code != -32005i64 && code != 429i64
 }
 
-pub fn is_execution_failure_outcome(outcome: RpcPostOutcome) -> bool {
-    match outcome {
-        .RpcError { code, .. } => is_execution_failure_code(code),
-        _ => false,
-    }
-}
-
 /// Encodes Multicall3 `aggregate3((address target, bool allowFailure, bytes callData)[])`
 /// with 3 calls (`uiMultiplier()`, `newUIMultiplier()`, `effectiveAt()`) per token.
 pub fn encode_multicall3_aggregate3(tokens: [uint.U256]) -> Vec<u8> fails { pkg_types.IndexerError } {
@@ -444,15 +437,6 @@ pub fn read_ui_multipliers_cancellable(
     out
 }
 
-pub fn read_ui_multipliers(
-    rpc_url: str,
-    multicall_address: abi.Address20,
-    tokens: [uint.U256],
-    tokens_per_call: u64,
-) -> Vec<UiMultiplierRead> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
-    read_ui_multipliers_cancellable(rpc_url, multicall_address, tokens, tokens_per_call, .None)?
-}
-
 /// Executes one full UI multiplier refresh cycle against PostgreSQL and `rpc_url`, checking
 /// `cancel` between Multicall3 chunks so worker shutdown/error never blocks on remaining batches.
 pub fn run_ui_multiplier_refresh_cycle_cancellable(
@@ -563,21 +547,3 @@ pub fn run_ui_multiplier_refresh_cycle_cancellable(
     }
 }
 
-pub fn run_ui_multiplier_refresh_cycle(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    rpc_url: str,
-    config: UiMultiplierConfig,
-    mut absent_probed_at: Map<str, i64>,
-    now_ms: i64,
-) -> UiMultiplierRefreshSummary needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { pkg_types.IndexerError } {
-    run_ui_multiplier_refresh_cycle_cancellable(
-        mut conn,
-        chain_id,
-        rpc_url,
-        config,
-        mut absent_probed_at,
-        now_ms,
-        .None,
-    )?
-}

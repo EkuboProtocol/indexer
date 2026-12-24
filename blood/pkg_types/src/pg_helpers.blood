@@ -367,22 +367,6 @@ pub fn param_numeric_i256(v: abi.I256) -> pg.Param {
     pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(v.to_dec_str())))
 }
 
-pub fn param_numeric_i128(v: abi.I128) -> pg.Param {
-    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(v.to_dec_str())))
-}
-
-pub fn param_numeric_u128(v: uint.U128) -> pg.Param {
-    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(std.text.show(v))))
-}
-
-pub fn param_numeric_i64(v: i64) -> pg.Param {
-    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(std.text.show(v))))
-}
-
-pub fn param_numeric_dec_str(dec: str) -> pg.Param {
-    pg.Param.ext(pg.NUMERIC, false, .Some(std.bytes.of_str(dec)))
-}
-
 pub fn param_timestamptz_ms(epoch_ms: i64) -> pg.Param {
     pg.Param.ext(pg.TIMESTAMPTZ, false, .Some(std.bytes.of_str(format_iso8601_utc_ms(epoch_ms))))
 }
@@ -416,10 +400,6 @@ pub fn param_i64_array(items: [i64]) -> pg.Param {
     }
     out.push_byte('}')
     pg.Param.ext(pg.INT8_ARRAY, false, .Some(out.into_vec()))
-}
-
-pub fn param_f64(v: f64) -> pg.Param {
-    pg.Param.ext(pg.FLOAT8, false, .Some(std.bytes.of_str(std.text.show(v))))
 }
 
 // Row cell extraction helpers

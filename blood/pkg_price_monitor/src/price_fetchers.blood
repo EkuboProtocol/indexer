@@ -49,8 +49,6 @@ pub fn pow10_u256(exp: u32) -> uint.U256 {
 // ---------------------------------------------------------------------------
 
 pub const MULTICALL3_AGGREGATE3_SELECTOR: [u8; 4] = [0x82u8, 0xadu8, 0x56u8, 0xcbu8]
-pub const CHAINLINK_DECIMALS_SELECTOR: [u8; 4] = [0x31u8, 0x3cu8, 0xe5u8, 0x67u8]
-pub const CHAINLINK_LATEST_ROUND_DATA_SELECTOR: [u8; 4] = [0xfeu8, 0xafu8, 0x96u8, 0x8cu8]
 
 priv fn push_u64_be_word(mut out: std.bytes.Bytes, v: u64) {
     for _i in 0u64..24u64 { out.push_byte(0u8) }

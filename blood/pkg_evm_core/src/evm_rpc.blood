@@ -2,8 +2,6 @@
 /// envelope validation, retries of null blocks, and endpoint URL checks.
 namespace pkg_evm_core
 
-pub const DEFAULT_NULL_BLOCK_RETRY_COUNT: u64 = 5u64
-pub const DEFAULT_NULL_BLOCK_RETRY_DELAY_MS: u64 = 600u64
 pub const ALCHEMY_PAYG_MAX_LOG_RANGE: i64 = 10_000i64
 pub const WRONG_CHAIN_ID_PREFIX: str = "WRONG_CHAIN_ID: "
 
@@ -57,13 +55,6 @@ pub enum EvmBlockTag {
 pub struct NullBlockRetryConfig {
     pub retry_count: u64 = 5u64
     pub retry_delay_ms: u64 = 600u64
-}
-
-pub fn NullBlockRetryConfig.default() -> NullBlockRetryConfig {
-    NullBlockRetryConfig {
-        retry_count: DEFAULT_NULL_BLOCK_RETRY_COUNT,
-        retry_delay_ms: DEFAULT_NULL_BLOCK_RETRY_DELAY_MS,
-    }
 }
 
 @derive(Eq, Show)

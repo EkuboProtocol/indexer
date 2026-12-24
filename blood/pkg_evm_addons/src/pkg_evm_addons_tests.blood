@@ -72,6 +72,109 @@ priv fn j_list(v: std.json.Value) -> Vec<std.json.Value> {
 // 1. Limit Orders tests
 // ---------------------------------------------------------------------------
 
+priv const MASK_UINT128: uint.U256 = uint.U256.from_limbs([
+    0xffffffffffffffffu64,
+    0xffffffffffffffffu64,
+    0u64,
+    0u64,
+])
+
+/// Decodes a `0x`-prefixed hex LimitOrders log payload into `ParsedLimitOrdersLog`.
+priv fn parse_limit_orders_log_hex(data_hex: str) -> ParsedLimitOrdersLog fails { pkg_types.IndexerError } {
+    if data_hex.len() <= 2u64 {
+        fail pkg_types.IndexerError.Decode("Invalid LimitOrders log hex data: ${data_hex}")
+    }
+    let bs = parse_hex_bytes_strict(data_hex, "LimitOrders log")?
+    parse_limit_orders_log(bs.view_of())?
+}
+
+@overflow(wrap)
+priv fn i32_low_24(v: i32) -> uint.U256 {
+    let u: u64 = v.to_i64().to_u64() & 0xffffffu64
+    uint.U256.from_u64(u)
+}
+
+priv fn encode_pool_balance_update_word(delta0: abi.I256, delta1: abi.I256) -> uint.U256 {
+    let d0 = delta0.raw.bit_and(MASK_UINT128).shl(128u64)
+    let d1 = delta1.raw.bit_and(MASK_UINT128)
+    d0.bit_or(d1)
+}
+
+priv fn encode_limit_order_take_log(
+    token0: abi.Address20,
+    token1: abi.Address20,
+    amount: abi.I256,
+    consume_all: bool,
+    is_token1: bool,
+    start_level: i32,
+    limit_level: i32,
+    delta0: abi.I256,
+    delta1: abi.I256,
+) -> Vec<u8> {
+    let params = amount.raw.bit_and(MASK_UINT128).shl(128u64)
+        .bit_or(if consume_all { uint.U256.ONE.shl(49u64) } else { uint.U256.ZERO })
+        .bit_or(if is_token1 { uint.U256.ONE.shl(48u64) } else { uint.U256.ZERO })
+        .bit_or(i32_low_24(start_level).shl(24u64))
+        .bit_or(i32_low_24(limit_level))
+    let update = encode_pool_balance_update_word(delta0, delta1)
+    let out: Vec<u8> = Vec.with_capacity(TAKE_LOG_BYTES)
+    push_address_20(mut out, token0)
+    push_address_20(mut out, token1)
+    push_u256_word(mut out, params)
+    push_u256_word(mut out, update)
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv struct LimitOrderSetOpInput {
+    pub salt: uint.U256
+    pub is_token1: bool
+    pub level: i32
+    pub size: uint.U256
+    pub placed: bool
+    pub previous_level: i32
+    pub removed: uint.U256
+    pub filled: uint.U256
+}
+
+priv fn encode_limit_order_set_batch_log(
+    owner: abi.Address20,
+    token0: abi.Address20,
+    token1: abi.Address20,
+    operations: [LimitOrderSetOpInput],
+    delta0: abi.I256,
+    delta1: abi.I256,
+) -> Vec<u8> fails { pkg_types.IndexerError } {
+    if operations.is_empty() {
+        fail pkg_types.IndexerError.Validation("SetBatch log requires at least one operation")
+    }
+    let out: Vec<u8> = Vec.with_capacity(SET_BATCH_BASE_BYTES + operations.len() * SET_BATCH_OP_BYTES)
+    push_address_20(mut out, owner)
+    push_address_20(mut out, token0)
+    push_address_20(mut out, token1)
+    for i in 0u64..operations.len() {
+        let op = operations[i]
+        let params = (if op.is_token1 { uint.U256.ONE.shl(136u64) } else { uint.U256.ZERO })
+            .bit_or(i32_low_24(op.level).shl(112u64))
+            .bit_or(op.size.bit_and(MASK_UINT112))
+        let result = (if op.placed { uint.U256.ONE.shl(248u64) } else { uint.U256.ZERO })
+            .bit_or(i32_low_24(op.previous_level).shl(224u64))
+            .bit_or(op.removed.bit_and(MASK_UINT112).shl(112u64))
+            .bit_or(op.filled.bit_and(MASK_UINT112))
+        push_u256_word(mut out, op.salt)
+        push_u256_word(mut out, params)
+        push_u256_word(mut out, result)
+    }
+    push_u256_word(mut out, encode_pool_balance_update_word(delta0, delta1))
+    out
+}
+
+priv fn push_address_20(mut out: Vec<u8>, addr: abi.Address20) {
+    for i in 0u64..20u64 {
+        out.push(addr.bytes[i])
+    }
+}
+
 test "limit orders take all four directions and dust take" {
     let token0 = must_addr("0x5587AF6850b9c11d6694026db0984Fe8F4f44246")?
     let token1 = must_addr("0x6D8F0CD088f341d7361878fAdC870f0D3ee39D6b")?

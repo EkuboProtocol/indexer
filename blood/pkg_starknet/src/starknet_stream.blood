@@ -561,15 +561,6 @@ pub fn StarknetRpc.new(url: str) -> StarknetRpc {
     }
 }
 
-pub fn StarknetRpc.with_options(url: str, retries: u64, retry_delay_ms: u64, timeout_ms: u64) -> StarknetRpc {
-    StarknetRpc {
-        url: url.clone(),
-        retries,
-        retry_delay_ms,
-        timeout_ms,
-    }
-}
-
 priv enum RpcAttempt {
     Ok(str)
     Retry(StarknetRpcCallError)

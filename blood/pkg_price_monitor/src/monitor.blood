@@ -1,8 +1,6 @@
 /// In-network head-lag monitor.
 namespace pkg_price_monitor
 
-pub const MONITOR_REPORT_TIMEOUT_MS: u64 = 15_000u64
-
 // ---------------------------------------------------------------------------
 // Head-lag rules
 // ---------------------------------------------------------------------------

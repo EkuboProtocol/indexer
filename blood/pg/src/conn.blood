@@ -150,10 +150,6 @@ priv fn inbox_push_notification(mut inbox: AsyncInbox, move n: Notification) {
     inbox.notifications.push_back(move n)
 }
 
-priv fn inbox_pop_notice(mut inbox: AsyncInbox) -> Option<ServerError> { inbox.notices.pop_front() }
-
-priv fn inbox_pop_notification(mut inbox: AsyncInbox) -> Option<Notification> { inbox.notifications.pop_front() }
-
 priv fn inbox_record_async(mut inbox: AsyncInbox, move msg: BackendMsg) -> Option<BackendMsg> {
     match move msg {
         .ParameterStatus { name, value } => { inbox_push_param(mut inbox, move name, move value); .None }
@@ -275,29 +271,6 @@ pub fn Conn.io_timeout_ms(c: Conn) -> u64 { c.io_timeout_ms }
 /// Updates the per-operation socket read/write stall timeout in milliseconds (`0` = no timeout).
 pub fn Conn.set_io_timeout_ms(mut c: Conn, timeout_ms: u64) { c.io_timeout_ms = timeout_ms }
 
-/// True when the connection was upgraded to TLS 1.3 via `SSLRequest`.
-pub fn Conn.is_tls(c: Conn) -> bool { c.tls }
-
-/// Looks up a server runtime parameter received via `ParameterStatus` (such as `server_version`).
-pub fn Conn.server_param(c: Conn, name: str) -> Option<str> {
-    c.inbox.params.get_cloned_str(name)
-}
-
-/// Backend process ID reported by `BackendKeyData` (`0` if not received).
-pub fn Conn.backend_pid(c: Conn) -> u32 { c.backend_pid }
-
-/// Number of prepared statements currently retained in the connection cache.
-pub fn Conn.cached_stmt_count(c: Conn) -> u64 { c.cache.len() }
-
-/// Number of oldest `NoticeResponse` entries dropped because `max_queued_notices` was reached.
-pub fn Conn.dropped_notices(c: Conn) -> u64 { c.inbox.dropped_notices }
-
-/// Number of oldest `NotificationResponse` entries dropped because `max_queued_notifications` was reached.
-pub fn Conn.dropped_notifications(c: Conn) -> u64 { c.inbox.dropped_notifications }
-
-/// Number of `ParameterStatus` entries dropped because the server parameter count or byte limit was reached.
-pub fn Conn.dropped_params(c: Conn) -> u64 { c.inbox.dropped_params }
-
 /// Clears all cached prepared statements and queues server-side `Close` frames
 /// to be flushed on the next extended-query batch outside a failed transaction.
 pub fn Conn.clear_stmt_cache(mut c: Conn) {
@@ -330,112 +303,6 @@ priv fn apply_tag_invalidation(mut c: Conn, tag: str) -> CacheInvalidation {
     .Unchanged
 }
 
-/// Returns and clears all queued `NoticeResponse` messages in FIFO order.
-pub fn Conn.drain_notices(mut c: Conn) -> Vec<ServerError> {
-    let out: Vec<ServerError> = Vec.with_capacity<ServerError>(c.inbox.notices.len())
-    while inbox_pop_notice(mut c.inbox) is .Some(item) {
-        out.push(move item)
-    }
-    out
-}
-
-/// Returns and clears all queued `NotificationResponse` messages in FIFO order.
-pub fn Conn.drain_notifications(mut c: Conn) -> Vec<Notification> {
-    let out: Vec<Notification> = Vec.with_capacity<Notification>(c.inbox.notifications.len())
-    while inbox_pop_notification(mut c.inbox) is .Some(item) {
-        out.push(move item)
-    }
-    out
-}
-
-/// Subscribes this session to `channel` via `LISTEN "channel"`.
-pub fn Conn.listen(mut c: Conn, channel: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let q: str = quote_ident(channel)?
-    let _ = c.simple_query("LISTEN ${q}")?
-}
-
-/// Unsubscribes this session from `channel` via `UNLISTEN "channel"`.
-pub fn Conn.unlisten(mut c: Conn, channel: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let q: str = quote_ident(channel)?
-    let _ = c.simple_query("UNLISTEN ${q}")?
-}
-
-/// Unsubscribes this session from all channels via `UNLISTEN *`.
-pub fn Conn.unlisten_all(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let _ = c.simple_query("UNLISTEN *")?
-}
-
-/// Sends a notification on `channel` with `payload` via `NOTIFY "channel", 'payload'`.
-pub fn Conn.notify(mut c: Conn, channel: str, payload: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let q: str = quote_ident(channel)?
-    let p: str = quote_literal(payload)?
-    let _ = c.simple_query("NOTIFY ${q}, ${p}")?
-}
-
-/// Returns the next pending notification without blocking when no complete frame is available.
-/// Drains any already-queued notification first; otherwise reads immediately available bytes from
-/// the socket (plain TCP via `readable`, TLS via non-blocking `Stream.read`), buffering partial
-/// frames in `rx` and recording interleaved `NoticeResponse` / `ParameterStatus` messages.
-pub fn Conn.poll_notification(mut c: Conn) -> Option<Notification> needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    if inbox_pop_notification(mut c.inbox) is .Some(n) {
-        return .Some(move n)
-    }
-    if c.closed { fail .Closed }
-    while true {
-        if try_decode_buffered_msg(mut c)? is .Some(msg) {
-            match move msg {
-                .NotificationResponse { pid, channel, payload } => {
-                    return .Some(Notification { pid, channel, payload })
-                }
-                other => {
-                    if inbox_record_async(mut c.inbox, move other) is .Some(rest) {
-                        match move rest {
-                            .ErrorResponse(srv) => {
-                                c.closed = true
-                                fail Error.Server(move srv)
-                            }
-                            _ => fail conn_protocol_err(mut c, "unexpected backend message while polling notifications")
-                        }
-                    }
-                }
-            }
-        } else {
-            conn_compact_rx(mut c)
-            let got: TryRead = try { transport_try_read_some(mut c.transport, mut c.rx, READ_CHUNK)? } catch {
-                err => {
-                    c.closed = true
-                    fail err
-                }
-            }
-            match got {
-                .Bytes(_) => (),
-                .WouldBlock => return .None,
-                .Eof => {
-                    c.closed = true
-                    fail Error.Io("unexpected EOF from PostgreSQL server")
-                }
-            }
-        }
-    }
-    .None
-}
-
-/// Waits up to `timeout_ms` in kernel `epoll`/`poll` for a PostgreSQL `NotificationResponse`,
-/// returning immediately if a notification is already buffered or arrives before the timeout,
-/// with zero periodic sleep-loop wakeups while idle.
-pub fn Conn.wait_notification(mut c: Conn, timeout_ms: u64) -> Option<Notification> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if c.poll_notification()? is .Some(n) {
-        return .Some(move n)
-    }
-    if timeout_ms == 0u64 {
-        return .None
-    }
-    if transport_wait_readable_ms(mut c.transport, timeout_ms)? {
-        return c.poll_notification()?
-    }
-    .None
-}
-
 /// Dials a PostgreSQL server using `config`, performs `SSLRequest` / TLS 1.3 upgrade according
 /// to `config.sslmode` (loading system trust roots on demand via `std.sys.TlsRoots`), and
 /// completes the startup and authentication handshake.
@@ -454,14 +321,6 @@ pub fn connect_with_roots(config: Config, move roots: tls.TrustStore) -> Conn ne
     let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
     let stream: TcpTransport = dial_tcp_deadline(config.host, config.port, deadline_ns)?
     connect_with_stream_roots_deadline(config, move stream, move roots, deadline_ns)?
-}
-
-/// Runs `SSLRequest` negotiation (loading `tls.TrustStore.system()` only when the server replies
-/// `'S'`) and the PostgreSQL startup handshake over an already-open `TcpTransport`.
-/// Always closes `stream` on error so the underlying descriptor cannot leak.
-pub fn connect_with_stream(config: Config, move stream: TcpTransport) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
-    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
-    connect_with_stream_deadline(config, move stream, deadline_ns)?
 }
 
 priv fn conn_finish_tls_upgrade(config: Config, move tcp: TcpTransport, move server_name: tls.ServerName, move roots: tls.TrustStore, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
@@ -488,13 +347,6 @@ priv fn connect_with_stream_deadline(config: Config, move stream: TcpTransport, 
             conn_finish_tls_upgrade(config, move tcp, move server_name, move roots, deadline_ns)?
         }
     }
-}
-
-/// Runs `SSLRequest` negotiation using an explicit `tls.TrustStore` and the PostgreSQL startup
-/// handshake over an already-open `TcpTransport`. Always closes `stream` on error.
-pub fn connect_with_stream_roots(config: Config, move stream: TcpTransport, move roots: tls.TrustStore) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
-    connect_with_stream_roots_deadline(config, move stream, move roots, deadline_ns)?
 }
 
 priv fn connect_with_stream_roots_deadline(config: Config, move stream: TcpTransport, move roots: tls.TrustStore, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
@@ -589,34 +441,3 @@ pub fn Conn.query(mut c: Conn, sql: str, params: [Param], stmt_id: u64, prepare:
     run_extended(mut c, sql, params, stmt_id, prepare, true)?
 }
 
-/// Sends a single `CopyData` payload frame over `c` (splitting slices larger than a frame).
-priv fn conn_send_copy_data(mut c: Conn, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    if c.closed { fail .Closed }
-    let max_chunk: u64 = MAX_MESSAGE_LEN - 4u64
-    let at: u64 = 0u64
-    let total: u64 = data.len()
-    if total == 0u64 {
-        return
-    }
-    while at < total {
-        let take: u64 = std.num.min<u64>(max_chunk, total - at)
-        c.tx.clear()
-        encode_copy_data(data[at..(at + take)], mut c.tx)?
-        conn_flush_copy(mut c)?
-        at += take
-    }
-}
-
-/// Sends `CopyDone` (`'c'`) and flushes with interleaved reads/async draining.
-priv fn conn_send_copy_done(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    c.tx.clear()
-    encode_copy_done(mut c.tx)
-    conn_flush_copy(mut c)?
-}
-
-/// Sends `CopyFail` (`'f'`) with `msg` and flushes with interleaved reads/async draining.
-priv fn conn_send_copy_fail(mut c: Conn, msg: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    c.tx.clear()
-    encode_copy_fail(msg, mut c.tx)?
-    conn_flush_copy(mut c)?
-}
