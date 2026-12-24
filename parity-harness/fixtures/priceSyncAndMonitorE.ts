@@ -6,7 +6,6 @@ import {
   type Hex,
 } from "viem";
 import { numberToHex } from "viem";
-import { SCENARIO_BC_ADDR } from "./evmScenarioBC";
 
 export const PRICE_SYNC_USDC =
   "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
@@ -30,15 +29,6 @@ export const CHAINLINK_FEED_EXCL =
 
 // Fixed deterministic CoinGecko updated_at within the last hour
 export const FIXED_CG_UPDATED_AT = Math.floor(Date.now() / 1000) - 120;
-
-export const MONITOR_CHAINS = {
-  clean: { chainId: 1n, network: "mainnet" },
-  lag: { chainId: 10n, network: "opt-mainnet" },
-  gap: { chainId: 8453n, network: "base-mainnet" },
-};
-
-export const MONITOR_CORE_V3 =
-  "0x00000000000014aA86C5d3c41765bb24e11bd701" as Address;
 
 const MULTICALL3_AGGREGATE3_ABI = [
   {
@@ -235,22 +225,12 @@ export async function seedPriceSyncDb(sql: Sql): Promise<void> {
   `;
 }
 
-export async function seedMonitorDb(sql: Sql): Promise<{
-  cleanHead: number;
-  cleanHash: Hex;
-  gapBlock: number;
-  gapHash: Hex;
-  gapHead: number;
-}> {
+export async function seedMonitorDb(sql: Sql): Promise<void> {
   const nowSec = Math.floor(Date.now() / 1000);
-  // Strictly above STARTING_CURSOR_BLOCK_NUMBER in .env.evm.{mainnet,opt-mainnet,base-mainnet}
   const cleanHead = 26_600_500;
   const cleanHash = numberToHex(0xe500n, { size: 32 });
-  const gapHead = 40_203_602;
-  const gapBlock = 40_203_601;
-  const gapHash = numberToHex(0xf601n, { size: 32 });
 
-  // 1) Clean chain (chainId=1 / mainnet): fresh cursor + matching block row
+  // 1) Clean chain (chainId=1 / mainnet): fresh cursor
   await sql`
     INSERT INTO indexer_cursor (
       chain_id, order_key, unique_key, finalized_order_key, finalized_unique_key,
@@ -259,10 +239,6 @@ export async function seedMonitorDb(sql: Sql): Promise<{
       '1', ${String(cleanHead)}, ${cleanHash}, ${String(cleanHead)}, ${cleanHash},
       ${String(cleanHead)}, ${BigInt(cleanHash).toString()}, to_timestamp(${nowSec - 10}), NOW(), 0
     )
-  `;
-  await sql`
-    INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events)
-    VALUES ('1', ${String(cleanHead)}, ${BigInt(cleanHash).toString()}, to_timestamp(${nowSec - 10}), 1)
   `;
 
   // 2) Lagging chain (chainId=10 / opt-mainnet): head_block_time 10 minutes stale (> 300s threshold)
@@ -277,50 +253,4 @@ export async function seedMonitorDb(sql: Sql): Promise<{
       ${String(lagHead)}, ${BigInt(lagHash).toString()}, to_timestamp(${nowSec - 600}), NOW(), 0
     )
   `;
-
-  // 3) Gap chain (chainId=8453 / base-mainnet): fresh cursor at gapHead, finalized at gapHead,
-  //    but event-bearing block gapBlock is MISSING from public.blocks!
-  const headHash = numberToHex(0xf602n, { size: 32 });
-  await sql`
-    INSERT INTO indexer_cursor (
-      chain_id, order_key, unique_key, finalized_order_key, finalized_unique_key,
-      head_block_number, head_block_hash, head_block_time, last_updated, fork_counter
-    ) VALUES (
-      '8453', ${String(gapHead)}, ${headHash}, ${String(gapHead)}, ${headHash},
-      ${String(gapHead)}, ${BigInt(headHash).toString()}, to_timestamp(${nowSec - 5}), NOW(), 0
-    )
-  `;
-  await sql`
-    INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events)
-    VALUES ('8453', ${String(gapHead)}, ${BigInt(headHash).toString()}, to_timestamp(${nowSec - 5}), 0)
-  `;
-
-  return { cleanHead, cleanHash, gapBlock, gapHash, gapHead };
-}
-
-export function buildMonitorGapBlockLogs(
-  blockNumber: number,
-  blockHash: Hex,
-  timestamp: number,
-) {
-  return [
-    {
-      address: MONITOR_CORE_V3,
-      topics: [] as Hex[],
-      data: ("0x" +
-        SCENARIO_BC_ADDR.actor.toLowerCase().slice(2).padStart(40, "0") +
-        "1".padStart(64, "0") +
-        "1".padStart(32, "0") +
-        "1".padStart(32, "0") +
-        "1".padStart(32, "0") +
-        "1".padStart(24, "0") +
-        "0".padStart(8, "0")) as Hex,
-      blockHash,
-      blockNumber: numberToHex(BigInt(blockNumber)),
-      blockTimestamp: numberToHex(BigInt(timestamp)),
-      transactionHash: numberToHex(BigInt(blockNumber * 10), { size: 32 }),
-      transactionIndex: "0x0",
-      logIndex: "0x0",
-    },
-  ];
 }

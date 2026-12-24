@@ -459,68 +459,18 @@ test "head lag rules parse, sustain, recover, and evaluate failures" {
 }
 
 // ---------------------------------------------------------------------------
-// Event-gap rules tests (`scripts/eventGapRules.test.ts` + `productionMonitorRules.ts`)
+// Monitor configuration
 // ---------------------------------------------------------------------------
 
-test "event gap parsing, redaction, elision, and comparison" {
-    let gcs = parse_gap_chains("starknet/mainnet=https://sn.example/k,bsc-mainnet=https://bsc.example/k|5000")?
-    assert gcs.len() == 2u64
-    assert gcs[0u64].network_type == "starknet"
-    assert gcs[0u64].network == "mainnet"
-    assert gcs[0u64].label == "starknet/mainnet"
-    assert gcs[1u64].network_type == "evm"
-    assert gcs[1u64].max_range == .Some(5000i64)
-
-    let evm_key = "FakeProviderKey0123456789abcdef"
-    let pg_pw = "FakePgPassword0123"
-    let evm_url = "https://rpc.provider.example/fake-provider/${evm_key}"
-    let pg_url = "postgresql://monitor:${pg_pw}@db.example:25060/indexer?sslmode=require"
-    let pairs = create_gap_redactor_pairs([evm_url.clone()], .Some(pg_url.clone()))
-
-    let stdout = "{\"level\":\"error\",\"message\":\"Uncaught exception HTTP 401 at ${evm_url} pw=${pg_pw}\"}\n"
-    let err = check_error("exit 1", stdout, "injected env (3) from .env\n", pairs)
-    assert !err.contains(evm_key)
-    assert !err.contains(pg_pw)
-    assert err.contains("<redacted rpc url>")
-    assert err.contains("<redacted>")
-
-    let h = uint.U256.from_u64(0x1111u64)
-    let h2 = uint.U256.from_u64(0x2222u64)
-    let chain_b: [AuditBlockDigest; 3] = [
-        AuditBlockDigest { block_number: 10i64, block_hash: h, num_events: 2u64 },
-        AuditBlockDigest { block_number: 11i64, block_hash: h, num_events: 5u64 },
-        AuditBlockDigest { block_number: 12i64, block_hash: h, num_events: 1u64 },
-    ]
-    let db_b: [StoredBlockRow; 3] = [
-        StoredBlockRow { block_number: 10i64, block_hash: h, num_events: 2u64 },
-        StoredBlockRow { block_number: 12i64, block_hash: h2, num_events: 1u64 },
-        StoredBlockRow { block_number: 13i64, block_hash: h, num_events: 1u64 },
-    ]
-    let sum = compare_stored_and_chain_blocks("1", 10i64, 13i64, chain_b, db_b)
-    assert sum.missing == 1u64
-    assert sum.missing_events == 5u64
-    assert sum.hash_mismatch == 1u64
-    assert sum.extra == 1u64
-
-    let gr: [GapResult; 2] = [
-        GapResult { network: "mainnet", outcome: .Ok },
-        GapResult { network: "base", outcome: .Gap },
-    ]
-    assert encode_gap_report_json(gr) == "{\"kind\":\"event-gaps\",\"chains\":[{\"chain\":\"mainnet\",\"outcome\":\"ok\"},{\"chain\":\"base\",\"outcome\":\"gap\"}]}"
-    assert delay_until_next(1000i64, 1200i64, 60_000i64) == 59_800i64
-    assert delay_until_next(1000i64, 90_000i64, 60_000i64) == 0i64
-
-    // Elide keeps start and end within limit
-    let long_s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    long_s.push("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-    let short_s = elide(long_s, 60u64)
-    assert short_s.starts_with("aaaaaaaaaaaaaaaaaaaa … ")
-    assert short_s.ends_with("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-    assert elide("short", 60u64) == "short"
-
-    // Redactor is idempotent
-    let once = redact_gap_text("${evm_url} ${pg_url} https://u:p@h.example/x", pairs)
-    assert redact_gap_text(once, pairs) == once
+test "monitor runs with only head lag and report settings" {
+    let env = pkg_types.EnvMap.empty()
+    env.set("HEAD_LAG_CHAINS", "1=eth")
+    env.set("MONITOR_PG_CONNECTION_STRING", "postgresql://db/monitor")
+    env.set("MONITOR_REPORT_URL", "https://example.org/report")
+    env.set("MONITOR_REPORT_TOKEN", "test-token")
+    let cfg = load_monitor_config(env)?
+    assert cfg.head_interval_ms == 60_000i64
+    assert cfg.head_config.chains.len() == 1u64
 }
 
 test "multicall3 aggregate3 decode round trip and coingecko slot rotation" {
@@ -575,46 +525,6 @@ test "multicall3 aggregate3 decode round trip and coingecko slot rotation" {
     assert sel2.len() == 2u64
     assert sel2[0u64] == "0x1"
     assert sel2[1u64] == "0x2"
-}
-
-test "gap summary findings_preview is capped at 20 while report json stays minimal" {
-    let h1 = uint.U256.from_u64(0x1111u64)
-    let h2 = uint.U256.from_u64(0x2222u64)
-    let chain_b: Vec<AuditBlockDigest> = []
-    let db_b: Vec<StoredBlockRow> = []
-    // 10 missing blocks (100..109)
-    for i in 0i64..10i64 {
-        chain_b.push(AuditBlockDigest { block_number: 100i64 + i, block_hash: h1, num_events: 2u64 })
-    }
-    // 5 hash mismatches (110..114)
-    for i in 0i64..5i64 {
-        chain_b.push(AuditBlockDigest { block_number: 110i64 + i, block_hash: h1, num_events: 1u64 })
-        db_b.push(StoredBlockRow { block_number: 110i64 + i, block_hash: h2, num_events: 1u64 })
-    }
-    // 4 count mismatches (115..118)
-    for i in 0i64..4i64 {
-        chain_b.push(AuditBlockDigest { block_number: 115i64 + i, block_hash: h1, num_events: 3u64 })
-        db_b.push(StoredBlockRow { block_number: 115i64 + i, block_hash: h1, num_events: 1u64 })
-    }
-    // 5 extra stored rows (200..204) -> total 24 discrepancies, preview must cap at 20
-    for i in 0i64..5i64 {
-        db_b.push(StoredBlockRow { block_number: 200i64 + i, block_hash: h1, num_events: 1u64 })
-    }
-    let sum = compare_stored_and_chain_blocks("1", 100i64, 204i64, chain_b, db_b)
-    assert sum.missing == 10u64
-    assert sum.hash_mismatch == 5u64
-    assert sum.count_mismatch == 4u64
-    assert sum.extra == 5u64
-    assert sum.findings_preview.len() == 20u64
-    assert sum.findings_preview[0u64] == "block 100: missing (expected 2 events)"
-    assert sum.findings_preview[10u64] == "block 110: hash_mismatch"
-    assert sum.findings_preview[15u64] == "block 115: count_mismatch chain=3 stored=1"
-    assert sum.findings_preview[19u64] == "block 200: extra_stored_row"
-
-    let gr: [GapResult; 1] = [
-        GapResult { network: "mainnet", outcome: .Gap, summary: .Some(sum), error: .None },
-    ]
-    assert encode_gap_report_json(gr) == "{\"kind\":\"event-gaps\",\"chains\":[{\"chain\":\"mainnet\",\"outcome\":\"gap\"}]}"
 }
 
 test "coingecko forget_dropped_tokens removes dropped addresses and keeps active ones" {
@@ -711,12 +621,13 @@ test "multibyte utf8 redaction elision quota scanning and price sync secret scru
     assert !clean.contains("AlchemyKey12345678901234567890")
     assert !clean.contains("SecretQ")
 
-    // Monitor `redact_gap_text` -> `elide` -> `redact_gap_text` across `…` (Opus P1-5 regression vector!)
-    let pairs = create_gap_redactor_pairs([cl_url], .Some(pg_url))
+    // Monitor error redaction and elision across UTF-8 boundaries.
+    env.set("MONITOR_PG_CONNECTION_STRING", pg_url)
+    env.set("EVM_RPC_URL", cl_url)
     let long_utf8 = "Error límite … 日本語 🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀 key=${cl_key} q=${q_key} pw=${pg_pw} fin … 🚀"
-    let first_red = redact_gap_text(long_utf8, pairs)
+    let first_red = pkg_types.redact_secrets(long_utf8, env)
     let elided = elide(first_red, 55u64)
-    let re_redacted = redact_gap_text(elided, pairs)
+    let re_redacted = pkg_types.redact_secrets(elided, env)
     assert !re_redacted.contains(cl_key)
     assert !re_redacted.contains(q_key)
     assert !re_redacted.contains(pg_pw)

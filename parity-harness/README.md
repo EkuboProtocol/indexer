@@ -31,7 +31,7 @@ The harness invokes `<blood-bin>` with these subcommands and matching environmen
 - `<blood-bin> evm` with `PG_CONNECTION_STRING`, `EVM_RPC_URL` (comma-separated in Scenario C), and contract address env vars
 - `<blood-bin> starknet` with `PG_CONNECTION_STRING`, `STARKNET_RPC_URL`, and contract address env vars
 - `<blood-bin> price-sync --once` with `PG_CONNECTION_STRING`, `EKUBO_QUOTER_URL`, `COINGECKO_BASE_URL`, `SUSHISWAP_API_BASE_URL`, `CHAINLINK_TOKEN_PRICE_CONFIG`, `COINGECKO_API_KEY`, `MONITOR_REPORT_URL`, `MONITOR_REPORT_TOKEN`
-- `<blood-bin> monitor --once` with `MONITOR_PG_CONNECTION_STRING`, `HEAD_LAG_CHAINS`, `GAP_MONITOR_CHAINS`, `MONITOR_REPORT_URL`, `MONITOR_REPORT_TOKEN`
+- `<blood-bin> monitor --once` with `MONITOR_PG_CONNECTION_STRING`, `HEAD_LAG_CHAINS`, `MONITOR_REPORT_URL`, `MONITOR_REPORT_TOKEN`
 
 > Note: Unmodified Bun TS hardcodes `https://pro-api.coingecko.com/api/v3` and `https://api.sushi.com` inside `src/price-sync/fetchers/{coingecko,sushiswap}.ts`. The harness injects `parity-harness/fetchRedirectPreload.ts` via `bun --preload` exclusively for the TS subprocess so zero files under `src/` are modified. Blood reads `COINGECKO_BASE_URL` and `SUSHISWAP_API_BASE_URL` directly.
 
@@ -43,4 +43,4 @@ The harness invokes `<blood-bin>` with these subcommands and matching environmen
 - **D1 — Starknet v0.10 Full Suite + Launchy**: Paginated `starknet_getEvents` with `continuation_token`, leading-zero-stripped `block_hash` (`canonicalFelt`), all Starknet processors, and Launchy (`tests/fixtures/launchy/mainnet.json`).
 - **D2 — Starknet v0.9 Missing-Index Refusal**: Omits `transaction_index`/`event_index` and verifies both TS and Blood exit non-zero without writing corrupt blocks.
 - **E1 — `token-price-sync`**: Covers `cl1` (including `excludeTokens`), `qp1`, `cg1`, `cgn`, `ss1`, `em1`, `bm1`, and `POST /report` `coingecko-quota`.
-- **E2 — `indexer-monitor`**: Covers `head-lag` (`mainnet` ok, `opt-mainnet` lagging) and `event-gaps` (`mainnet` ok, `base-mainnet` gap).
+- **E2 — `indexer-monitor`**: Covers `head-lag` (`mainnet` ok, `opt-mainnet` lagging).

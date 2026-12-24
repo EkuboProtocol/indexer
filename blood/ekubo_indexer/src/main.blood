@@ -4,7 +4,7 @@
 /// - `ekubo-indexer evm`: Single-chain EVM V2/V3/extension indexer child/standalone worker
 /// - `ekubo-indexer starknet`: Single-chain Starknet `v0.10` + Launchy indexer child/standalone worker
 /// - `ekubo-indexer price-sync [--once]`: Multi-source token price synchronizer (`Container 3`)
-/// - `ekubo-indexer monitor [--once]`: Read-only `head-lag` + `event-gaps` production monitor (`Container 2`)
+/// - `ekubo-indexer monitor [--once]`: Read-only `head-lag` production monitor (`Container 2`)
 /// - `ekubo-indexer dump-filters <evm|starknet>`: Canonical filter JSON dumper for parity verification
 /// - `ekubo-indexer --pgo-train`: Self-contained offline PGO instrumentation trainer
 namespace ekubo_indexer
@@ -196,7 +196,6 @@ priv fn run_durable_price_sync_daemon(
 /// dedicated container (`NO_RESTART != 1`).
 priv fn run_durable_monitor_daemon(
     m_env: pkg_types.EnvMap,
-    base_dir: str,
     prefix: str,
     cancel: std.tasks.CancelToken,
 ) -> u8 needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
@@ -204,7 +203,7 @@ priv fn run_durable_monitor_daemon(
     let failures: u32 = 0u32
     while !cancel.is_cancelled() {
         let started_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
-        let res = try { run_full_monitor_daemon(m_env, base_dir, cancel)? }
+        let res = try { pkg_price_monitor.run_monitor_daemon(m_env, cancel)? }
         if cancel.is_cancelled() {
             return 0u8
         }
@@ -281,7 +280,7 @@ priv fn run_worker_subcommand(
     let m_env = env.clone_map()
     pkg_types.load_config(mut m_env, base_dir, .None)
     if once {
-        let res = try { run_full_monitor_once(m_env, base_dir, cancel)? }
+        let res = try { pkg_price_monitor.run_monitor_once(m_env)? }
         if res is .Err(e) {
             let red = pkg_types.redact_secrets("${e}", m_env)
             std.sys.Stdio.eprintln("${prefix}error: monitor failed: ${red}")
@@ -289,7 +288,7 @@ priv fn run_worker_subcommand(
         }
         return 0u8
     }
-    run_durable_monitor_daemon(m_env, base_dir, prefix, cancel)
+    run_durable_monitor_daemon(m_env, prefix, cancel)
 }
 
 pub fn main() -> u8 {

@@ -25,8 +25,7 @@ const ENDPOINT_CHAINS: EndpointChain[] = [
 
 /**
  * The chains the monitor must report on: the 15 production indexer workers.
- * Head-lag names are those of `HEAD_LAG_CHAINS`; event-gap names are the
- * `GAP_MONITOR_CHAINS` labels (`starknet/` marks Starknet). A chain the report
+ * Names match `HEAD_LAG_CHAINS`. A chain the report
  * leaves out shows up as missing telemetry, so a configuration that drops a
  * chain cannot pass silently. Change this list with `.do/app.yaml`.
  */
@@ -48,32 +47,14 @@ export const EXPECTED: Expected = {
     "elysium",
     "starknet",
   ],
-  gapChains: [
-    "mainnet",
-    "base-mainnet",
-    "arb-mainnet",
-    "opt-mainnet",
-    "polygon-mainnet",
-    "gnosis-mainnet",
-    "unichain-mainnet",
-    "worldchain-mainnet",
-    "ink-mainnet",
-    "megaeth",
-    "rhc-mainnet",
-    "monad",
-    "bsc-mainnet",
-    "starknet/mainnet",
-    "elysium-mainnet",
-  ],
   endpointChains: ENDPOINT_CHAINS,
 };
 
 /**
- * The canary's isolated state expects one chain of each reported kind. It has
+ * The canary's isolated state expects one head-lag chain. It has
  * no cron, so it probes no endpoints and expects none.
  */
 export const CANARY_EXPECTED: Expected = {
   headChains: ["canary"],
-  gapChains: ["canary"],
   endpointChains: [],
 };

@@ -7,7 +7,6 @@ import {
 } from "../infra/indexer-monitor/src/endpoints";
 import {
   ENDPOINT_MAX_AGE_MS,
-  GAP_MAX_AGE_MS,
   HEAD_MAX_AGE_MS,
   QUOTA_MAX_AGE_MS,
   apply,
@@ -24,18 +23,15 @@ import {
   type Sweep,
 } from "../infra/indexer-monitor/src/status";
 import { reportBody } from "../src/price-sync/quotaReport";
-import { parseGapChains, type Result } from "../scripts/eventGapAudit";
 import { blockTimeOf as workstationBlockTimeOf } from "../scripts/publicEndpointRules";
 import { evaluate, parseChains, type CursorRow } from "../scripts/headLagRules";
 import {
   delayUntilNext,
-  gapReport,
   headLagReport,
 } from "../scripts/productionMonitorRules";
 
 const expected: Expected = {
   headChains: ["eth", "base"],
-  gapChains: ["mainnet", "starknet/mainnet"],
   endpointChains: [],
 };
 const minute = 60_000;
@@ -56,20 +52,10 @@ const headOk = (lagging: string[] = []) => ({
   lagging,
 });
 const headFailed = { kind: "head-lag", ok: false, error: "read_failed" };
-const gaps = (outcome: string, other = "ok") => ({
-  kind: "event-gaps",
-  chains: [
-    { chain: "mainnet", outcome },
-    { chain: "starknet/mainnet", outcome: other },
-  ],
-});
 
 describe("receiver", () => {
   it("is healthy on current, clean telemetry", () => {
-    const state = feed([
-      [t0, headOk()],
-      [t0, gaps("ok")],
-    ]);
+    const state = feed([[t0, headOk()]]);
     expect(observations(state, expected)).toEqual({
       status: 200,
       body: "indexer-no-observed-fault",
@@ -81,10 +67,7 @@ describe("receiver", () => {
   });
 
   it("opens one lag episode that only a definitive check clears", () => {
-    let state = feed([
-      [t0, headOk(["base"])],
-      [t0, gaps("ok")],
-    ]);
+    let state = feed([[t0, headOk(["base"])]]);
     expect(observations(state, expected).body).toBe(
       "indexer-observed-fault head-lag=base",
     );
@@ -97,10 +80,7 @@ describe("receiver", () => {
   });
 
   it("tells a failing database read from silence", () => {
-    let state = feed([
-      [t0, headOk()],
-      [t0, gaps("ok")],
-    ]);
+    let state = feed([[t0, headOk()]]);
     state = feed([[t0 + 4 * minute, headFailed]], state);
     const later = t0 + HEAD_MAX_AGE_MS + minute;
     expect(monitor(state, expected, later).body).toBe(
@@ -115,79 +95,9 @@ describe("receiver", () => {
     );
   });
 
-  it("reports an event gap until the chain is audited clean", () => {
-    let state = feed([
-      [t0, headOk()],
-      [t0, gaps("gap")],
-    ]);
-    expect(observations(state, expected).body).toBe(
-      "indexer-observed-fault event-gap=mainnet",
-    );
-    state = feed([[t0 + 30 * minute, gaps("check_failed")]], state);
-    expect(observations(state, expected).status).toBe(503);
-    state = feed([[t0 + 60 * minute, gaps("ok")]], state);
-    expect(observations(state, expected).status).toBe(200);
-  });
-
-  it("flags repeated gap-check failures and missing chains as telemetry, not gaps", () => {
-    let state = feed([[t0, gaps("ok")]]);
-    state = feed(
-      [
-        [t0 + 30 * minute, gaps("check_failed")],
-        [t0 + 60 * minute, gaps("check_failed")],
-      ],
-      state,
-    );
-    const now = t0 + GAP_MAX_AGE_MS + minute;
-    state = feed([[now, headOk()]], state);
-    expect(observations(state, expected).status).toBe(200);
-    expect(monitor(state, expected, now).body).toBe(
-      "indexer-monitor-unavailable event-gap=check-failing:mainnet",
-    );
-    const partial = feed([
-      [t0, headOk()],
-      [
-        t0,
-        { kind: "event-gaps", chains: [{ chain: "mainnet", outcome: "ok" }] },
-      ],
-    ]);
-    expect(monitor(partial, expected, t0).body).toBe(
-      "indexer-monitor-unavailable event-gap=no-report:starknet/mainnet",
-    );
-  });
-
-  it("keeps each chain's verdict when chains are reported one at a time", () => {
-    const one = (chain: string, outcome: string) => ({
-      kind: "event-gaps",
-      chains: [{ chain, outcome }],
-    });
-    let state = feed([
-      [t0, headOk()],
-      [t0, one("mainnet", "ok")],
-      [t0 + minute, one("starknet/mainnet", "ok")],
-    ]);
-    expect(monitor(state, expected, t0 + 2 * minute).status).toBe(200);
-    // A slow, failing cycle: each failure arrives as it happens, so the
-    // receiver says the check is failing rather than that it went silent.
-    const now = t0 + GAP_MAX_AGE_MS + 2 * minute;
-    state = feed(
-      [
-        [t0 + 20 * minute, one("mainnet", "check_failed")],
-        [t0 + 40 * minute, one("starknet/mainnet", "check_failed")],
-        [now, headOk()],
-      ],
-      state,
-    );
-    expect(monitor(state, expected, now).body).toBe(
-      "indexer-monitor-unavailable event-gap=check-failing:mainnet,starknet/mainnet",
-    );
-    expect(observations(state, expected).status).toBe(200);
-  });
-
   it("flags a head-lag report that leaves out an expected chain", () => {
     const state = feed([
       [t0, { kind: "head-lag", ok: true, chains: ["eth"], lagging: [] }],
-      [t0, gaps("ok")],
     ]);
     expect(monitor(state, expected, t0).body).toBe(
       "indexer-monitor-unavailable head-lag=unconfigured:base",
@@ -201,14 +111,6 @@ describe("receiver", () => {
       { kind: "head-lag", ok: true, chains: ["eth"], lagging: ["base"] },
       { kind: "head-lag", ok: true, chains: ["ETH OR 1=1"], lagging: [] },
       { kind: "head-lag", ok: false, error: "anything" },
-      { kind: "event-gaps", chains: [{ chain: "mainnet", outcome: "fine" }] },
-      {
-        kind: "event-gaps",
-        chains: Array.from({ length: 65 }, () => ({
-          chain: "a",
-          outcome: "ok",
-        })),
-      },
       { kind: "other" },
     ])
       expect(parseReport(body, t0)).toBeNull();
@@ -253,8 +155,6 @@ describe("receiver", () => {
     );
     expect(indexers).toHaveLength(15);
     expect(EXPECTED.headChains).toHaveLength(15);
-    expect(new Set(EXPECTED.gapChains).size).toBe(15);
-    expect(EXPECTED.gapChains).toContain("starknet/mainnet");
   });
 
   it("compares digests in full", () => {
@@ -333,69 +233,6 @@ describe("production monitor reports", () => {
     });
   });
 
-  it("maps audit results to verdicts without leaking detail", () => {
-    const summary = {
-      kind: "summary" as const,
-      chainId: "1",
-      from: 1,
-      to: 2,
-      missing: 0,
-      hash: 0,
-      missingEvents: 0,
-    };
-    const results: Result[] = [
-      { network: "mainnet", ok: true, summary },
-      {
-        network: "base-mainnet",
-        ok: false,
-        gap: true,
-        summary: { ...summary, missing: 1 },
-        findings: [{ block: 2 }],
-      },
-      {
-        network: "starknet/mainnet",
-        ok: false,
-        gap: false,
-        error: "https://key@rpc timeout",
-      },
-    ];
-    const report = gapReport(results);
-    expect(report).toEqual({
-      kind: "event-gaps",
-      chains: [
-        { chain: "mainnet", outcome: "ok" },
-        { chain: "base-mainnet", outcome: "gap" },
-        { chain: "starknet/mainnet", outcome: "check_failed" },
-      ],
-    });
-    expect(JSON.stringify(report)).not.toContain("key");
-    expect(parseReport(report, t0)).not.toBeNull();
-  });
-
-  it("parses the gap chain list as the workstation monitor did", () => {
-    expect(
-      parseGapChains("mainnet=https://a,starknet/mainnet=https://b|5000"),
-    ).toEqual([
-      {
-        label: "mainnet",
-        network: "mainnet",
-        networkType: "evm",
-        rpcUrl: "https://a",
-        maxRange: undefined,
-      },
-      {
-        label: "starknet/mainnet",
-        network: "mainnet",
-        networkType: "starknet",
-        rpcUrl: "https://b",
-        maxRange: "5000",
-      },
-    ]);
-    expect(() => parseGapChains("https://secret")).toThrow(
-      "entry 1 must be network=rpcUrl",
-    );
-  });
-
   it("starts cycles on a fixed cadence without overlap", () => {
     expect(delayUntilNext(0, 10_000, 60_000)).toBe(50_000);
     expect(delayUntilNext(0, 70_000, 60_000)).toBe(0);
@@ -421,12 +258,8 @@ describe("public endpoint sweeps", () => {
       "8453": { api: ok(), quoter: ok(), ...chains["8453"] },
     },
   });
-  // Current head-lag and gap telemetry, so `/monitor` speaks only to endpoints.
-  const base = (at: number) =>
-    feed([
-      [at, headOk()],
-      [at, gaps("ok")],
-    ]);
+  // Current head-lag telemetry, so `/monitor` speaks only to endpoints.
+  const base = (at: number) => feed([[at, headOk()]]);
   const run = (sweeps: Sweep[], start: State) =>
     sweeps.reduce((state, sweep) => applySweep(state, sweep), start);
 
@@ -541,7 +374,7 @@ describe("public endpoint sweeps", () => {
   });
 
   it("reads state stored before the endpoint probe existed", () => {
-    const old = { head: { chains: {} }, gaps: {} } as State;
+    const old = { head: { chains: {} } } as State;
     expect(observations(old, withEndpoints).status).toBe(200);
     expect(applySweep(old, sweepAt(t0)).endpoints?.firstSweepAt).toBe(t0);
   });
@@ -638,11 +471,7 @@ describe("CoinGecko quota reports", () => {
     const verdict = { exhausted: false, low: false, pace: false, ...flags };
     return reportBody(verdict);
   };
-  const healthy = () =>
-    feed([
-      [t0, headOk()],
-      [t0, gaps("ok")],
-    ]);
+  const healthy = () => feed([[t0, headOk()]]);
 
   it("accepts what token-price-sync sends and surfaces each fault", () => {
     let state = feed([[t0, quota({})]], healthy());
@@ -664,15 +493,8 @@ describe("CoinGecko quota reports", () => {
 
   it("waits for the first report, then flags 150 minutes of silence", () => {
     const now = t0 + QUOTA_MAX_AGE_MS + minute;
-    // Head-lag and gap telemetry current at `now`, so only the quota speaks.
-    const current = (state: State) =>
-      feed(
-        [
-          [now, headOk()],
-          [now, gaps("ok")],
-        ],
-        state,
-      );
+    // Head-lag telemetry current at `now`, so only the quota speaks.
+    const current = (state: State) => feed([[now, headOk()]], state);
     expect(monitor(current(healthy()), expected, now).status).toBe(200);
     const reported = current(feed([[t0, quota({})]], healthy()));
     expect(monitor(reported, expected, now).body).toBe(

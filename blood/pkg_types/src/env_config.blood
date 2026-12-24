@@ -57,7 +57,7 @@ pub fn EnvMap.set_if_absent(mut e: EnvMap, key: str, val: str) {
     }
 }
 
-priv fn known_host_env_keys_a() -> [str; 74] {
+priv fn known_host_env_keys_a() -> [str; 67] {
     [
         "NODE_ENV",
         "PG_CONNECTION_STRING",
@@ -69,13 +69,6 @@ priv fn known_host_env_keys_a() -> [str; 74] {
         "HEAD_LAG_THRESHOLD_SECONDS",
         "HEAD_LAG_SUSTAIN_CHECKS",
         "HEAD_LAG_INTERVAL_SECONDS",
-        "GAP_MONITOR_CHAINS",
-        "GAP_MONITOR_WINDOW_SECONDS",
-        "GAP_MONITOR_RETRY_SECONDS",
-        "GAP_MONITOR_INTERVAL_MINUTES",
-        "AUDIT_NETWORK_TYPE",
-        "AUDIT_RPC_URL",
-        "AUDIT_MAX_RANGE",
         "NETWORK",
         "NETWORK_TYPE",
         "CHAIN_ID",
@@ -136,7 +129,7 @@ priv fn known_host_env_keys_a() -> [str; 74] {
     ]
 }
 
-priv fn known_host_env_keys_b() -> [str; 38] {
+priv fn known_host_env_keys_b() -> [str; 36] {
     [
         "TOKEN_PRICE_SYNC_INTERVAL_MS",
         "MAX_QUOTER_REQUESTS_PER_MINUTE",
@@ -168,8 +161,6 @@ priv fn known_host_env_keys_b() -> [str; 38] {
         "SUPERVISOR_SHUTDOWN_TIMEOUT_MS",
         "SUPERVISOR_SPAWN_STAGGER_MS",
         "INDEXER_WORKER_NAME",
-        "AUDIT_DELAY_MS",
-        "AUDIT_REPORT_COUNTS",
         "PATH",
         "HOME",
         "TMPDIR",
@@ -912,7 +903,7 @@ pub fn redact_single_url_and_parts(text: str, url: str) -> str {
 /// and `PG_CONNECTION_STRING`).
 pub fn redact_secrets_with_urls(text: str, env: EnvMap, extra_urls: [str]) -> str {
     let urls: Vec<str> = []
-    let vars: [str; 3] = ["EVM_RPC_URL", "STARKNET_RPC_URL", "AUDIT_RPC_URL"]
+    let vars: [str; 2] = ["EVM_RPC_URL", "STARKNET_RPC_URL"]
     for v_idx in 0u64..vars.len() {
         if env.get(vars[v_idx]) is .Some(raw) {
             let parts = raw.split(",")

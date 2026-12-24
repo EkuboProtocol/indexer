@@ -1,11 +1,7 @@
-/// In-network indexer monitor (head-lag + event-gap audit) mirroring
-/// `scripts/{productionMonitor.ts,productionMonitorRules.ts,headLagRead.ts,headLagRules.ts,eventGapAudit.ts,eventGapRules.ts}`.
+/// In-network head-lag monitor. See scripts/productionMonitor.ts for the reference implementation.
 namespace pkg_price_monitor
 
 pub const MONITOR_REPORT_TIMEOUT_MS: u64 = 15_000u64
-pub const EVENT_GAP_ERROR_MAX_LENGTH: u64 = 1_000u64
-pub const MIN_SECRET_LENGTH: u64 = 8u64
-pub const GAP_FINDINGS_PREVIEW_LIMIT: u64 = 20u64
 
 // ---------------------------------------------------------------------------
 // Head-lag rules (`scripts/headLagRules.ts`)
@@ -406,63 +402,6 @@ pub fn describe_head_lag_finding(f: HeadLagFinding) -> str {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Event-gap chain parsing & error redaction (`scripts/eventGapAudit.ts`, `eventGapRules.ts`)
-// ---------------------------------------------------------------------------
-
-@derive(Eq, Show)
-pub struct GapChain {
-    /// `network`, or `starknet/network` for Starknet.
-    pub label: str
-    pub network: str
-    pub network_type: str
-    pub rpc_url: str
-    pub max_range: Option<i64> = .None
-}
-
-pub fn parse_gap_chains(raw: str) -> Vec<GapChain> fails { pkg_types.IndexerError } {
-    let out: Vec<GapChain> = []
-    let parts = raw.split(",")
-    for i in 0u64..parts.len() {
-        let entry = pkg_types.trim_ws(parts[i])
-        if entry.is_empty() { continue }
-        let at = std.text.find_byte_in(entry, 0u64, entry.len(), '=')
-        if at == 0u64 || at >= entry.len() {
-            fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS entry ${i + 1u64} must be network=rpcUrl")
-        }
-        let label_v: view str = entry[0u64..at]
-        let label = "$label_v"
-        let (network_type, network): (str, str) = if label.starts_with("starknet/") {
-            let nv: view str = label[9u64..label.len()]
-            ("starknet", "$nv")
-        } else {
-            ("evm", label.clone())
-        }
-        let rest_start = at + 1u64
-        let pipe = std.text.find_byte_in(entry, rest_start, entry.len(), '|')
-        let url_v: view str = entry[rest_start..pipe]
-        let rpc_url = "$url_v"
-        let max_range: Option<i64> = if pipe < entry.len() {
-            let mr_v: view str = entry[(pipe + 1u64)..entry.len()]
-            let mr_s = "$mr_v"
-            if !is_all_digits(mr_s) {
-                fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS maxRange must be a positive integer, got ${mr_s} in ${label}")
-            }
-            let mr = try { std.num.parse_i64(mr_s)? } catch {
-                _e => fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS maxRange must be a positive integer, got ${mr_s} in ${label}"),
-            }
-            if mr <= 0i64 {
-                fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS maxRange must be a positive integer, got ${mr_s} in ${label}")
-            }
-            .Some(mr)
-        } else {
-            .None
-        }
-        out.push(GapChain { label, network, network_type, rpc_url, max_range })
-    }
-    out
-}
-
 pub fn elide(text: str, max_len: u64) -> str {
     if text.len() <= max_len { return text.clone() }
     let head = max_len / 3u64
@@ -472,201 +411,6 @@ pub fn elide(text: str, max_len: u64) -> str {
     let h_v: view str = text[0u64..h_end]
     let t_v: view str = text[t_start..text.len()]
     "${h_v} … ${t_v}"
-}
-
-priv fn is_key_shaped(part: str) -> bool {
-    pkg_types.is_key_shaped_token(part)
-}
-
-priv fn redact_userinfo(text: str) -> str {
-    pkg_types.redact_userinfo_bytes(text)
-}
-
-pub struct RedactPair {
-    pub secret: str
-    pub placeholder: str
-}
-
-priv fn add_url_redactions(mut pairs: Vec<RedactPair>, raw: str, placeholder: str) {
-    if raw.len() >= MIN_SECRET_LENGTH {
-        pairs.push(RedactPair { secret: raw.clone(), placeholder: placeholder.clone() })
-        let raw_esc = raw.replace("/", "\\/")
-        if raw_esc != raw {
-            pairs.push(RedactPair { secret: move raw_esc, placeholder: placeholder.clone() })
-        }
-    }
-    let parsed_u: Option<http.Url> = try { .Some(http.parse_url(raw)?) } catch { _e => .None }
-    if parsed_u is .Some(u) {
-        let norm = http.url_text(u)
-        if norm.len() >= MIN_SECRET_LENGTH {
-            pairs.push(RedactPair { secret: norm.clone(), placeholder: placeholder.clone() })
-            let norm_esc = norm.replace("/", "\\/")
-            if norm_esc != norm {
-                pairs.push(RedactPair { secret: move norm_esc, placeholder: placeholder.clone() })
-            }
-        }
-    }
-    let secret_parts = pkg_types.extract_url_secret_parts(raw)
-    for i in 0u64..secret_parts.len() {
-        if secret_parts[i].len() >= MIN_SECRET_LENGTH {
-            pairs.push(RedactPair { secret: secret_parts[i].clone(), placeholder: "<redacted>" })
-        }
-    }
-}
-
-pub fn create_gap_redactor_pairs(rpc_urls: [str], pg_connection_string: Option<str>) -> Vec<RedactPair> {
-    let pairs: Vec<RedactPair> = []
-    for i in 0u64..rpc_urls.len() {
-        add_url_redactions(mut pairs, rpc_urls[i], "<redacted rpc url>")
-    }
-    if pg_connection_string is .Some(pg_url) {
-        add_url_redactions(mut pairs, pg_url, "<redacted pg connection string>")
-    }
-    // Sort longest secret first
-    for a in 1u64..pairs.len() {
-        let b = a
-        while b > 0u64 && pairs[b - 1u64].secret.len() < pairs[b].secret.len() {
-            let prev = RedactPair { secret: pairs[b - 1u64].secret.clone(), placeholder: pairs[b - 1u64].placeholder.clone() }
-            let curr = RedactPair { secret: pairs[b].secret.clone(), placeholder: pairs[b].placeholder.clone() }
-            let _ = std.Vec.replace(mut pairs, b - 1u64, move curr) ?? RedactPair { secret: "", placeholder: "" }
-            let _ = std.Vec.replace(mut pairs, b, move prev) ?? RedactPair { secret: "", placeholder: "" }
-            b -= 1u64
-        }
-    }
-    pairs
-}
-
-pub fn redact_gap_text(text: str, pairs: [RedactPair]) -> str {
-    let out = text.clone()
-    for i in 0u64..pairs.len() {
-        if out.contains(pairs[i].secret) {
-            out = out.replace(pairs[i].secret, pairs[i].placeholder)
-        }
-    }
-    let env = pkg_types.EnvMap.empty()
-    out = pkg_types.redact_secrets(out, env)
-    redact_userinfo(out)
-}
-
-priv fn is_noise_line(line: str) -> bool {
-    if line.contains("injected env (") { return true }
-    if line.starts_with("at ") { return true }
-    if line.starts_with("Bun v") { return true }
-    if line.len() > 0u64 {
-        let all_carets = true
-        for i in 0u64..line.len() {
-            if line.byte(i) != '^' { all_carets = false; break }
-        }
-        if all_carets { return true }
-    }
-    // `^\d+ \| `
-    let d: u64 = 0u64
-    while d < line.len() && line.byte(d) >= '0' && line.byte(d) <= '9' { d += 1u64 }
-    if d > 0u64 && pkg_types.str_matches_ascii_at(line, d, " | ") {
-        return true
-    }
-    false
-}
-
-pub fn failure_text(stdout: str, stderr: str) -> str {
-    let combined = "${stdout}\n${stderr}"
-    let raw_lines = combined.lines()
-    let last_error_msg: Option<str> = .None
-    let fallback: Vec<str> = []
-    for i in 0u64..raw_lines.len() {
-        let line = pkg_types.trim_ws(raw_lines[i])
-        if line.is_empty() { continue }
-        if line.byte(0u64) == '{' {
-            let cur = std.json.Cursor.new(line)
-            let lvl_opt = try { cur.opt_field("level")? } catch { _e => .None }
-            let msg_opt = try { cur.opt_field("message")? } catch { _e => .None }
-            let kind_opt = try { cur.opt_field("kind")? } catch { _e => .None }
-            if lvl_opt is .Some(lc) {
-                let lvl = try { lc.as_str()? } catch { _e => "" }
-                if msg_opt is .Some(mc) {
-                    let msg_res: Option<str> = try { .Some(mc.as_str()?) } catch { _e => .None }
-                    if msg_res is .Some(msg) {
-                        if lvl == "error" {
-                            last_error_msg = .Some(msg.clone())
-                        }
-                        if lvl == "error" || lvl == "warn" {
-                            let ml = msg.lines()
-                            for j in 0u64..ml.len() {
-                                let t = pkg_types.trim_ws(ml[j])
-                                if !t.is_empty() { fallback.push(move t) }
-                            }
-                        }
-                    }
-                }
-            } else if kind_opt is .None {
-                fallback.push(line)
-            }
-        } else if !is_noise_line(line) {
-            fallback.push(line)
-        }
-    }
-    match last_error_msg {
-        .Some(em) => {
-            let ml = em.lines()
-            let parts: Vec<str> = []
-            for j in 0u64..ml.len() {
-                let t = pkg_types.trim_ws(ml[j])
-                if !t.is_empty() { parts.push(move t) }
-            }
-            std.text.join(parts, " | ")
-        }
-        .None => std.text.join(fallback, " | "),
-    }
-}
-
-pub fn check_error(outcome: str, stdout: str, stderr: str, pairs: [RedactPair]) -> str {
-    let raw = failure_text(stdout, stderr)
-    let redacted = redact_gap_text(raw, pairs)
-    let body = if redacted.is_empty() { "no output" } else { redacted }
-    "${outcome}, no summary: ${elide(body, EVENT_GAP_ERROR_MAX_LENGTH)}"
-}
-
-// ---------------------------------------------------------------------------
-// Monitor reports (`scripts/productionMonitorRules.ts`)
-// ---------------------------------------------------------------------------
-
-@derive(Eq, Show)
-pub enum GapOutcome {
-    Ok
-    Gap
-    CheckFailed
-}
-
-pub fn GapOutcome.as_str(o: GapOutcome) -> str {
-    match o {
-        .Ok => "ok",
-        .Gap => "gap",
-        .CheckFailed => "check_failed",
-    }
-}
-
-@derive(Eq, Show)
-pub struct GapSummary {
-    pub chain_id: str
-    pub from_block: i64
-    pub to_block: i64
-    pub blocks_on_chain: u64
-    pub events_on_chain: u64
-    pub rows: u64
-    pub missing: u64
-    pub hash_mismatch: u64
-    pub count_mismatch: u64
-    pub extra: u64
-    pub missing_events: u64
-    pub findings_preview: Vec<str> = []
-}
-
-@derive(Eq, Show)
-pub struct GapResult {
-    pub network: str
-    pub outcome: GapOutcome
-    pub summary: Option<GapSummary> = .None
-    pub error: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -725,21 +469,6 @@ pub fn encode_head_lag_report_json(report: HeadLagReport) -> str {
     }
 }
 
-pub fn encode_gap_report_json(results: [GapResult]) -> str {
-    let out = std.bytes.Bytes.with_capacity(results.len() * 48u64 + 32u64)
-    out.push_str("{\"kind\":\"event-gaps\",\"chains\":[")
-    for i in 0u64..results.len() {
-        if i > 0u64 { out.push_byte(',') }
-        out.push_str("{\"chain\":")
-        out.push_str(json_escape_str(results[i].network))
-        out.push_str(",\"outcome\":")
-        out.push_str(json_escape_str(results[i].outcome.as_str()))
-        out.push_byte('}')
-    }
-    out.push_str("]}")
-    out.to_str() ?? "{\"kind\":\"event-gaps\",\"chains\":[]}"
-}
-
 pub fn delay_until_next(started_at_ms: i64, now_ms: i64, interval_ms: i64) -> i64 {
     let rem = started_at_ms + interval_ms - now_ms
     if rem > 0i64 { rem } else { 0i64 }
@@ -790,158 +519,6 @@ pub fn post_monitor_report(
 }
 
 // ---------------------------------------------------------------------------
-// Event-gap comparison against `blocks` table (`scripts/auditEventGaps.ts`)
-// ---------------------------------------------------------------------------
-
-@derive(Eq, Show)
-pub struct AuditBlockDigest {
-    pub block_number: i64
-    pub block_hash: uint.U256
-    pub num_events: u64
-}
-
-@derive(Eq, Show)
-pub struct StoredBlockRow {
-    pub block_number: i64
-    pub block_hash: uint.U256
-    pub num_events: u64
-}
-
-pub fn compare_stored_and_chain_blocks(
-    chain_id: str,
-    from_block: i64,
-    to_block: i64,
-    chain_blocks: [AuditBlockDigest],
-    stored_blocks: [StoredBlockRow],
-) -> GapSummary {
-    let by_num = Map.new<i64, StoredBlockRow>()
-    for i in 0u64..stored_blocks.len() {
-        by_num.insert(stored_blocks[i].block_number, StoredBlockRow {
-            block_number: stored_blocks[i].block_number,
-            block_hash: stored_blocks[i].block_hash,
-            num_events: stored_blocks[i].num_events,
-        })
-    }
-    let blocks_on_chain: u64 = 0u64
-    let events_on_chain: u64 = 0u64
-    let missing: u64 = 0u64
-    let hash_mismatch: u64 = 0u64
-    let count_mismatch: u64 = 0u64
-    let missing_events: u64 = 0u64
-    let findings_preview: Vec<str> = []
-    for i in 0u64..chain_blocks.len() {
-        let b = chain_blocks[i]
-        blocks_on_chain += 1u64
-        events_on_chain += b.num_events
-        let db_opt: Option<StoredBlockRow> = match by_num.get_view(b.block_number) {
-            .Some(db_v) => .Some(db_v.to_owned()),
-            .None => .None,
-        }
-        match db_opt {
-            .None => {
-                missing += 1u64
-                missing_events += b.num_events
-                if findings_preview.len() < GAP_FINDINGS_PREVIEW_LIMIT {
-                    findings_preview.push("block ${b.block_number}: missing (expected ${b.num_events} events)")
-                }
-            }
-            .Some(db) => {
-                let _ = by_num.remove(b.block_number)
-                if db.block_hash != b.block_hash {
-                    hash_mismatch += 1u64
-                    if findings_preview.len() < GAP_FINDINGS_PREVIEW_LIMIT {
-                        findings_preview.push("block ${b.block_number}: hash_mismatch")
-                    }
-                } else if db.num_events != b.num_events {
-                    count_mismatch += 1u64
-                    if findings_preview.len() < GAP_FINDINGS_PREVIEW_LIMIT {
-                        findings_preview.push("block ${b.block_number}: count_mismatch chain=${b.num_events} stored=${db.num_events}")
-                    }
-                }
-            }
-        }
-    }
-    if findings_preview.len() < GAP_FINDINGS_PREVIEW_LIMIT && !by_num.is_empty() {
-        for i in 0u64..stored_blocks.len() {
-            let bn = stored_blocks[i].block_number
-            if by_num.contains(bn) {
-                findings_preview.push("block ${bn}: extra_stored_row")
-                if findings_preview.len() >= GAP_FINDINGS_PREVIEW_LIMIT {
-                    break
-                }
-            }
-        }
-    }
-    GapSummary {
-        chain_id: chain_id.clone(),
-        from_block,
-        to_block,
-        blocks_on_chain,
-        events_on_chain,
-        rows: stored_blocks.len(),
-        missing,
-        hash_mismatch,
-        count_mismatch,
-        extra: by_num.len(),
-        missing_events,
-        findings_preview: move findings_preview,
-    }
-}
-
-pub fn read_stored_blocks_read_only(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    lo: i64,
-    hi: i64,
-) -> Vec<StoredBlockRow> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    pkg_types.pg_begin_read_only(mut conn, 15u64)?
-    let sql = "SELECT block_number, block_hash, num_events FROM blocks WHERE chain_id = $1 AND block_number BETWEEN $2 AND $3"
-    let params: [pg.Param; 3] = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_i64(lo),
-        pkg_types.param_i64(hi),
-    ]
-    let res = try { conn.query(sql, params, 0u64, .None)? } catch {
-        e => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail pkg_types.IndexerError.Db("read blocks failed: ${e}")
-        }
-    }
-    pkg_types.pg_rollback_quiet(mut conn)
-    let out: Vec<StoredBlockRow> = Vec.with_capacity(res.rows.len())
-    for i in 0u64..res.rows.len() {
-        let row = res.rows[i]
-        out.push(StoredBlockRow {
-            block_number: pkg_types.cell_req_i64(row, 0u64, "block_number")?,
-            block_hash: pkg_types.cell_req_u256(row, 1u64, "block_hash")?,
-            num_events: pkg_types.cell_req_i32(row, 2u64, "num_events")?.to_u64(),
-        })
-    }
-    out
-}
-
-pub fn audit_chain_gaps_from_blocks(
-    mut conn: pg.Conn,
-    label: str,
-    chain_id: i64,
-    from_block: i64,
-    to_block: i64,
-    chain_blocks: [AuditBlockDigest],
-) -> GapResult needs { std.sys.Net, std.sys.Poll } {
-    let stored_res: Result<Vec<StoredBlockRow>, pkg_types.IndexerError> = try {
-        Result.Ok(read_stored_blocks_read_only(mut conn, chain_id, from_block, to_block)?)
-    } catch { e => Result.Err(e) }
-    match stored_res {
-        .Err(e) => GapResult { network: label.clone(), outcome: .CheckFailed, summary: .None, error: .Some("${e}") },
-        .Ok(stored) => {
-            let summary = compare_stored_and_chain_blocks("${chain_id}", from_block, to_block, chain_blocks, stored)
-            let outcome: GapOutcome = if summary.missing + summary.hash_mismatch > 0u64 { .Gap } else { .Ok }
-            GapResult { network: label.clone(), outcome, summary: .Some(summary), error: .None }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Monitor runner (`scripts/productionMonitor.ts`)
 // ---------------------------------------------------------------------------
 
@@ -951,11 +528,7 @@ pub struct MonitorConfig {
     pub report_url: str
     pub report_token: str
     pub head_config: HeadLagConfig
-    pub gap_chains: Vec<GapChain>
-    pub gap_window_seconds: i64
-    pub gap_retry_seconds: i64
     pub head_interval_ms: i64
-    pub gap_interval_ms: i64
 }
 
 pub fn load_monitor_config(env: pkg_types.EnvMap) -> MonitorConfig fails { pkg_types.IndexerError } {
@@ -971,17 +544,10 @@ pub fn load_monitor_config(env: pkg_types.EnvMap) -> MonitorConfig fails { pkg_t
     let .Some(hl_raw) = env.get_non_empty("HEAD_LAG_CHAINS") else {
         fail pkg_types.IndexerError.Config("HEAD_LAG_CHAINS is required")
     }
-    let .Some(gm_raw) = env.get_non_empty("GAP_MONITOR_CHAINS") else {
-        fail pkg_types.IndexerError.Config("GAP_MONITOR_CHAINS is required")
-    }
     let chains = parse_head_lag_chains(hl_raw)?
     let default_threshold = pkg_types.env_positive_i64(env, "HEAD_LAG_THRESHOLD_SECONDS", 300i64)?
     let sustain_checks = pkg_types.env_positive_i64(env, "HEAD_LAG_SUSTAIN_CHECKS", 2i64)?
-    let gap_chains = parse_gap_chains(gm_raw)?
-    let gap_window_seconds = pkg_types.env_positive_i64(env, "GAP_MONITOR_WINDOW_SECONDS", 10_800i64)?
-    let gap_retry_seconds = pkg_types.env_positive_i64(env, "GAP_MONITOR_RETRY_SECONDS", 30i64)?
     let head_interval_ms = pkg_types.env_positive_i64(env, "HEAD_LAG_INTERVAL_SECONDS", 60i64)? * 1_000i64
-    let gap_interval_ms = pkg_types.env_positive_i64(env, "GAP_MONITOR_INTERVAL_MINUTES", 30i64)? * 60_000i64
     MonitorConfig {
         pg_connection_string: pg_conn,
         report_url,
@@ -992,11 +558,7 @@ pub fn load_monitor_config(env: pkg_types.EnvMap) -> MonitorConfig fails { pkg_t
             sustain_checks,
             realert_ms: CATALOG_REFRESH_DISABLED_MS,
         },
-        gap_chains: move gap_chains,
-        gap_window_seconds,
-        gap_retry_seconds,
         head_interval_ms,
-        gap_interval_ms,
     }
 }
 
@@ -1005,7 +567,6 @@ pub fn run_head_lag_check_once(
     cfg: MonitorConfig,
     env: pkg_types.EnvMap,
     mut state: HeadLagState,
-    redactors: [RedactPair],
 ) -> HeadLagReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     let rows_res: Result<Vec<CursorRow>, pkg_types.IndexerError> = try {
         Result.Ok(read_cursors_read_only(cfg.pg_connection_string, env)?)
@@ -1015,18 +576,18 @@ pub fn run_head_lag_check_once(
         .Ok(rows) => {
             let (results, findings, next_state) = evaluate_head_lag(rows, cfg.head_config, state, now_ms)
             for i in 0u64..findings.len() {
-                let msg = redact_gap_text(describe_head_lag_finding(findings[i]), redactors)
+                let msg = pkg_types.redact_secrets(describe_head_lag_finding(findings[i]), env)
                 std.sys.Stdio.eprintln("[indexer-monitor] ${msg}")
             }
             state = mark_head_lag_alerted(next_state, findings, now_ms)
             build_head_lag_report(results, cfg.head_config.sustain_checks)
         }
         .Err(e) => {
-            let red = elide(redact_gap_text("${e}", redactors), 500u64)
+            let red = elide(pkg_types.redact_secrets("${e}", env), 500u64)
             std.sys.Stdio.eprintln("head-lag read_failed: ${red}")
             let (findings, next_state) = evaluate_head_lag_failure(red, cfg.head_config, state, now_ms)
             for i in 0u64..findings.len() {
-                let msg = redact_gap_text(describe_head_lag_finding(findings[i]), redactors)
+                let msg = pkg_types.redact_secrets(describe_head_lag_finding(findings[i]), env)
                 std.sys.Stdio.eprintln("[indexer-monitor] ${msg}")
             }
             state = mark_head_lag_alerted(next_state, findings, now_ms)
@@ -1043,11 +604,8 @@ pub fn run_monitor_once(
     env: pkg_types.EnvMap,
 ) -> HeadLagReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { pkg_types.IndexerError } {
     let cfg = load_monitor_config(env)?
-    let rpc_urls: Vec<str> = []
-    for i in 0u64..cfg.gap_chains.len() { rpc_urls.push(cfg.gap_chains[i].rpc_url.clone()) }
-    let redactors = create_gap_redactor_pairs(rpc_urls, .Some(cfg.pg_connection_string.clone()))
     let st = HeadLagState.empty()
-    run_head_lag_check_once(cfg, env, mut st, redactors)
+    run_head_lag_check_once(cfg, env, mut st)
 }
 
 /// Long-lived monitor daemon sleeping via `cancel.wait_timeout` between intervals.
@@ -1056,13 +614,10 @@ pub fn run_monitor_daemon(
     cancel: std.tasks.CancelToken,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let cfg = load_monitor_config(env)?
-    let rpc_urls: Vec<str> = []
-    for i in 0u64..cfg.gap_chains.len() { rpc_urls.push(cfg.gap_chains[i].rpc_url.clone()) }
-    let redactors = create_gap_redactor_pairs(rpc_urls, .Some(cfg.pg_connection_string.clone()))
     let state = HeadLagState.empty()
-    while true {
+    while !cancel.is_cancelled() {
         let started = now_epoch_ms()
-        let _rep = run_head_lag_check_once(cfg, env, mut state, redactors)
+        let _rep = run_head_lag_check_once(cfg, env, mut state)
         let wait_ms = delay_until_next(started, now_epoch_ms(), cfg.head_interval_ms)
         if wait_cancel_or_ms(cancel, wait_ms) { break }
     }
