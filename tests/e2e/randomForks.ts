@@ -248,24 +248,36 @@ export async function runRandomForks(
     // A worker that a stale view made refuse a rollback has just exited. One
     // that refuses on the settled chain has stored something wrong.
     let restarts = 0;
-    await waitFor(`seed ${seed} to settle`, async () => {
+    // A backlog may take long on a busy machine, but the cursor must keep moving.
+    let position = "";
+    let moved = Date.now();
+    const settled = async () => {
       if (worker.exitCode !== null) {
         if (++restarts > 3) throw new Error((await worker.output).slice(-900));
         worker = start();
       }
-      const rows = await sql`SELECT 1 FROM indexer_cursor
-        WHERE order_key = ${tip.number} AND unique_key = ${String(BigInt(tip.hash))}`;
-      return rows.length === 1;
-    }).catch(async (error: unknown) => {
-      await worker.stop();
-      const [cursor] =
-        await sql`SELECT order_key::text, finalized_order_key::text FROM indexer_cursor`;
-      const state = `chain at ${tip.number}, final ${source.chain.finalized}, cursor ${JSON.stringify(cursor)}`;
-      throw new Error(
-        `${String(error)}\n${state}\n${(await worker.output).slice(-2_000)}`,
-        { cause: error },
-      );
-    });
+      const [cursor] = await sql<{ height: string; hash: string }[]>`
+        SELECT order_key::text AS height, unique_key::text AS hash FROM indexer_cursor`;
+      const now = `${cursor?.height} ${cursor?.hash}`;
+      if (now !== position) {
+        position = now;
+        moved = Date.now();
+      }
+      if (Date.now() - moved > 30_000) throw new Error("The cursor is stuck");
+      return now === `${tip.number} ${BigInt(tip.hash)}`;
+    };
+    await waitFor(`seed ${seed} to settle`, settled, 300_000).catch(
+      async (error: unknown) => {
+        await worker.stop();
+        const [cursor] =
+          await sql`SELECT order_key::text, finalized_order_key::text FROM indexer_cursor`;
+        const state = `chain at ${tip.number}, final ${source.chain.finalized}, cursor ${JSON.stringify(cursor)}`;
+        throw new Error(
+          `${String(error)}\n${state}\n${(await worker.output).slice(-2_000)}`,
+          { cause: error },
+        );
+      },
+    );
     await worker.stop();
 
     await compareBlocks(sql, blocks, seed);
