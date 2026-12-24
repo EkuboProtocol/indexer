@@ -9,7 +9,6 @@ import type {
 import type { StarknetFixture } from "./fixtures/starknetScenarioD";
 import {
   buildChainlinkMulticallResponse,
-  buildMonitorGapBlockLogs,
   CHAINLINK_FEED_EXCL,
   CHAINLINK_FEED_WBTC,
   FIXED_CG_UPDATED_AT,
@@ -23,14 +22,6 @@ export interface RecordedReport {
   path: string;
   auth: string | null;
   body: unknown;
-}
-
-export interface MonitorRpcConfig {
-  cleanHead: number;
-  cleanHash: Hex;
-  gapBlock: number;
-  gapHash: Hex;
-  gapHead: number;
 }
 
 interface JsonRpcReq {
@@ -252,36 +243,6 @@ function buildSushiSwapResponse(path: string): Response {
   });
 }
 
-function resolveMonitorBlockHash(
-  num: number,
-  targetHead: number,
-  headHash: Hex,
-  gapBlock?: number,
-  gapHash?: Hex,
-): Hex {
-  if (num === targetHead) return headHash;
-  if (gapBlock !== undefined && gapHash !== undefined && num === gapBlock) {
-    return gapHash;
-  }
-  return numberToHex(BigInt(num), { size: 32 });
-}
-
-function filterMonitorGapLogs(
-  filter: {
-    fromBlock?: string;
-    toBlock?: string;
-    address?: string | string[];
-  },
-  gapBlock: number,
-  gapHead: number,
-  gapLogs: ReturnType<typeof buildMonitorGapBlockLogs>,
-) {
-  const { from, to } = parseBlockRange(filter, gapHead, gapHead);
-  if (from > gapBlock || to < gapBlock) return [];
-  const addrs = normalizeAddressSet(filter.address);
-  return gapLogs.filter((l) => !addrs || addrs.has(l.address.toLowerCase()));
-}
-
 function parseBlockIdNumber(blockId: unknown, head: number): number | null {
   if (blockId === "latest" || blockId === "l1_accepted") return head;
   if (
@@ -333,13 +294,6 @@ export class ReplayServer {
   private scenarioBStep: 1 | 2 = 1;
   private scenarioCFailPrimary = true;
   private scenarioCPrimaryFailedOnce = false;
-  private monitorConfig: MonitorRpcConfig = {
-    cleanHead: 26_600_500,
-    cleanHash: numberToHex(0xe500n, { size: 32 }),
-    gapBlock: 40_203_601,
-    gapHash: numberToHex(0xf601n, { size: 32 }),
-    gapHead: 40_203_602,
-  };
 
   constructor(
     readonly scenarioA: ScenarioAFixture,
@@ -368,10 +322,6 @@ export class ReplayServer {
 
   get scenarioCPrimaryTriggeredFailure(): boolean {
     return this.scenarioCPrimaryFailedOnce;
-  }
-
-  setMonitorConfig(cfg: MonitorRpcConfig): void {
-    this.monitorConfig = cfg;
   }
 
   clearReports(): void {
@@ -405,11 +355,6 @@ export class ReplayServer {
 
     const priceSync = await this.dispatchPriceSyncRoute(path, req, isPost);
     if (priceSync) return priceSync;
-
-    if (isPost) {
-      const monitor = await this.dispatchMonitorRoute(path, req);
-      if (monitor) return monitor;
-    }
 
     return new Response(`not found: ${path}`, { status: 404 });
   }
@@ -553,108 +498,6 @@ export class ReplayServer {
       if (call.data) {
         return rpcResult(msg.id, buildChainlinkMulticallResponse(call.data));
       }
-    }
-    return rpcResult(msg.id, "0x");
-  }
-
-  private async dispatchMonitorRoute(
-    path: string,
-    req: Request,
-  ): Promise<Response | null> {
-    if (path === "/monitor/rpc/clean") {
-      const payload = await req.json();
-      const { cleanHead, cleanHash } = this.monitorConfig;
-      const nowSec = Math.floor(Date.now() / 1000) - 5;
-      return this.handleEvmRpcBatch(payload, (msg) =>
-        this.handleMonitorCleanRpc(msg, cleanHead, cleanHash, nowSec),
-      );
-    }
-    if (path === "/monitor/rpc/gap") {
-      const payload = await req.json();
-      const { gapBlock, gapHash, gapHead } = this.monitorConfig;
-      const nowSec = Math.floor(Date.now() / 1000) - 5;
-      const headHash = numberToHex(0xf602n, { size: 32 });
-      const gapLogs = buildMonitorGapBlockLogs(gapBlock, gapHash, nowSec - 12);
-      return this.handleEvmRpcBatch(payload, (msg) =>
-        this.handleMonitorGapRpc(
-          msg,
-          gapBlock,
-          gapHash,
-          gapHead,
-          headHash,
-          nowSec,
-          gapLogs,
-        ),
-      );
-    }
-    return null;
-  }
-
-  private handleMonitorCleanRpc(
-    msg: JsonRpcReq,
-    cleanHead: number,
-    cleanHash: Hex,
-    nowSec: number,
-  ): Response {
-    if (msg.method === "eth_chainId") return rpcResult(msg.id, "0x1");
-    if (msg.method === "eth_getBlockByNumber") {
-      const num =
-        parseBlockNumParam(msg.params?.[0], cleanHead, cleanHead) ?? cleanHead;
-      return rpcResult(
-        msg.id,
-        formatBlockHeader({
-          number: num,
-          hash: resolveMonitorBlockHash(num, cleanHead, cleanHash),
-          timestamp: nowSec - Math.max(0, cleanHead - num) * 12,
-          baseFeePerGas: 1_000_000_000n,
-        }),
-      );
-    }
-    if (msg.method === "eth_getLogs") return rpcResult(msg.id, []);
-    return rpcResult(msg.id, "0x");
-  }
-
-  private handleMonitorGapRpc(
-    msg: JsonRpcReq,
-    gapBlock: number,
-    gapHash: Hex,
-    gapHead: number,
-    headHash: Hex,
-    nowSec: number,
-    gapLogs: ReturnType<typeof buildMonitorGapBlockLogs>,
-  ): Response {
-    if (msg.method === "eth_chainId") {
-      return rpcResult(msg.id, numberToHex(8453n));
-    }
-    if (msg.method === "eth_getBlockByNumber") {
-      const num =
-        parseBlockNumParam(msg.params?.[0], gapHead, gapHead) ?? gapHead;
-      return rpcResult(
-        msg.id,
-        formatBlockHeader({
-          number: num,
-          hash: resolveMonitorBlockHash(
-            num,
-            gapHead,
-            headHash,
-            gapBlock,
-            gapHash,
-          ),
-          timestamp: nowSec - Math.max(0, gapHead - num) * 12,
-          baseFeePerGas: 1_000_000_000n,
-        }),
-      );
-    }
-    if (msg.method === "eth_getLogs") {
-      const filter = (msg.params?.[0] ?? {}) as {
-        fromBlock?: string;
-        toBlock?: string;
-        address?: string | string[];
-      };
-      return rpcResult(
-        msg.id,
-        filterMonitorGapLogs(filter, gapBlock, gapHead, gapLogs),
-      );
     }
     return rpcResult(msg.id, "0x");
   }

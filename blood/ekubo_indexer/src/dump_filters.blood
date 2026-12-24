@@ -1,0 +1,81 @@
+namespace ekubo_indexer
+
+// ---------------------------------------------------------------------------
+// Canonical Filter JSON Dumper (`dump-filters evm|starknet`) for 15-chain parity check
+// ---------------------------------------------------------------------------
+
+priv fn u256_hex32_lower(v: uint.U256) -> str {
+    let raw = v.to_hex_bytes_lower()
+    let out = std.bytes.Bytes.with_capacity(66u64)
+    out.push_str("0x")
+    out.push_bytes(raw[0u64..64u64])
+    out.to_str() ?? "0x0"
+}
+
+pub fn dump_filters_json(
+    env_in: pkg_types.EnvMap,
+    base_dir: str,
+    nt: pkg_types.NetworkType,
+) -> str needs { std.sys.Fs, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let env = env_in.clone_map()
+    pkg_types.load_config(mut env, base_dir, .Some(nt))
+    let chain_id_opt: Option<i64> = match env.get_non_empty("CHAIN_ID") {
+        .Some(raw) => .Some(pkg_types.parse_chain_id(raw)?),
+        .None => .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_byte('[')
+    match nt {
+        .Evm => {
+            let bundle = build_evm_indexing(env, chain_id_opt)?
+            for i in 0u64..bundle.filters.len() {
+                if i > 0u64 { out.push_byte(',') }
+                let f = bundle.filters[i]
+                out.push_str("{\"id\":${f.id},\"address\":")
+                match f.discovered_by {
+                    .Some(_) => out.push_str("null"),
+                    .None => out.push_str("\"${f.address.to_hex_lower()}\""),
+                }
+                out.push_str(",\"strict\":")
+                out.push_str(if f.strict { "true" } else { "false" })
+                out.push_str(",\"topics\":[")
+                for ti in 0u64..f.topics.len() {
+                    if ti > 0u64 { out.push_byte(',') }
+                    match f.topics[ti] {
+                        .Some(t) => out.push_str("\"${u256_hex32_lower(t)}\""),
+                        .None => out.push_str("null"),
+                    }
+                }
+                out.push_str("],\"discoveredBy\":")
+                match f.discovered_by {
+                    .None => out.push_str("null"),
+                    .Some(src) => {
+                        out.push_str("{\"address\":\"${src.address.to_hex_lower()}\",\"topic0\":\"${u256_hex32_lower(src.topic0)}\",\"topicIndex\":${src.topic_index}}")
+                    }
+                }
+                out.push_byte('}')
+            }
+        }
+        .Starknet => {
+            let cfg = pkg_starknet.load_starknet_processor_config(env)?
+            let filters = pkg_starknet.build_ordinary_filters(cfg)
+            for i in 0u64..filters.len() {
+                if i > 0u64 { out.push_byte(',') }
+                let f = filters[i]
+                out.push_str("{\"id\":${f.id},\"fromAddress\":")
+                match f.from_address {
+                    .None => out.push_str("null"),
+                    .Some(a) => out.push_str("\"${abi.format_hex_u256(a)}\""),
+                }
+                out.push_str(",\"keys\":[")
+                for ki in 0u64..f.keys.len() {
+                    if ki > 0u64 { out.push_byte(',') }
+                    out.push_str("\"${abi.format_hex_u256(f.keys[ki])}\"")
+                }
+                out.push_str("]}")
+            }
+        }
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}

@@ -68,12 +68,12 @@ workers:
         value: >-
           [{"name":"starknet-mainnet","type":"starknet","network":"mainnet","rpcUrl":"https://starknet-mainnet.g.alchemy.com/starknet/version/rpc/v0_10/${ALCHEMY_API_KEY}"},{"name":"eth-mainnet","type":"evm","network":"mainnet","rpcUrl":"https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"base-mainnet","type":"evm","network":"base-mainnet","rpcUrl":"https://base-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"rhc-mainnet","type":"evm","network":"rhc-mainnet","rpcUrl":"https://robinhood-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"arb-mainnet","type":"evm","network":"arb-mainnet","rpcUrl":"https://arb-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"opt-mainnet","type":"evm","network":"opt-mainnet","rpcUrl":"https://opt-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"bsc-mainnet","type":"evm","network":"bsc-mainnet","rpcUrl":"https://bnb-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"gnosis-mainnet","type":"evm","network":"gnosis-mainnet","rpcUrl":"https://gnosis-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"unichain-mainnet","type":"evm","network":"unichain-mainnet","rpcUrl":"https://unichain-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"polygon-mainnet","type":"evm","network":"polygon-mainnet","rpcUrl":"https://polygon-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"monad-mainnet","type":"evm","network":"monad","rpcUrl":"https://monad-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"worldchain-mainnet","type":"evm","network":"worldchain-mainnet","rpcUrl":"https://worldchain-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"megaeth-mainnet","type":"evm","network":"megaeth","rpcUrl":"https://megaeth-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY}"},{"name":"ink-mainnet","type":"evm","network":"ink-mainnet","rpcUrl":"https://ink-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY},https://rpc-gel.inkonchain.com"},{"name":"elysium-mainnet","type":"evm","network":"elysium-mainnet","rpcUrl":"https://elysium-mainnet.g.alchemy.com/v2/${ALCHEMY_API_KEY},https://rpc.elysium.kinetiq.xyz"}]
     run_command: ekubo-indexer supervisor
-  # Container 2: Head-lag and event-gap monitor inside the VPC
+  # Container 2: Head-lag monitor inside the VPC
   # (docs/INDEXER-MONITOR.md). Kept as a separate container so it runs
   # exclusively with the read-only monitor DB credential
   # (MONITOR_PG_CONNECTION_STRING; PG_CONNECTION_STRING is scoped strictly to
   # indexer, token-price-sync, and run-migrations so this container never holds
-  # write credentials) and independent audit RPCs (GAP_MONITOR_CHAINS).
+  # write credentials).
   - name: indexer-monitor
     image: *indexer-image
     instance_size_slug: apps-s-1vcpu-0.5gb
@@ -97,10 +97,6 @@ workers:
       - key: HEAD_LAG_CHAINS
         scope: RUN_TIME
         value: 1=eth,10=optimism,56=bsc,100=gnosis,130=unichain,137=polygon,143=monad,480=worldchain,4326=megaeth,4663=rhc,8453=base,42161=arbitrum,57073=ink,99901=elysium,23448594291968334=starknet
-      - key: GAP_MONITOR_CHAINS
-        scope: RUN_TIME
-        type: SECRET
-        value: ${GAP_MONITOR_CHAINS}
     run_command: ekubo-indexer monitor
   # Container 3: Token price synchronizer (Chainlink, Ekubo Quoter, SushiSwap,
   # CoinGecko + native/bridge mirrors). Kept in its own dedicated container

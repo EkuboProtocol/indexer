@@ -1230,15 +1230,12 @@ async function runMonitorSide(
   });
   try {
     await waitFor(
-      "monitor head-lag + event-gaps reports",
+      "monitor head-lag reports",
       async () => {
         const hasHead = replay.reports.some(
           (r) => (r.body as { kind?: string }).kind === "head-lag",
         );
-        const gapCount = replay.reports.filter(
-          (r) => (r.body as { kind?: string }).kind === "event-gaps",
-        ).length;
-        if (hasHead && gapCount >= 2) return true;
+        if (hasHead) return true;
         if (child.proc.exitCode !== null) {
           throw new Error(
             `monitor exited early (${child.proc.exitCode}):\n${(await child.stderr()).slice(-1500)}`,
@@ -1267,22 +1264,9 @@ function evaluateMonitorReports(tsReports: RecordedReport[]) {
   const headRep = tsReports.find(
     (r) => (r.body as { kind?: string }).kind === "head-lag",
   )?.body as { lagging?: string[] } | undefined;
-  const gapBodies = tsReports
-    .filter((r) => (r.body as { kind?: string }).kind === "event-gaps")
-    .map(
-      (r) =>
-        (r.body as { chains?: { chain: string; outcome: string }[] })
-          .chains?.[0],
-    );
   const headOk =
     JSON.stringify(headRep?.lagging) === JSON.stringify(["opt-mainnet"]);
-  const cleanOk = gapBodies.some(
-    (g) => g?.chain === "mainnet" && g.outcome === "ok",
-  );
-  const gapOk = gapBodies.some(
-    (g) => g?.chain === "base-mainnet" && g.outcome === "gap",
-  );
-  return { headOk, cleanOk, gapOk };
+  return headOk;
 }
 
 async function runScenarioE2(h: HarnessContext): Promise<void> {
@@ -1293,22 +1277,16 @@ async function runScenarioE2(h: HarnessContext): Promise<void> {
     h.templateDb,
     "scenario_e_monitor",
     async (ctx) => {
-      const monCfg = await seedMonitorDb(ctx.tsSql);
+      await seedMonitorDb(ctx.tsSql);
       if (ctx.bloodSql) await seedMonitorDb(ctx.bloodSql);
-      h.replay.setMonitorConfig(monCfg);
 
       const monEnv: Record<string, string> = {
         MONITOR_REPORT_URL: `${h.baseUrl}/report`,
         MONITOR_REPORT_TOKEN: "parity-monitor-secret",
-        HEAD_LAG_CHAINS:
-          "1=mainnet:300,10=opt-mainnet:300,8453=base-mainnet:300",
+        HEAD_LAG_CHAINS: "1=mainnet:300,10=opt-mainnet:300",
         HEAD_LAG_THRESHOLD_SECONDS: "300",
         HEAD_LAG_SUSTAIN_CHECKS: "1",
         HEAD_LAG_INTERVAL_SECONDS: "3600",
-        GAP_MONITOR_CHAINS: `mainnet=${h.baseUrl}/monitor/rpc/clean,base-mainnet=${h.baseUrl}/monitor/rpc/gap`,
-        GAP_MONITOR_WINDOW_SECONDS: "60",
-        GAP_MONITOR_RETRY_SECONDS: "1",
-        GAP_MONITOR_INTERVAL_MINUTES: "60",
       };
 
       const tsReports = await runMonitorSide(
@@ -1317,8 +1295,8 @@ async function runScenarioE2(h: HarnessContext): Promise<void> {
         ["bun", "scripts/productionMonitor.ts"],
         ctx.tsUrl,
       );
-      const { headOk, cleanOk, gapOk } = evaluateMonitorReports(tsReports);
-      let ok = headOk && cleanOk && gapOk;
+      const headOk = evaluateMonitorReports(tsReports);
+      let ok = headOk;
       let diffsText = ok
         ? undefined
         : `Unexpected TS monitor reports: ${JSON.stringify(tsReports)}`;
@@ -1344,10 +1322,10 @@ async function runScenarioE2(h: HarnessContext): Promise<void> {
       }
 
       h.pushSummary({
-        name: "E2: indexer-monitor (head-lag + event-gaps)",
+        name: "E2: indexer-monitor (head-lag)",
         ok,
         durationMs: Date.now() - t1,
-        details: `headOk=${headOk}, cleanOk=${cleanOk}, gapOk=${gapOk}, reports=${tsReports.length}`,
+        details: `headOk=${headOk}, reports=${tsReports.length}`,
         rowCounts: {},
         reports: tsReports.length,
         diffs: diffsText,

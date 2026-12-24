@@ -341,9 +341,9 @@ Range queries still cover every intervening block when the head advances.
 
 ### Head freshness monitor
 
-In production these checks and the event-gap audit run inside the VPC as the
-`indexer-monitor` worker (`scripts/productionMonitor.ts`) and alert by
-Cloudflare email; see [docs/INDEXER-MONITOR.md](docs/INDEXER-MONITOR.md). The
+The production worker checks head freshness inside the VPC with
+`ekubo-indexer monitor` and sends results to Cloudflare for email alerts via
+the [indexer monitor](docs/INDEXER-MONITOR.md). The
 scripts below share its rules and remain for manual runs.
 
 `scripts/monitorHeadLag.ts` reads `indexer_cursor` (read-only) and alerts a
@@ -398,23 +398,7 @@ bun scripts/verifyLogStream.ts https://mainnet.base.org base 600 100 \
 
 It exits non-zero on any mismatch.
 
-### Auditing and repairing event gaps
-
-`scripts/auditEventGaps.ts` compares every block the chain reports events for,
-under the indexer's own filters, with the `blocks` table (read-only on both
-sides). It defaults to all settled history for the network; pass a range, or set
-`AUDIT_LAST_SECONDS` for recent history only. `AUDIT_NETWORK_TYPE=starknet`
-audits Starknet (the RPC must speak JSON-RPC v0.10):
-
-```
-NETWORK=mainnet AUDIT_RPC_URL=https://mainnet.gateway.tenderly.co \
-  PG_CONNECTION_STRING=... bun scripts/auditEventGaps.ts [from] [to]
-```
-
-`missing` and `hash` findings are lost or wrong data and exit 1. `count` and
-`extra` also result from filter changes and from rows written before `num_events`
-meant "matched filters", so `count` is only totalled unless
-`AUDIT_REPORT_COUNTS=1`.
+### Repairing individual finalized EVM blocks
 
 `scripts/backfillBlocks.ts <block>...` indexes finalized blocks the stream skipped
 without moving the cursor. It is a dry run (rolled back) unless given `--apply`.
@@ -424,16 +408,6 @@ refuses to commit if any current pool state would change. The other triggers on
 these tables are order-independent. To reverse a backfill, delete the block
 through the same cascade a reorg uses:
 `DELETE FROM blocks WHERE chain_id = <chain> AND block_number = <block>`.
-
-`scripts/monitorEventGaps.ts` runs the audit over each chain's recent finalized
-history (`GAP_MONITOR_WINDOW_SECONDS`, default 3 h). It POSTs an HMAC-signed alert
-to a Paperclip routine webhook when it finds a gap, or when a chain's check fails
-twice, `GAP_MONITOR_RETRY_SECONDS` (default 30) apart. A failed check reports the
-audit's own exception, with every configured RPC URL, the PG connection string
-and any credentials in other URLs redacted. `GAP_MONITOR_CHAINS` is a comma list
-of `network=rpcUrl`, with a `starknet/` prefix for Starknet and an optional
-`|maxRange` suffix for an endpoint that refuses wide reads. `--test-alert` proves
-delivery.
 
 ## Database migrations
 
@@ -455,6 +429,13 @@ The DigitalOcean Apps spec in `.do/app.yaml` documents the full production stack
 Use this file as a base to recreate the stack in a new DigitalOcean App Platform project or as a reference for configuring similar infrastructure elsewhere.
 
 ## Breaking changelog (tracking as of 2025-11-17)
+
+### 2026-12-24 Head-lag reporting on all networks (no schema change)
+
+Deploy the Cloudflare receiver and the App Platform worker together. The
+receiver now expects only head-lag reports from this worker. Consumers of
+`/summary` should use `headLag` for chain freshness. Public endpoint probes
+and CoinGecko quota reports are unchanged.
 
 ### 2026-12-22 Planner statistics on remaining large tables (00155)
 
@@ -818,14 +799,12 @@ objects.
   has a multiplier of 1.
 - No operator action. The table fills within a minute of the workers starting.
 
-### 2026-11-20: `indexer-monitor` worker and three new deploy secrets (no schema change)
+### 2026-11-20: `indexer-monitor` worker and deploy secrets (no schema change)
 
-- New App Platform worker `indexer-monitor` runs the head-lag and event-gap
-  checks inside the VPC and reports verdicts to the `indexer-monitor`
+- The App Platform worker `indexer-monitor` checks head lag inside the VPC and reports to the
   Cloudflare Worker; see [docs/INDEXER-MONITOR.md](docs/INDEXER-MONITOR.md).
 - Operator action: the deploy workflow now requires the GitHub secrets
-  `MONITOR_PG_CONNECTION_STRING`, `MONITOR_REPORT_TOKEN` and
-  `GAP_MONITOR_CHAINS`. The fail-closed `envsubst` stops the deploy before any
+  `MONITOR_PG_CONNECTION_STRING` and `MONITOR_REPORT_TOKEN`. The fail-closed `envsubst` stops the deploy before any
   change if one is missing. Deploy the receiver Worker with the same token
   before the first deploy.
 - No migration; indexer workers, the API and the price sync are unchanged.

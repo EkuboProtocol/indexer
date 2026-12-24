@@ -238,7 +238,7 @@ describe("splitLogRange, widenBackwardSearchSpan and Alchemy range guard", () =>
       assertAlchemyLogRange(
         ["https://lb.drpc.org/ogrpc?network=ethereum"],
         50_000,
-        "AUDIT_MAX_RANGE",
+        "GET_LOGS_RANGE_SIZE",
       ),
     ).not.toThrow();
     expect(() =>

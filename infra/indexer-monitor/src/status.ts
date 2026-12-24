@@ -2,10 +2,8 @@
  * State and answers of the off-host indexer monitor (docs/INDEXER-MONITOR.md),
  * kept free of Cloudflare types so they can be tested with Bun.
  *
- * The production monitor (`scripts/productionMonitor.ts`) runs inside the
- * indexer's App Platform app and posts two kinds of report here: head lag every
- * minute and an event-gap audit about every 30 minutes. `token-price-sync`
- * posts a CoinGecko quota verdict after each hourly credit check and when its
+ * The App Platform monitor reports head lag every minute.
+ * `token-price-sync` posts a CoinGecko quota verdict after each hourly check and when its
  * quota gate trips. The Worker's own cron probes the public API and quoter of
  * every chain each minute (`endpoints.ts`). Two Cloudflare Health Checks read
  * the answers, and the zone's notification policy emails the owner on each
@@ -13,22 +11,20 @@
  * ends, with nothing running on the workstation or in Paperclip.
  *
  * - `/observations` fails only on a positive observation: a chain whose head
- *   was over its threshold on two consecutive checks, a finalized
- *   event-bearing block missing or stored under another hash, a public
+ *   was over its threshold on two consecutive checks, a public
  *   endpoint that answered wrongly on two consecutive sweeps, a quoter over
  *   five minutes behind the API on two consecutive sweeps, or CoinGecko credits
  *   exhausted, low or on pace to run out. A failed or missing check never opens
  *   or clears it; only a later definitive check of the same thing does.
  * - `/monitor` fails when telemetry is missing: no definitive head-lag reading
  *   in the last five minutes (killed worker, failing database read, lost
- *   network), a chain with no definitive gap audit in the allowed age, no
+ *   network), no
  *   endpoint sweep or no definitive answer from an endpoint in five minutes,
  *   or no quota report in 150 minutes. Its body says which, so a read failure
  *   can be told apart from silence.
  */
 
 export const HEAD_MAX_AGE_MS = 5 * 60_000;
-export const GAP_MAX_AGE_MS = 75 * 60_000;
 export const ENDPOINT_MAX_AGE_MS = 5 * 60_000;
 /** Two missed hourly credit checks, as the workstation monitor allowed. */
 export const QUOTA_MAX_AGE_MS = 150 * 60_000;
@@ -48,14 +44,6 @@ export type HeadLagReport =
     }
   | { kind: "head-lag"; at: number; ok: false; error: "read_failed" };
 
-export type GapOutcome = "ok" | "gap" | "check_failed";
-
-export type GapReport = {
-  kind: "event-gaps";
-  at: number;
-  chains: { chain: string; outcome: GapOutcome }[];
-};
-
 /**
  * `token-price-sync`'s verdict on its CoinGecko credits. Booleans only: no key,
  * count or upstream body leaves the app.
@@ -69,7 +57,7 @@ export type QuotaReport = {
   pace: boolean;
 };
 
-export type Report = HeadLagReport | GapReport | QuotaReport;
+export type Report = HeadLagReport | QuotaReport;
 
 type ChainObservation = { at: number; fault: boolean };
 
@@ -107,7 +95,6 @@ export type State = {
     readFailedAt?: number;
     chains: Record<string, ChainObservation>;
   };
-  gaps: Record<string, ChainObservation & { failedAt?: number }>;
   /** Absent in state stored before the endpoint probe existed. */
   endpoints?: {
     firstSweepAt: number;
@@ -120,11 +107,10 @@ export type State = {
 
 export type Expected = {
   headChains: string[];
-  gapChains: string[];
   endpointChains: EndpointChain[];
 };
 
-export const emptyState = (): State => ({ head: { chains: {} }, gaps: {} });
+export const emptyState = (): State => ({ head: { chains: {} } });
 
 const NAME = /^[a-z0-9][a-z0-9/._-]{0,63}$/;
 const MAX_CHAINS = 64;
@@ -146,21 +132,6 @@ function headReport(body: Record<string, unknown>, at: number): Report | null {
   if (body.ok !== true || !chains || !lagging) return null;
   if (!lagging.every((name) => chains.includes(name))) return null;
   return { kind: "head-lag", at, ok: true, chains, lagging };
-}
-
-const OUTCOMES = new Set<unknown>(["ok", "gap", "check_failed"]);
-
-function gapReport(body: Record<string, unknown>, at: number): Report | null {
-  const { chains } = body;
-  if (!Array.isArray(chains) || chains.length > MAX_CHAINS) return null;
-  const parsed: GapReport["chains"] = [];
-  for (const entry of chains as unknown[]) {
-    const { chain, outcome } = (entry ?? {}) as Record<string, unknown>;
-    if (typeof chain !== "string" || !NAME.test(chain)) return null;
-    if (!OUTCOMES.has(outcome)) return null;
-    parsed.push({ chain, outcome: outcome as GapOutcome });
-  }
-  return { kind: "event-gaps", at, chains: parsed };
 }
 
 const QUOTA_FLAGS = ["exhausted", "low", "pace"] as const;
@@ -187,7 +158,6 @@ export function parseReport(value: unknown, now: number): Report | null {
   if (typeof value !== "object" || value === null) return null;
   const body = value as Record<string, unknown>;
   if (body.kind === "head-lag") return headReport(body, now);
-  if (body.kind === "event-gaps") return gapReport(body, now);
   if (body.kind === "coingecko-quota") return quotaReport(body, now);
   return null;
 }
@@ -201,25 +171,8 @@ function applyHead(state: State, report: HeadLagReport): State {
   return { ...state, head: { reportAt: report.at, chains } };
 }
 
-function applyGaps(state: State, report: GapReport): State {
-  const gaps = { ...state.gaps };
-  for (const { chain, outcome } of report.chains) {
-    const previous = gaps[chain];
-    gaps[chain] =
-      outcome === "check_failed"
-        ? {
-            at: previous?.at ?? 0,
-            fault: previous?.fault ?? false,
-            failedAt: report.at,
-          }
-        : { at: report.at, fault: outcome === "gap" };
-  }
-  return { ...state, gaps };
-}
-
 export function apply(state: State, report: Report): State {
   if (report.kind === "head-lag") return applyHead(state, report);
-  if (report.kind === "event-gaps") return applyGaps(state, report);
   const { kind: _kind, ...quota } = report;
   return { ...state, quota };
 }
@@ -323,10 +276,6 @@ export function observations(state: State, expected: Expected): Answer {
       "head-lag",
       expected.headChains.filter((name) => state.head.chains[name]?.fault),
     ),
-    part(
-      "event-gap",
-      expected.gapChains.filter((name) => state.gaps[name]?.fault),
-    ),
     ...endpointFaults(state, expected),
     quotaFaults(state),
   ].filter(Boolean);
@@ -348,24 +297,6 @@ function headProblem(state: State, expected: Expected, now: number) {
     fresh(head.readFailedAt, now, HEAD_MAX_AGE_MS)
     ? "head-lag=read-failing"
     : "head-lag=no-report";
-}
-
-function gapProblem(state: State, expected: Expected, now: number) {
-  const stale = expected.gapChains.filter(
-    (name) => !fresh(state.gaps[name]?.at, now, GAP_MAX_AGE_MS),
-  );
-  if (stale.length === 0) return "";
-  const failing = stale.filter((name) => {
-    const failedAt = state.gaps[name]?.failedAt;
-    return fresh(failedAt, now, GAP_MAX_AGE_MS);
-  });
-  const silent = stale.filter((name) => !failing.includes(name));
-  return [
-    failing.length ? `event-gap=check-failing:${failing.join(",")}` : "",
-    silent.length ? `event-gap=no-report:${silent.join(",")}` : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
 }
 
 /**
@@ -406,7 +337,6 @@ function quotaProblem(state: State, now: number) {
 export function monitor(state: State, expected: Expected, now: number): Answer {
   const problems = [
     headProblem(state, expected, now),
-    gapProblem(state, expected, now),
     endpointProblem(state, expected, now),
     quotaProblem(state, now),
   ].filter(Boolean);
@@ -460,12 +390,6 @@ export function summary(state: State, expected: Expected, now: number) {
         lagging: state.head.chains[name]?.fault ?? null,
       })),
     },
-    eventGaps: expected.gapChains.map((name) => ({
-      name,
-      at: iso(state.gaps[name]?.at),
-      gap: state.gaps[name]?.fault ?? null,
-      failedAt: iso(state.gaps[name]?.failedAt),
-    })),
     publicEndpoints: endpointSummary(state, expected),
     coingeckoQuota: quota
       ? {

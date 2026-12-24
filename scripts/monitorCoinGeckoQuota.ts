@@ -18,8 +18,8 @@
  * delivered, so a failed POST (or a dry run without a webhook) re-raises the
  * same finding next run.
  *
- * Alerts are POSTed signed with Paperclip's routine webhook scheme, exactly as
- * `monitorEventGaps.ts` does. `--test-alert` adds a synthetic finding to prove
+ * Alerts use Paperclip's routine webhook signature.
+ * `--test-alert` adds a synthetic finding to prove
  * delivery end to end. QUOTA_MONITOR_LOG_FILE replays a saved log capture
  * instead of calling doctl.
  */
