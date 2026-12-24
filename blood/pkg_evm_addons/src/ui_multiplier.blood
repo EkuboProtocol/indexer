@@ -59,7 +59,6 @@ pub struct StoredMultiplierRow {
 pub struct ClassifiedMultiplierReadings {
     pub present: Vec<StoredMultiplierRow>
     pub removed: Vec<str>
-    pub unreadable: u64
 }
 
 pub fn load_ui_multiplier_refresher_config(
@@ -272,7 +271,6 @@ pub fn classify_multiplier_readings(
 ) -> ClassifiedMultiplierReadings {
     let present: Vec<StoredMultiplierRow> = []
     let removed: Vec<str> = []
-    let unreadable: u64 = 0u64
     let count = std.num.min<u64>(tokens.len(), readings.len())
     for i in 0u64..count {
         let tok = tokens[i]
@@ -296,14 +294,12 @@ pub fn classify_multiplier_readings(
             }
             .Unreadable => {
                 absent_probed_at.insert(key, now_ms)
-                unreadable += 1u64
             }
         }
     }
     ClassifiedMultiplierReadings {
         present: move present,
         removed: move removed,
-        unreadable,
     }
 }
 

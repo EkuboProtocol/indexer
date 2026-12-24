@@ -1,5 +1,5 @@
 /// Comprehensive unit & fixture tests for `pkg_starknet`.
-/// Launchy vectors come from `tests/fixtures/launchy/{mainnet,other-markets}.json`.
+/// Launchy vectors were copied from mainnet receipts of the named transactions and blocks.
 namespace pkg_starknet
 
 priv fn u(hex_s: str) -> uint.U256 {
@@ -580,7 +580,7 @@ test "snKeccak Launchy selectors match deployed Starknet mainnet hashes" {
     assert(filters[0u64].keys[0u64] == sels.payout)
 }
 
-test "Launchy mainnet block 19173103, claim 19173914, and other-markets 19188831 decode identically" {
+test "Launchy mainnet block 19173103, claim 19173914, and block 19188831 decode identically" {
     let sels = launchy_selectors()
     let tx_hash_1 = u("0x4bb92bbe884fe1284f7137491eefa6685bc01da6584ca73a0eb753a406072bc")
 
@@ -784,7 +784,7 @@ test "Launchy mainnet block 19173103, claim 19173914, and other-markets 19188831
     let p_expected = uint.U256.ONE.shl(128u64).wrapping_add(uint.U256.ONE)
     assert(launchy_field_get(p_rec, "amount") == .Some(std.text.show(p_expected)))
 
-    // other-markets 19188831 (token_is_token1 = false)
+    // Block 19188831 (token_is_token1 = false)
     let o_init = pkg_types.StreamStarknetEvent {
         address: LAUNCHY_CORE,
         keys: [SEL_POOL_INITIALIZED],

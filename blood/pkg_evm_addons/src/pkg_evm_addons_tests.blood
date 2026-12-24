@@ -961,7 +961,6 @@ test "ui multiplier decode reading selection and classify" {
     assert cls.present.len() == 1u64
     assert cls.removed.len() == 1u64
     assert cls.removed[0u64] == "20"
-    assert cls.unreadable == 1u64
     assert !c_absent.contains("10")
     assert c_absent.contains("20")
     assert c_absent.contains("30")

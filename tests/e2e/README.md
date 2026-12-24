@@ -24,11 +24,14 @@ Needs Bun, Docker and `openssl`. A full run takes under half a minute.
 | `evm-events`, `starknet-events`         | Every event type and the rows, triggers and notifications it leads to. Starknet reads more than one page.              |
 | `evm-events-forked`                     | A fork that removes all of those events, then the original chain again                                                 |
 | `zero-seed-launch`                      | Launches, trades, fee claims and ownership transfers of a recorded local chain, on a fork and then without it          |
+| `evm-limit-orders-forked-catch-up`      | Limit orders placed before the cursor, read once and correctly after a fork                                            |
 | `evm-reorg`                             | An empty tip, then a two-block reorg                                                                                   |
 | `evm-reset`                             | Re-indexing after `reset_indexer_cursor`                                                                               |
 | `evm-failover`                          | An endpoint that fails partway through a range                                                                         |
 | `evm-crash`                             | A kill inside a block's transaction, then a restart on another fork                                                    |
 | `evm-finality-on-another-fork`          | A finalized block from a replica that is on another fork                                                               |
+| `starknet-events-forked`                | A fork that removes all Starknet events, then the original chain again                                                 |
+| `starknet-launchy-from-start`           | Launchy coverage that starts when the cursor passes the first Launchy block                                            |
 | `starknet-without-positions`            | An RPC version without event positions, which must index nothing                                                       |
 | `live-eth`, `live-arb`, `live-starknet` | Recorded mainnet ranges                                                                                                |
 | `price-sync`, `monitor`                 | All price sources, and the reports both workers send                                                                   |

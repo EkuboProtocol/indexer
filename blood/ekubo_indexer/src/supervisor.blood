@@ -54,16 +54,11 @@ pub struct NoBlocksWatchdog {
     pub last_ms: std.sync.Shared<std.sync.Mutex<i64>>
 }
 
-pub fn NoBlocksWatchdog.new(initial_ms: i64) -> NoBlocksWatchdog {
+/// The watchdog only starts counting at the first `touch`.
+pub fn NoBlocksWatchdog.new() -> NoBlocksWatchdog {
     NoBlocksWatchdog {
-        last_ms: std.sync.Shared.new_mutex<i64>(initial_ms),
+        last_ms: std.sync.Shared.new_mutex<i64>(0i64),
     }
-}
-
-/// Creates a watchdog that remains unarmed (`elapsed_ms == 0`) until `touch(now_ms)` is called
-/// after startup catch-up finishes.
-pub fn NoBlocksWatchdog.new_unarmed() -> NoBlocksWatchdog {
-    NoBlocksWatchdog.new(0i64)
 }
 
 pub fn NoBlocksWatchdog.release(move w: NoBlocksWatchdog) {
@@ -159,7 +154,7 @@ pub fn run_no_blocks_watchdog_loop(
     }
 }
 
-pub fn runner_worker_tag(env: pkg_types.EnvMap, chain_id: i64) -> str {
+pub fn worker_log_tag(env: pkg_types.EnvMap, chain_id: i64) -> str {
     if env.get_non_empty("INDEXER_WORKER_NAME") is .Some(w) {
         return w
     }

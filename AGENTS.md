@@ -4,7 +4,7 @@
 
 The indexer is written in Blood (`v0.0.19`). The workspace under `blood/` holds:
 
-- `ekubo_indexer`: the commands, the chain supervisor, and the EVM and Starknet runners
+- `ekubo_indexer`: the commands, the chain supervisor, and the worker that indexes one EVM or Starknet chain
 - `pkg_db_stream`: the block stream, rollback guards and database writes
 - `pkg_evm_core`, `pkg_evm_addons` and `pkg_starknet`: RPC reads, event filters and decoders
 - `pkg_price_monitor`: token prices, head freshness and CoinGecko quota reports

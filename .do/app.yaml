@@ -27,9 +27,9 @@ workers:
   # Critical protocol invariants preserved:
   # - Starknet JSON-RPC v0.10 floor: EMITTED_EVENT must carry transaction_index
   #   and event_index; a v0.9 downgrade fails closed rather than defaulting to 0.
-  # - Sticky single-endpoint EVM polling: never round-robins within a poll;
-  #   configured secondary endpoints on ink-mainnet and elysium-mainnet use
-  #   StickyRpc stateful failover only.
+  # - One RPC endpoint at a time: a worker never mixes providers within a poll.
+  #   The second endpoints of ink-mainnet and elysium-mainnet are only used
+  #   when the first one fails or its head is stale (`ChainRpc`).
   - name: indexer
     image: &indexer-image
       registry_type: GHCR

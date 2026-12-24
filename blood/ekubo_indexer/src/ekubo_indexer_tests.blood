@@ -112,7 +112,7 @@ test "build_chain_worker_env preserves .env cascade precedence and preflight rej
         assert(bad_extra_res is .Err(_))
 
         // Unarmed NoBlocksWatchdog stays at elapsed_ms == 0 during startup catch-up until touched!
-        let wd = NoBlocksWatchdog.new_unarmed()
+        let wd = NoBlocksWatchdog.new()
         assert(wd.elapsed_ms(999_999i64) == 0i64)
         wd.touch(1_000i64)
         assert(wd.elapsed_ms(1_500i64) == 500i64)

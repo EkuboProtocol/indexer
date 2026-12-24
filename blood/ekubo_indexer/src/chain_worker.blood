@@ -108,9 +108,9 @@ pub fn run_chain_worker(
     cancel: std.tasks.CancelToken,
 ) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let cfg = load_worker_config(host_env, base_dir, network_type)?
-    let wtag = runner_worker_tag(cfg.env, cfg.chain_id)
+    let wtag = worker_log_tag(cfg.env, cfg.chain_id)
     let conn = pkg_types.connect_postgres_for_env(cfg.pg_url, cfg.env, "indexer-${cfg.chain_id}")?
-    let watchdog = NoBlocksWatchdog.new_unarmed()
+    let watchdog = NoBlocksWatchdog.new()
     defer watchdog.release()
     let result: Result<(), pkg_types.IndexerError> = .Ok(())
     let locked = try { acquire_chain_lock(mut conn, cfg.chain_id, wtag, cancel)? } catch {

@@ -163,9 +163,9 @@ still write a durable cursor and head, without inserting empty `blocks` rows.
 
 ### RPC endpoint consistency contract
 
-Starknet accepts exactly one HTTP(S) endpoint in `STARKNET_RPC_URL`. EVM accepts
-an ordered, comma-separated list in `EVM_RPC_URL`, primary first; one URL is the
-common case and behaves exactly as a list of one. **Each entry must satisfy the
+`EVM_RPC_URL` and `STARKNET_RPC_URL` take an ordered, comma-separated list of
+HTTP(S) endpoints, primary first; one URL is the common case and behaves exactly
+as a list of one. **Each entry must satisfy the
 contract below on its own**: the list is read one endpoint at a time, never
 spread across a read. Failed requests retry against the same endpoint. A read that still fails emits nothing: the stream
 logs `provider read failed; backing off`, waits (doubling from the poll interval
@@ -180,7 +180,7 @@ restarts per chain, each re-requesting the refused range (EKU-502). Startup
 reads (the chain ID and the stored cursor) are retried the same way, so a total
 outage does not become a restart loop either.
 
-With more than one EVM endpoint, `blood/pkg_evm_core/src/sticky_rpc.blood` sends every request to
+With more than one endpoint, `blood/ekubo_indexer/src/chain_rpc.blood` sends every request to
 the current one, and changes it only at the top of a stream loop turn, before
 the plan. Plan, range read, stored-history recovery and the finality check
 therefore always share one endpoint. Picking an endpoint per request could fence one provider's logs with another's head (the A -> B -> A case
@@ -271,8 +271,8 @@ rolls back to that block and reads forward. Without a verified checkpoint it reb
 from the configured initial indexing boundary (block zero if none is supplied),
 rather than guessing a rewind depth. An unavailable checkpoint stops recovery.
 
-Startup makes the same check on the persisted cursor. A cursor stored without a hash
-is replaced by verified stored history. Rollback clears orphaned head/gas metadata
+Startup makes the same check on the persisted cursor, after deleting any stored block
+above it. A cursor stored without a hash is replaced by verified stored history. Rollback clears orphaned head/gas metadata
 and any finalized cursor above the rollback height.
 
 Because a range is read once, an answer that is silently short is not repaired
@@ -372,6 +372,19 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 Older entries name TypeScript files and `scripts/*.ts` that no longer exist. Commit
 `008e662` is the last one on `main` that has them.
+
+### 2026-12-24 One indexing loop for EVM and Starknet (00156 and 00157)
+
+- 00156 makes `governor_canceled` rows follow their block on a rollback, like every
+  other event table. It first deletes rows whose block is gone.
+- 00157 drops `starknet_launchy_capture` and `starknet_launchy_capture_blocks`, the empty
+  tables of the Starknet Launchy hand-over. Coverage now starts by itself when a chain is
+  indexed from below block 15,224,896, and existing coverage keeps advancing.
+  `LAUNCHY_STARTUP_PLAN` and `LAUNCHY_STARTUP_SHA256` are ignored if set.
+- `STARKNET_RPC_URL` accepts a comma-separated list with failover, like `EVM_RPC_URL`.
+
+No operator action is needed to deploy. The previous image runs on the new schema as long
+as Launchy coverage is ready, which it is in production.
 
 ### 2026-12-24 Each block range is read once, and the TypeScript indexer is removed (no schema change)
 
@@ -522,7 +535,8 @@ release gate, prevent new executions of `prune_erc20_tokens_usd_prices` and
 wait for any old function invocation to finish; restore the existing hourly
 schedule once the new function is committed. The price writer can stay up.
 
-Run `scripts/backfillDailyTokenPriceCloses.sql` with psql on the primary in a
+Run `scripts/backfillDailyTokenPriceCloses.sql` (last in commit `f3a1a36`; it has
+run in production) with psql on the primary in a
 single session, **without** psql's single-transaction option. Run one copy.
 The snapshot scan does not lock out pruning; each UTC day merges in its own
 transaction, using a 1 s lock wait and a 2 s statement budget. A timeout stops
