@@ -17,7 +17,7 @@ It is not a dependency of the trading release.
    have equivalent DDL authority). Verify that its search path resolves the
    intended schema and the extension's `gin_trgm_ops` operator class.
 2. Check the event ledger's size, long-lived write transactions, indexer lag and
-   the acceptable writer stall on a representative clone. `bun run migrate`
+   the acceptable writer stall on a representative clone. `ekubo-indexer migrate`
    uses a transaction. The plain `CREATE INDEX` takes a `ShareLock` through
    commit: reads can continue, but writes to the ledger can queue even while
    the migration waits for an older writer. The 5-second `lock_timeout` bounds

@@ -1,5 +1,4 @@
-/// Pure state machine and snapshot/recovery helpers for `src/_shared/blockStream.ts`,
-/// `src/_shared/blockSnapshot.ts`, and `src/_shared/cursorRecovery.ts`.
+/// Pure state machine and snapshot/recovery helpers of the block stream.
 namespace pkg_db_stream
 
 pub const MAX_STALE_SNAPSHOTS: u64 = 30u64
@@ -133,7 +132,7 @@ priv fn saturating_pow2_mul(base: i64, exp: i64, ceiling: i64) -> i64 {
     if acc > ceiling { ceiling } else { acc }
 }
 
-/// Exact parity with `pollIntervalFor` (capped exponential backoff).
+/// The poll interval, with capped exponential backoff on quiet chains.
 pub fn poll_interval_for(state: BlockStreamState, opts: BlockStreamOptions) -> i64 {
     let floor = opts.poll_interval_ms
     let over = state.quiet_polls - opts.quiet_polls_before_backoff
@@ -215,7 +214,7 @@ pub fn heartbeat_if_due(mut state: BlockStreamState, opts: BlockStreamOptions, n
     true
 }
 
-/// Exact parity with `backOffAfterReadFailure`.
+/// Records a failed read and returns how long to wait before the next one.
 pub fn backoff_after_read_failure(
     mut state: BlockStreamState,
     opts: BlockStreamOptions,
@@ -292,7 +291,7 @@ pub fn tail_empty_head(
 }
 
 // ---------------------------------------------------------------------------
-// Snapshot & recovery pure helpers (`blockSnapshot.ts`, `cursorRecovery.ts`)
+// Snapshot & recovery pure helpers
 // ---------------------------------------------------------------------------
 
 pub fn require_valid_header(

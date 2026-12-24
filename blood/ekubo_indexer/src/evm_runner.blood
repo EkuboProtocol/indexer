@@ -1,6 +1,5 @@
 /// Complete EVM indexer assembly, extension dispatch (`ZeroSeedLaunch`, `MEVCapture v2.1`,
 /// `LimitOrders` + startup catch-up, `UI Multipliers`), and `BlockStream` + `Runtime` loop.
-/// 100% behavioral parity with `src/evm.ts`, `src/runtime.ts`, and `src/_shared/blockStream.ts`.
 namespace ekubo_indexer
 
 pub const SLOT_ZSL: str = "zsl"
@@ -81,7 +80,6 @@ priv fn filter_desc_to_external_proc(
     }
 }
 
-/// Exact parity with `src/evm.ts::createEvmIndexing()`.
 pub fn build_evm_indexing(
     env: pkg_types.EnvMap,
     chain_id_opt: Option<i64>,
@@ -351,7 +349,6 @@ priv fn block_has_log_from(block: pkg_types.StreamEvmBlock, a: abi.Address20, b:
     false
 }
 
-/// Exact parity with `src/evm/mevCaptureV21.ts::recordMevCaptureV21BlockState`.
 pub fn record_mev_capture_v21_block_state(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -430,7 +427,7 @@ pub fn record_mev_capture_v21_block_state(
     }
 }
 
-/// Runs `catchUpLimitOrdersOnStartup` (`src/evm/limitOrdersCatchUp.ts`).
+/// Backfills limit order events from their deployment up to the cursor.
 pub fn run_evm_limit_orders_startup_catch_up(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -670,7 +667,7 @@ priv fn evm_common_stored_cursor(
     pkg_types.IndexerCursor { order_key: 0i64, unique_key: .None }
 }
 
-/// Runs a complete EVM chain indexer worker (`src/evm.ts` + `src/runtime.ts`), releasing its
+/// Runs a complete EVM chain indexer worker, releasing its
 /// DB advisory lock and closing `pg.Conn` cleanly on every exit or cancellation path.
 pub fn run_evm_indexer(
     env_in: pkg_types.EnvMap,

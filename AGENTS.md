@@ -2,25 +2,36 @@
 
 ## Project Structure & Module Organization
 
-The production native Blood (`v0.0.19`) workspace lives under `blood/` (`ekubo_indexer`, `pkg_types`, `pkg_db_stream`, `pkg_evm_core`, `pkg_evm_addons`, `pkg_starknet`, `pkg_price_monitor`, `abi`, and `pg`), building a single PGO-optimized binary (`ekubo-indexer`) deployed across three DigitalOcean App Platform containers in `.do/app.yaml`: `indexer` (`ekubo-indexer supervisor`, spawning an isolated child OS process per chain with in-process restart durability), `indexer-monitor` (`ekubo-indexer monitor`, read-only DB role), and `token-price-sync` (`ekubo-indexer price-sync`), plus the `run-migrations` `PRE_DEPLOY` job (`ekubo-indexer migrate`).
+The indexer is written in Blood (`v0.0.19`). The workspace under `blood/` holds:
 
-TypeScript reference entrypoints `src/evm.ts` and `src/starknet.ts` orchestrate network-specific processors from `src/evm` and `src/starknet`, with shared utilities in `src/_shared` and runtime logic in `src/runtime.ts`, retained alongside `parity-harness/` as the side-by-side differential oracle and for operator tooling under `scripts/`. The independently scheduled TS token-price baseline lives in `src/price-sync`. Configuration bootstraps in `src/config.ts` (mirrored by `blood/pkg_types/src/env_config.blood`), which layers `.env` files per network. SQL migrations under `migrations/` execute sequentially and must remain byte-identical once applied. Tests live in `blood/*/src/*_tests.blood`, next to focused TS modules, or in `tests/migrations/*.test.ts`. The off-host Cloudflare monitor Worker lives in `infra/indexer-monitor/`, and automated Postgres dumps are handled via `.github/workflows/pg-dump.yaml`.
+- `ekubo_indexer`: the commands, the chain supervisor, and the EVM and Starknet runners
+- `pkg_db_stream`: the block stream, rollback guards and database writes
+- `pkg_evm_core`, `pkg_evm_addons` and `pkg_starknet`: RPC reads, event filters and decoders
+- `pkg_price_monitor`: token prices, head freshness and CoinGecko quota reports
+- `pkg_types`: configuration, shared types and PostgreSQL helpers
+- `abi` and `pg`: ABI coding, big integers and the PostgreSQL client
+
+It builds one binary, `ekubo-indexer`. `.do/app.yaml` runs it as three workers: `indexer` (`supervisor`, one child process per chain), `indexer-monitor` (`monitor`, with a read-only database role) and `token-price-sync` (`price-sync`), plus the `run-migrations` `PRE_DEPLOY` job (`migrate`).
+
+SQL migrations under `migrations/` execute in order and must remain byte-identical once applied. The off-host Cloudflare monitor Worker lives in `infra/indexer-monitor/`, and `.github/workflows/pg-dump.yaml` dumps PostgreSQL every night.
+
+TypeScript remains only where Blood does not run: that Worker, the tests in `tests/`, and the lint wrapper in `scripts/lint.ts`. Do not add indexer logic or operator tools in TypeScript.
 
 ## Build, Test, and Development Commands
 
-- `bun run eth:mainnet` (or any other `<chain>:mainnet` script): run the EVM indexer for the selected network; ensure database and RPC env vars are present.
-- `bun run starknet:mainnet`: start the Starknet indexer with the same environment requirements.
-- `bun run migrate` (or `bun scripts/migrate.ts`): apply `migrations/` against the configured Postgres instance locally; the production Docker image runs `ekubo-indexer migrate`.
-- `bun run sync-token-prices`: start the long-running price-sync process.
-- `bun test`: run the Bun test suite (backed by in-memory PGlite) to validate migrations and helpers.
+Install Blood as `.github/workflows/test.yaml` does, and run its commands from `blood/`.
 
-## Coding Style & Naming Conventions
-
-Use TypeScript with ESM syntax and two-space indentation. Prefer named exports and colocate modules with their network-specific logic. Functions and variables follow `camelCase`; types and interfaces use `PascalCase`. Surface shared helpers through `src/_shared`, and expose configuration via typed accessors in `env.d.ts` rather than direct `process.env` reads inside feature code. Keep logger usage structured and consistent.
+- `blood check --all-errors`: typecheck.
+- `blood test --release --all-reaching`: unit tests, in `blood/*/src/*_tests.blood`.
+- `blood build --release ekubo_indexer.main -o bin/ekubo-indexer`: build the binary.
+- `bun tests/e2e/run.ts blood/bin/ekubo-indexer`: run that binary against recorded chains and PostgreSQL 18. Needs Docker. See `tests/e2e/README.md`.
+- `bun run test`: migration and monitor Worker tests, on in-memory PGlite.
+- `blood/bin/ekubo-indexer evm` (or `starknet`), from the repository root: run one chain. Set `NETWORK`, `PG_CONNECTION_STRING` and the RPC URL.
+- `blood/bin/ekubo-indexer migrate`: apply `migrations/` to `PG_CONNECTION_STRING`.
 
 ## Testing Guidelines
 
-Bun's built-in test runner drives the suite; add new cases under `tests/migrations` (or peers) using the `*.test.ts` suffix. Stand up temporary databases through `tests/helpers/db.ts`, seed the minimal fixtures, and assert deterministic SQL results. Run `bun test` before opening a PR, and include regression coverage when extending migrations or processors.
+Decoder, stream and configuration logic is tested in Blood. Anything that depends on what reaches the database belongs in a scenario under `tests/e2e/`. SQL functions, triggers and views are tested in `tests/migrations/*.test.ts`: create a database through `tests/helpers/db.ts`, seed the minimum, and assert deterministic results. Cover every change to a migration, processor or the stream.
 
 ## Commit & Pull Request Guidelines
 
@@ -28,7 +39,7 @@ Commits follow short, action-oriented summaries (see `git log`, e.g. `increase n
 
 ## Environment & Deployment Tips
 
-`src/config.ts` loads cascading `.env` files: `.env`, `.env.<networkType>`, `.env.<networkType>.<network>`, plus optional `.local` overrides. Keep secrets in untracked `.local` files. Production deployments rely on the Docker image described in `Dockerfile`/`README.md`, the DigitalOcean App spec in `.do/app.yaml`, and nightly Postgres dumps from `.github/workflows/pg-dump.yaml` for rapid restores. To load one into a local database non-interactively, follow "Restoring a dump from the command line" in the README; it covers finding the newest artifact with `gh`, the restore flags, and why `pg_restore`'s exit code cannot be used to judge success. Token metadata is owned and synchronized by the `EkuboProtocol/default-tokens` repository. Align local env vars with the DO spec, and prefer `bun` commands for any long-running workers or one-off scripts.
+The binary loads cascading `.env` files (`blood/pkg_types/src/env_config.blood`): `.env`, `.env.<networkType>`, `.env.<networkType>.<network>`, plus optional `.local` overrides. Keep secrets in untracked `.local` files. Production deployments rely on the Docker image described in `Dockerfile`/`README.md`, the DigitalOcean App spec in `.do/app.yaml`, and nightly Postgres dumps from `.github/workflows/pg-dump.yaml` for rapid restores. To load one into a local database non-interactively, follow "Restoring a dump from the command line" in the README; it covers finding the newest artifact with `gh`, the restore flags, and why `pg_restore`'s exit code cannot be used to judge success. Token metadata is owned and synchronized by the `EkuboProtocol/default-tokens` repository.
 
 ## Breaking Change Documentation
 
@@ -38,15 +49,16 @@ Any deployment that requires manual intervention or alters the database schema m
 
 - Run `bun run format:check` (`bun run format` fixes it), `bun run lint`,
   `bun run typecheck` and `bun run test` before considering a change done. CI
-  runs them on every push, with the unit tests split across four parallel jobs.
+  runs them on every push, with the unit tests split across four parallel jobs,
+  next to the Blood typecheck, tests, build and end-to-end run.
   Bun strips types without checking them, so the typecheck is the only thing
   that catches a type error.
 - Formatting is oxfmt (`.oxfmtrc.json`). `migrations/` is not formatted: applied
   migrations must stay byte-identical.
-- `tsconfig.json` is a solution file: `tsconfig.app.json` covers `src/`,
-  `scripts/` and `tests/`, and `tsconfig.lint.json` covers `scripts/lint.ts`. The
-  typecheck (TypeScript 7, `tsc -b`) and the type-aware lint rules use these
-  projects, so a new directory of TypeScript needs to be in one.
+- `tsconfig.json` is a solution file: `tsconfig.app.json` covers `tests/` and
+  `tsconfig.lint.json` covers `scripts/lint.ts`. The typecheck (TypeScript 7,
+  `tsc -b`) and the type-aware lint rules use these projects. The monitor Worker
+  has its own `tsconfig.json`.
 
 ## Complexity and lint policy
 
@@ -58,10 +70,4 @@ Any deployment that requires manual intervention or alters the database schema m
   recorded in `lint-suppressions.json` as file → rule → count. A new violation
   fails, and so does a recorded count higher than the file needs: after fixing
   one, run `bun run lint:prune` and commit the file. Never raise a count.
-- One exemption exists: the stream loop in `src/runtime.ts`. Three of its switch arms
-  reassign `currentCursor` and the retry loop reads it again after a failure, so
-  splitting the arms out means threading that reassignment back through every return
-  path — and there is no test coverage over that loop to catch a mistake. Getting the
-  cursor wrong means reprocessing blocks or silently skipping them. Extract the arms
-  when the loop is being reworked for other reasons, behind tests.
 - Any new disable needs a reason on the same line. Otherwise, split the function.

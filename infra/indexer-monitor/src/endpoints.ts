@@ -40,7 +40,7 @@ function readJson(body: string): Record<string, unknown> | null {
 /**
  * The reported block time in seconds: the API's `timestamp` is an ISO date, the
  * quoter's `latest_block_timestamp` is unix seconds. Null when the body does not
- * carry a usable one. Same rule as `scripts/publicEndpointRules.ts`.
+ * carry a usable one.
  */
 export function blockTimeOf(service: Service, body: string): number | null {
   const json = readJson(body);

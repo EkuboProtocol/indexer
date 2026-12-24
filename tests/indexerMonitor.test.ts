@@ -22,13 +22,10 @@ import {
   type State,
   type Sweep,
 } from "../infra/indexer-monitor/src/status";
-import { reportBody } from "../src/price-sync/quotaReport";
-import { blockTimeOf as workstationBlockTimeOf } from "../scripts/publicEndpointRules";
-import { evaluate, parseChains, type CursorRow } from "../scripts/headLagRules";
-import {
-  delayUntilNext,
-  headLagReport,
-} from "../scripts/productionMonitorRules";
+
+/** `HEAD_LAG_CHAINS` of the production monitor: `id=name` pairs. */
+const headLagChains = (value = "") =>
+  value.split(",").map((entry) => entry.trim().split("="));
 
 const expected: Expected = {
   headChains: ["eth", "base"],
@@ -129,15 +126,12 @@ describe("receiver", () => {
     const monitorWorker = spec.workers.find(
       (w) => w.name === "indexer-monitor",
     );
-    const headLagChains = monitorWorker?.envs?.find(
-      (e) => e.key === "HEAD_LAG_CHAINS",
-    )?.value;
-    const configured = [...parseChains(headLagChains ?? "").values()];
-    expect(configured.map((c) => c.name).sort()).toEqual(
-      [...EXPECTED.headChains].sort(),
+    const configured = headLagChains(
+      monitorWorker?.envs?.find((e) => e.key === "HEAD_LAG_CHAINS")?.value,
     );
-    expect(configured.every((c) => c.thresholdSeconds === undefined)).toBe(
-      true,
+    // A chain with its own threshold would be `name:seconds` here.
+    expect(configured.map(([, name]) => name).sort()).toEqual(
+      [...EXPECTED.headChains].sort(),
     );
     expect(spec.workers.map((w) => w.name)).toEqual([
       "indexer",
@@ -165,77 +159,6 @@ describe("receiver", () => {
       false,
     );
     expect(sameDigest(new Uint8Array([1]), new Uint8Array([1, 2]))).toBe(false);
-  });
-});
-
-describe("production monitor reports", () => {
-  const config = {
-    chains: parseChains("1=eth,8453=base"),
-    defaultThresholdSeconds: 300,
-    sustainChecks: 2,
-    realertMs: Infinity,
-  };
-  const rows = (baseLag: number): CursorRow[] => [
-    {
-      chainId: "1",
-      headBlockNumber: "1",
-      lagSeconds: 12,
-      updatedSecondsAgo: 1,
-    },
-    {
-      chainId: "8453",
-      headBlockNumber: "1",
-      lagSeconds: baseLag,
-      updatedSecondsAgo: 1,
-    },
-  ];
-
-  it("reports lag only after two consecutive observations over 300 s", () => {
-    let state = {};
-    const reports = [400, 400, 400, 20].map((lag, i) => {
-      const result = evaluate(
-        rows(lag),
-        config,
-        state,
-        new Date(t0 + i * minute),
-      );
-      state = result.next;
-      return headLagReport(result.results, config.sustainChecks);
-    });
-    expect(reports.map((r) => (r.ok ? r.lagging : null))).toEqual([
-      [],
-      ["base"],
-      ["base"],
-      [],
-    ]);
-    // The receiver accepts what the monitor sends.
-    expect(parseReport(reports[1], t0)).not.toBeNull();
-  });
-
-  it("counts a configured chain with no cursor row as lagging", () => {
-    let state = {};
-    let report;
-    for (let i = 0; i < 2; i++) {
-      const result = evaluate(
-        rows(1).slice(0, 1),
-        config,
-        state,
-        new Date(t0 + i * minute),
-      );
-      state = result.next;
-      report = headLagReport(result.results, 2);
-    }
-    expect(report).toEqual({
-      kind: "head-lag",
-      ok: true,
-      chains: ["eth", "base"],
-      lagging: ["base"],
-    });
-  });
-
-  it("starts cycles on a fixed cadence without overlap", () => {
-    expect(delayUntilNext(0, 10_000, 60_000)).toBe(50_000);
-    expect(delayUntilNext(0, 70_000, 60_000)).toBe(0);
   });
 });
 
@@ -390,7 +313,7 @@ describe("public endpoint probe", () => {
     latest_block_timestamp: 1796938798,
   });
 
-  it("classifies responses as the workstation monitor did, but treats 52x as unknown", () => {
+  it("classifies responses, treating 52x as unknown", () => {
     expect(classify("api", 200, apiBody)).toEqual({
       outcome: "ok",
       blockTime: Date.parse("2026-12-10T21:39:47.000Z") / 1000,
@@ -410,11 +333,15 @@ describe("public endpoint probe", () => {
     expect(classify("api", 301, "")).toEqual({ outcome: "down", status: 301 });
     for (const status of [520, 522, 524, 527])
       expect(classify("api", status, "")).toEqual({ outcome: "unavailable" });
-    for (const body of [apiBody, quoterBody, "{}", "x"])
-      for (const service of ["api", "quoter"] as const)
-        expect(blockTimeOf(service, body)).toBe(
-          workstationBlockTimeOf(service, body),
-        );
+    for (const [body, api, quoter] of [
+      [apiBody, 1796938787, null],
+      [quoterBody, null, 1796938798],
+      ["{}", null, null],
+      ["x", null, null],
+    ] as const) {
+      expect(blockTimeOf("api", body)).toBe(api);
+      expect(blockTimeOf("quoter", body)).toBe(quoter);
+    }
   });
 
   it("requests both endpoints of every chain without following redirects", async () => {
@@ -454,10 +381,13 @@ describe("public endpoint probe", () => {
     ) as {
       workers: { name: string; envs?: { key: string; value?: string }[] }[];
     };
-    const headLagChains = spec.workers
-      .find((w) => w.name === "indexer-monitor")
-      ?.envs?.find((e) => e.key === "HEAD_LAG_CHAINS")?.value;
-    const ids = [...parseChains(headLagChains ?? "").keys()].sort();
+    const ids = headLagChains(
+      spec.workers
+        .find((w) => w.name === "indexer-monitor")
+        ?.envs?.find((e) => e.key === "HEAD_LAG_CHAINS")?.value,
+    )
+      .map(([id]) => id)
+      .sort();
     expect(EXPECTED.endpointChains.map((c) => c.chainId).sort()).toEqual(ids);
     expect(new Set(EXPECTED.endpointChains.map((c) => c.name)).size).toBe(15);
     expect(CANARY_EXPECTED.endpointChains).toEqual([]);
@@ -469,7 +399,8 @@ describe("CoinGecko quota reports", () => {
     flags: Partial<Record<"exhausted" | "low" | "pace", boolean>>,
   ) => {
     const verdict = { exhausted: false, low: false, pace: false, ...flags };
-    return reportBody(verdict);
+    const ok = !Object.values(verdict).includes(true);
+    return { kind: "coingecko-quota", ok, ...verdict };
   };
   const healthy = () => feed([[t0, headOk()]]);
 

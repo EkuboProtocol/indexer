@@ -65,6 +65,15 @@ export class Worker {
     return code;
   }
 
+  /** Its exit code, once it stops by itself. */
+  async finished(): Promise<number> {
+    try {
+      return await this.exited();
+    } finally {
+      await this.stop();
+    }
+  }
+
   /** Waits for a condition, failing with the output if the worker exits. */
   async until<T>(
     what: string,

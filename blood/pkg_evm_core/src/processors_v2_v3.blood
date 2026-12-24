@@ -1,5 +1,5 @@
 /// V2 and V3 Core/Standard EVM log processors, canonical Solidity event topic0 constants,
-/// filter registration preserving exact `logProcessorsV2.ts` / `logProcessorsV3.ts` order,
+/// filter registration in a fixed order,
 /// and `DaoOp` emission.
 namespace pkg_evm_core
 
@@ -187,7 +187,7 @@ pub fn log_stream_filters(processors: [EvmProcessor]) -> Vec<LogStreamFilter> {
     out
 }
 
-/// Helper: drops duplicate addresses keeping the first (`uniqueByAddress` in `logProcessorsV3.ts`).
+/// Helper: drops duplicate addresses keeping the first.
 pub fn unique_addresses(items: [abi.Address20]) -> Vec<abi.Address20> {
     let seen: Map<abi.Address20, bool> = Map.new<abi.Address20, bool>()
     let out: Vec<abi.Address20> = []
@@ -1050,7 +1050,7 @@ pub fn decode_and_handle(
 }
 
 // ---------------------------------------------------------------------------
-// V2 processor builder (`logProcessorsV2.ts`)
+// V2 processor builder
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -1098,7 +1098,7 @@ pub fn create_log_processors_v2(cfg: LogProcessorConfigV2) -> Vec<EvmProcessor> 
 }
 
 // ---------------------------------------------------------------------------
-// V3 processor builder (`logProcessorsV3.ts`)
+// V3 processor builder
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -1119,7 +1119,7 @@ pub struct LogProcessorConfigV3 {
     pub ve33_positions_address: Option<abi.Address20>
     pub zero_seed_launch_addresses: Vec<abi.Address20>
     pub positions_contracts: Vec<PositionsContractProtocolFeeConfig>
-    /// Extension hook slots appended in exact `logProcessorsV3.ts` order:
+    /// Extension hook slots appended in this order:
     /// 1) `zeroSeedLaunch`, 2) `mevCaptureV21`, 3) `limitOrders`.
     pub extra_zero_seed_launch_processors: Vec<EvmProcessor> = []
     pub extra_mev_capture_v21_processors: Vec<EvmProcessor> = []
@@ -1283,7 +1283,7 @@ pub fn create_log_processors_v3(cfg: LogProcessorConfigV3) -> Vec<EvmProcessor> 
         }
         out.push(make_topic0_proc(addr, topic0_of(SIG_ERC721_TRANSFER), .Erc721Transfer))
     }
-    // Extension hooks in exact `logProcessorsV3.ts` order
+    // Extension hooks, in slot order
     push_cloned_procs(mut out, cfg.extra_zero_seed_launch_processors)
     push_cloned_procs(mut out, cfg.extra_mev_capture_v21_processors)
     push_cloned_procs(mut out, cfg.extra_limit_orders_processors)

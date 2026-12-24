@@ -1,6 +1,5 @@
 /// Complete Starknet `v0.10` indexer assembly, all 29 ordinary event processors, Launchy
 /// coverage/capture/decoding, and `BlockStream` + `Runtime` loop.
-/// 100% behavioral parity with `src/starknet.ts`, `src/runtime.ts`, and `src/_shared/blockStream.ts`.
 namespace ekubo_indexer
 
 priv fn sn_validate_range_blocks(
@@ -76,7 +75,7 @@ priv fn sn_common_stored_cursor(
     pkg_types.IndexerCursor { order_key: 0i64, unique_key: .None }
 }
 
-/// Runs a complete Starknet `v0.10` chain indexer worker (`src/starknet.ts` + `src/runtime.ts`),
+/// Runs a complete Starknet `v0.10` chain indexer worker,
 /// releasing its DB advisory lock and closing `pg.Conn` cleanly on every exit path.
 pub fn run_starknet_indexer(
     env_in: pkg_types.EnvMap,
@@ -220,7 +219,7 @@ priv fn run_starknet_locked_loop(
         env,
     )
 
-    // Launchy startup preparation (`src/starknet.ts:96-163` + `src/starknet/launchyStartup.ts`)
+    // Launchy startup preparation
     let launchy_enabled = (chain_id == pkg_starknet.LAUNCHY_CHAIN)
         && (proc_cfg.core_address == pkg_starknet.LAUNCHY_CORE)
     let launchy_ready = false
@@ -693,7 +692,7 @@ priv fn run_starknet_locked_loop(
                                 pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[oi].clone())?
                             }
 
-                            // `captureBeforeDecode` (`src/starknet.ts:122-146`)
+                            // Capture before decoding.
                             if (capture_boundary is .Some(_)) && !next_launchy_ready {
                                 let ok_cap = if next_capture_healthy {
                                     pkg_db_stream.dao_capture_launchy_block(
@@ -803,7 +802,7 @@ priv fn run_starknet_locked_loop(
                         let next_launchy_ready = launchy_ready
                         let next_capture_healthy = capture_healthy
                         let tail_res: Result<pkg_types.IndexerCursor, pkg_types.IndexerError> = try {
-                            // `captureBeforeDecode` MUST run on empty tail blocks too (`src/starknet.ts:123,226`)
+                            // The capture must run on empty tail blocks too
                             // so `starknet_launchy_capture.through_block` never falls behind `indexer_cursor`!
                             if (capture_boundary is .Some(_)) && !next_launchy_ready {
                                 let empty_blk = pkg_types.StreamStarknetBlock {

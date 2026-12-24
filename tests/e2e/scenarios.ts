@@ -251,6 +251,23 @@ async function evmReorg(scene: Scene) {
   );
 }
 
+/** An operator re-indexes a stopped chain from below its finalized block. */
+async function evmReset(scene: Scene) {
+  const env = {
+    ...b.env,
+    EVM_RPC_URL: scene.evm("/b", () => afterReorg(104)),
+  };
+  const goal = { chainId: b.chainId, head: 104, finalized: 104 };
+  const first = await scene.index("evm", env, goal);
+  await scene.sql`SELECT reset_indexer_cursor(${String(b.chainId)}, 101)`;
+  const [{ rows }] = await scene.sql<{ rows: number }[]>`
+    SELECT count(*)::int AS rows FROM blocks WHERE block_number > 101`;
+  check(rows === 0, "The reset left blocks behind");
+  const second = await scene.index("evm", env, goal);
+  check(second.tables["public.swaps"] !== undefined, "Nothing was re-indexed");
+  return differences(first.tables, second.tables);
+}
+
 /** The first endpoint fails every read that includes block 201. */
 async function evmFailover(scene: Scene) {
   const view = evmView(c.chainId, c.blocks, 202, c.finalized);
@@ -317,7 +334,7 @@ async function starknetWithoutPositions(scene: Scene) {
     LOG_LEVEL: "warn",
     STARKNET_RPC_URL: scene.starknet("/d", view),
   });
-  const code = await worker.exited().finally(() => worker.stop());
+  const code = await worker.finished();
   const output = await worker.output;
   check(code !== 0, "The worker exited normally");
   check(/transaction_index|event_index|v0\.10/i.test(output), output);
@@ -663,7 +680,7 @@ async function databaseTls(scene: Scene) {
       PG_CONNECTION_STRING: url,
       PG_SSL_ROOT_CERT: ca,
     });
-    const code = await worker.exited().finally(() => worker.stop());
+    const code = await worker.finished();
     check(code !== 0, "It accepted a server that refuses every login");
     return worker.output;
   });
@@ -675,6 +692,7 @@ export const SCENARIOS: Record<string, (scene: Scene) => Promise<unknown>> = {
   "evm-events": evmEvents,
   "evm-events-forked": evmEventsForked,
   "zero-seed-launch": launches,
+  "evm-reset": evmReset,
   "evm-reorg": evmReorg,
   "evm-failover": evmFailover,
   "evm-crash": crash,

@@ -1,6 +1,5 @@
 /// CoinGecko quota gate, credit verdict projection, off-host quota reporter,
-/// and workstation log-rule parity mirroring `src/price-sync/{quotaReport.ts,fetchers/coingeckoQuota.ts}`
-/// and `scripts/coingeckoQuotaRules.ts`.
+/// and log-rule evaluator.
 namespace pkg_price_monitor
 
 pub const LOW_PCT: f64 = 5.0
@@ -171,7 +170,7 @@ pub fn is_monthly_quota_error(e: PriceSyncError) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// QuotaReporter (`src/price-sync/quotaReport.ts`)
+// QuotaReporter
 // ---------------------------------------------------------------------------
 
 pub struct QuotaReporter {
@@ -309,7 +308,7 @@ pub fn QuotaReporter.send_exhausted(
 }
 
 // ---------------------------------------------------------------------------
-// CoinGeckoQuotaGate (`src/price-sync/fetchers/coingeckoQuota.ts`)
+// CoinGeckoQuotaGate
 // ---------------------------------------------------------------------------
 
 pub struct QuotaGateState {
@@ -402,7 +401,7 @@ pub fn CoinGeckoQuotaGate.reopen(g: CoinGeckoQuotaGate, reason: str) needs { std
 }
 
 // ---------------------------------------------------------------------------
-// Log-rule evaluator parity (`scripts/coingeckoQuotaRules.ts`)
+// Log-rule evaluator
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)

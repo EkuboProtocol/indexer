@@ -240,7 +240,7 @@ impl std.Show for I256 {
     }
 }
 
-/// Sign-extends the low `bits` (`1..=256`) of `val` into `I256`, matching TypeScript `toSigned(val, bits)`.
+/// Sign-extends the low `bits` (`1..=256`) of `val` into `I256`.
 pub fn to_signed_i256(val: uint.U256, bits: u32) -> I256 {
     if bits == 0u32 {
         return I256.ZERO
@@ -287,7 +287,7 @@ pub const EVENT_ID_BLOCK_LIMIT: i64 = 4_294_967_296i64
 pub const EVENT_ID_INDEX_LIMIT: i64 = 65_536i64
 pub const EVENT_ID_BASE: i64 = -9_223_372_036_854_775_807i64
 
-/// Exact parity with PostgreSQL `compute_event_id(p_block_number int8, p_transaction_index int4, p_event_index int4)`
+/// Equals PostgreSQL `compute_event_id(p_block_number int8, p_transaction_index int4, p_event_index int4)`
 /// from `migrations/00001_chain_tables/index.sql` (note PostgreSQL `block_big * 2^32::int8` also requires `block_big < 2^31`).
 pub fn compute_event_id(block_number: i64, transaction_index: i32, event_index: i32) -> i64 fails { MathError } {
     let tx_big: i64 = transaction_index.to_i64()

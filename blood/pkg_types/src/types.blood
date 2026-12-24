@@ -1,5 +1,4 @@
-/// Canonical shared domain and DAO insert data types for the Ekubo Indexer Blood migration.
-/// Mirrors `src/types.ts`, `src/_shared/eventKey.ts`, `src/_shared/blockStream.ts`, and `src/_shared/dao.ts`.
+/// Canonical shared domain and DAO insert data types of the indexer.
 namespace pkg_types
 
 @derive(Copy, Eq, Show)
@@ -126,7 +125,7 @@ pub fn DiscoveredAddressSource.source_key(s: DiscoveredAddressSource) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// DAO Insert Data Types (1:1 parity with `src/_shared/dao.ts`)
+// DAO Insert Data Types
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)

@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   blood:
-    name: Blood typecheck, tests, and PostgreSQL 18 differential parity
+    name: Blood typecheck, tests and end-to-end run
     runs-on: ubuntu-latest
     env:
       BLOOD_VERSION: "0.0.19"
@@ -36,12 +36,8 @@ jobs:
           blood test --release --all-reaching
           mkdir -p bin
           blood build --release ekubo_indexer.main -o bin/ekubo-indexer
-      - name: Verify 16-network event filter parity (Bun TS vs Blood)
-        run: bun parity-harness/verifyFilterCompleteness.ts ./blood/bin/ekubo-indexer
-      - name: Verify PostgreSQL 18 differential & cutover parity (Scenarios A–I)
-        run: bun parity-harness/run.ts --blood-bin "$PWD/blood/bin/ekubo-indexer"
-      - name: Verify live mainnet replay parity (Ethereum, Arbitrum, Starknet)
-        run: bun parity-harness/verifyLiveChainParity.ts --blood-bin "$PWD/blood/bin/ekubo-indexer" --bench-runs 1
+      - name: End-to-end tests on PostgreSQL 18
+        run: bun tests/e2e/run.ts blood/bin/ekubo-indexer
 
   checks:
     name: Format, lint and types
@@ -78,22 +74,6 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
-    # The concurrent-persist test needs a real server; PGlite has a single
-    # connection. Postgres 18 matches production.
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      TEST_PG_CONNECTION_STRING: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -103,6 +83,6 @@ jobs:
       # argument as a path rather than a name filter.
       - name: Unit tests
         run: |
-          files=$(find ./src ./scripts ./tests -name '*.test.ts' | LC_ALL=C sort | awk -v n=4 -v i=${{ matrix.shard }} '(NR - 1) % n == i - 1')
+          files=$(find ./tests -name '*.test.ts' | LC_ALL=C sort | awk -v n=4 -v i=${{ matrix.shard }} '(NR - 1) % n == i - 1')
           test -n "$files"
           bun run test $files

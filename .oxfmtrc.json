@@ -5,8 +5,7 @@
   "sortPackageJson": false,
   "ignorePatterns": [
     "migrations/**",
-    "scripts/fixtures/**",
     "tests/fixtures/**",
-    "src/evm/abis/**"
+    "tests/e2e/**/*.json"
   ]
 }

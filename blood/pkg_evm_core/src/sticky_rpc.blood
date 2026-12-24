@@ -1,5 +1,4 @@
 /// Ordered list of EVM RPC endpoints read strictly one at a time (EKU-502).
-/// 1:1 parity with `src/evm/stickyRpc.ts`.
 namespace pkg_evm_core
 
 pub const DEFAULT_RPC_STALE_HEAD_MS: i64 = 120_000i64
@@ -166,7 +165,7 @@ priv fn sticky_probe(
     true
 }
 
-/// Exact parity with `StickyRpc.start()`.
+/// Verifies the chain ID of the first reachable endpoint and makes it current.
 /// Refuses immediately on mismatched `eth_chainId`; skips unreachable endpoints.
 pub fn StickyRpc.start(mut s: StickyRpc, now_ms: i64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let last_err: pkg_types.IndexerError = pkg_types.IndexerError.Rpc("no RPC endpoint answered")
@@ -187,7 +186,7 @@ pub fn StickyRpc.start(mut s: StickyRpc, now_ms: i64) needs { http.Client, std.s
     fail last_err
 }
 
-/// Exact parity with `StickyRpc.startWithin(budgetMs, minDelayMs, maxDelayMs)`.
+/// `start`, retried with backoff until `budget_ms` has passed.
 pub fn StickyRpc.start_within(
     mut s: StickyRpc,
     budget_ms: i64,
@@ -218,7 +217,7 @@ pub fn StickyRpc.start_within(
     }
 }
 
-/// Exact parity with `StickyRpc.beforeTick(signal)`.
+/// Decides, before a stream turn, whether to change the endpoint.
 /// Returns `true` when the active endpoint changed.
 pub fn StickyRpc.before_tick(
     mut s: StickyRpc,

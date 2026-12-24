@@ -1,9 +1,5 @@
 /// ZeroSeedLaunch pinned deployments, strict ABI event decoders, geometry/metadata
 /// validation, and filter descriptors.
-/// Exact port of:
-/// - `src/evm/zeroSeedLaunchConfig.ts`
-/// - `src/evm/zeroSeedLaunchProcessors.ts`
-/// - `src/evm/abis_zero_seed_launch.ts` (events)
 namespace pkg_evm_addons
 
 pub const ZERO_SEED_LAUNCH_SOURCE_COMMIT: str = "853b608ec26d4c80bdad6e394cb8ba686e1ae615"
@@ -168,7 +164,7 @@ priv fn check_zsl_pin(pin: ZeroSeedLaunchPin, env: ZeroSeedLaunchEnv) fails { pk
     }
 }
 
-/// Exact port of `resolveZeroSeedLaunchPin` returning any warning messages alongside the resolved pin.
+/// Resolves the pin of the configured extension, with any warnings.
 pub fn resolve_zero_seed_launch_pin(
     env: ZeroSeedLaunchEnv,
 ) -> ZeroSeedLaunchPinResult fails { pkg_types.IndexerError } {

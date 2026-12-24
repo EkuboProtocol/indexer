@@ -11,7 +11,6 @@ tests/fixtures/zero-seed-launch/*
 !tests/data
 tests/data/*
 !tests/data/mevcapture-v21
-parity-harness
 blood/.blood
 blood/bin
 *.local

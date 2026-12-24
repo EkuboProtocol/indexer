@@ -1,6 +1,5 @@
 /// Comprehensive unit & fixture tests for `pkg_starknet`.
-/// Ports vectors from `src/starknet/parse.test.ts`, `core.test.ts`, `eventProcessors.test.ts`,
-/// `eventStream.test.ts`, and `tests/fixtures/launchy/{mainnet,other-markets}.json`.
+/// Launchy vectors come from `tests/fixtures/launchy/{mainnet,other-markets}.json`.
 namespace pkg_starknet
 
 priv fn u(hex_s: str) -> uint.U256 {
@@ -43,7 +42,7 @@ priv fn test_event_key(event_index: i32, tx_index: i32) -> pkg_types.EventKey {
 }
 
 // ---------------------------------------------------------------------------
-// parse.test.ts & core.test.ts
+// Parsers and Core events
 // ---------------------------------------------------------------------------
 
 test "parsePoolKey from offset zero and nonzero" {
@@ -76,7 +75,7 @@ test "parseSavedBalanceEvent decodes key and amount" {
     assert(ev.amount == u("0xabc"))
 }
 
-test "parseUint8Array matches parse.test.ts vectors" {
+test "parseUint8Array matches known vectors" {
     let (b1, n1) = parse_uint8_array(u_vec(["0x68656c6c6f20776f726c64"]), 0u64)?
     assert(n1 == 1u64)
     assert(std.text.from_utf8(b1)? == "hello world")
@@ -90,7 +89,7 @@ test "parseUint8Array matches parse.test.ts vectors" {
     assert(std.text.from_utf8(b3)? == "hello world")
 }
 
-test "parseByteArray matches parse.test.ts multiline markdown vector" {
+test "parseByteArray matches a multiline markdown vector" {
     let (s1, n1) = parse_byte_array(u_vec(["0x0", "0x68656c6c6f", "0x5"]), 0u64)?
     assert(n1 == 3u64)
     assert(s1 == "hello")
@@ -152,7 +151,7 @@ test "parseBoolean rejects values other than 0 and 1" {
     assert(bad)
 }
 
-test "encodeCallPoints matches core.test.ts Launchy guard vector" {
+test "encodeCallPoints matches the Launchy guard vector" {
     let addr = "0x6d7662a861e570189e5d6967827c4c802842609996b7f2cdf236cb572c930a3"
     let (ev, nxt) = parse_extension_call_points_set(
         u_vec([addr.clone(), "0x1", "0x0", "0x0", "0x0", "0x1", "0x0", "0x0", "0x0"]),
@@ -204,7 +203,7 @@ test "computeKeyHash hashes 128-byte big-endian pool key with sha256" {
 }
 
 // ---------------------------------------------------------------------------
-// eventProcessors.test.ts (all 29 processors + v5 SavedBalance withholding)
+// Event processors (all 29 processors + v5 SavedBalance withholding)
 // ---------------------------------------------------------------------------
 
 test "buildOrdinaryFilters returns all 29 filters in exact order" {
@@ -353,7 +352,7 @@ test "ordinary processors cover PoolInitialized, TokenRegistryV3, TWAMM, Governo
 }
 
 // ---------------------------------------------------------------------------
-// eventStream.test.ts (filters, v0.10 floor, canonical hashes, RPC envelope, stubbed RPC)
+// Event stream (filters, v0.10 floor, canonical hashes, RPC envelope, stubbed RPC)
 // ---------------------------------------------------------------------------
 
 priv fn test_block_num() -> i64 { 14_555_766i64 }
@@ -379,7 +378,7 @@ priv fn emitted_sample(bn: Option<i64>, bh: Option<str>, tx_idx: Option<i64>, ev
     }
 }
 
-test "eventMatchesFilter and selectorPrefilter behave identically to TS" {
+test "event filters and the selector prefilter agree" {
     let cf = test_core_filter()
     assert(event_matches_filter(LAUNCHY_CORE, [SEL_SWAPPED], cf))
     assert(event_matches_filter(LAUNCHY_CORE, [SEL_SWAPPED, u("0x9")], cf))

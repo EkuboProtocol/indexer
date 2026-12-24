@@ -1,7 +1,7 @@
 namespace ekubo_indexer
 
 // ---------------------------------------------------------------------------
-// Canonical Filter JSON Dumper (`dump-filters evm|starknet`) for 15-chain parity check
+// Canonical Filter JSON Dumper (`dump-filters evm|starknet`) for review and tests
 // ---------------------------------------------------------------------------
 
 priv fn u256_hex32_lower(v: uint.U256) -> str {

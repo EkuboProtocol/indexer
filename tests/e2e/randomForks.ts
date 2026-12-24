@@ -9,6 +9,7 @@
  * docs/INDEXING-ENGINE-CORRECTNESS.md: a successful log read is complete, and a
  * view that was replaced during a read does not come back in the same read.
  */
+import type { Sql } from "postgres";
 import { numberToHex, type Hex } from "viem";
 import type { EvmBlock, RawLog, ReorgFixture } from "./fixtures";
 import { answerEvm, evmView, type AnswerRpc, type RpcServer } from "./rpc";
@@ -27,12 +28,12 @@ function randomFrom(seed: number) {
     chance: (p: number) => next() < p,
     between: (low: number, high: number) =>
       low + Math.floor(next() * (high - low + 1)),
-    hash: () =>
+    hash: (): Hex =>
       `0x${Array.from({ length: 8 }, () =>
         Math.floor(next() * 2 ** 32)
           .toString(16)
           .padStart(8, "0"),
-      ).join("")}` as Hex,
+      ).join("")}`,
   };
 }
 
@@ -130,6 +131,13 @@ function endpoint(
       START + blocks.length - 1,
       finalized,
     );
+  // Reading the head starts a turn. The view may change once within it, to a
+  // newer or an older one, so a replaced view never comes back.
+  const changeView = (turn: boolean) => {
+    if (!turn && (switched || !random.chance(0.1))) return;
+    current = source.view();
+    switched = !turn;
+  };
   return (request) => {
     const tag = request.params?.[0];
     const block = request.method === "eth_getBlockByNumber";
@@ -138,15 +146,7 @@ function endpoint(
     } else {
       if (random.chance(failures)) return new Response("down", { status: 503 });
       if (block && random.chance(failures)) return { result: null };
-      // Reading the head starts a turn. The view may change once within it, to
-      // a newer or an older one, so a replaced view never comes back.
-      if (block && tag === "latest") {
-        current = source.view();
-        switched = false;
-      } else if (!switched && random.chance(0.1)) {
-        current = source.view();
-        switched = true;
-      }
+      changeView(block && tag === "latest");
       // The finalized tag can come from a replica that is further along.
       if (tag === "finalized" && random.chance(0.4))
         return answerEvm(viewOf(source.chain), request);
@@ -161,6 +161,36 @@ export interface ForkRun {
   kills: number;
   blocks: number;
   requests: number;
+}
+
+/** Every block with events is stored once, with its own swaps, and no other. */
+async function compareBlocks(
+  sql: Sql,
+  blocks: EvmBlock[],
+  seed: number,
+): Promise<void> {
+  const stored = await sql<{ line: string }[]>`
+    SELECT b.block_number || ' ' || b.block_hash || ' ' || coalesce(string_agg(s.transaction_hash::text, ',' ORDER BY s.event_id), 'pool') AS line
+    FROM blocks b LEFT JOIN swaps s USING (chain_id, block_number)
+    GROUP BY b.block_number, b.block_hash ORDER BY b.block_number`;
+  const expected = blocks
+    .filter((block) => block.logs.length > 0)
+    .map((block) =>
+      [
+        block.number,
+        BigInt(block.hash),
+        block.number === START + 1
+          ? "pool"
+          : block.logs.map((log) => BigInt(log.transactionHash)).join(),
+      ].join(" "),
+    );
+  const actual = stored.map((row) => row.line);
+  const missing = expected.filter((line) => !actual.includes(line));
+  const extra = actual.filter((line) => !expected.includes(line));
+  if (missing.length || extra.length)
+    throw new Error(
+      `Seed ${seed}: ${missing.length} blocks missing, ${extra.length} wrong\n${[...missing.slice(0, 3), ...extra.slice(0, 3)].join("\n")}`,
+    );
 }
 
 export async function runRandomForks(
@@ -240,31 +270,16 @@ export async function runRandomForks(
     });
     await worker.stop();
 
-    const stored = await sql<{ line: string }[]>`
-      SELECT b.block_number || ' ' || b.block_hash || ' ' || coalesce(string_agg(s.transaction_hash::text, ',' ORDER BY s.event_id), 'pool') AS line
-      FROM blocks b LEFT JOIN swaps s USING (chain_id, block_number)
-      GROUP BY b.block_number, b.block_hash ORDER BY b.block_number`;
-    const expected = blocks
-      .filter((block) => block.logs.length > 0)
-      .map((block) =>
-        [
-          block.number,
-          BigInt(block.hash),
-          block.number === START + 1
-            ? "pool"
-            : block.logs.map((log) => BigInt(log.transactionHash)).join(),
-        ].join(" "),
-      );
-    const actual = stored.map((row) => row.line);
-    const missing = expected.filter((line) => !actual.includes(line));
-    const extra = actual.filter((line) => !expected.includes(line));
-    if (missing.length || extra.length)
-      throw new Error(
-        `Seed ${seed}: ${missing.length} blocks missing, ${extra.length} wrong\n${[...missing.slice(0, 3), ...extra.slice(0, 3)].join("\n")}`,
-      );
+    await compareBlocks(sql, blocks, seed);
     const [{ forks }] = await sql<{ forks: number }[]>`
       SELECT fork_counter::int AS forks FROM indexer_cursor`;
-    return { seed, forks, kills, blocks: expected.length, requests };
+    return {
+      seed,
+      forks,
+      kills,
+      blocks: blocks.filter((b) => b.logs.length > 0).length,
+      requests,
+    };
   } finally {
     await worker.stop();
     await sql.end({ timeout: 0 });

@@ -7,7 +7,7 @@ envs:
     scope: RUN_TIME
     value: PRODUCTION
   # Every Postgres client verifies the cluster's certificate and host name
-  # against this CA (pg_helpers.blood / src/_shared/pgTls.ts); production
+  # against this CA (pg_helpers.blood); production
   # workers refuse to start without it. It is the public CA of ekubo-db-nyc1,
   # from `doctl databases get-ca`, and must be replaced if the cluster is.
   - key: PG_SSL_ROOT_CERT

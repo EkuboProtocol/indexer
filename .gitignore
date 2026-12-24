@@ -4,4 +4,3 @@ dist/
 node_modules
 blood/.blood/
 blood/bin/
-parity-harness/.tmp/

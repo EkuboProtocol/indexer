@@ -1,6 +1,5 @@
-/// Unit tests for `pkg_db_stream` ported from `blockStream.test.ts`, `blockSnapshot.test.ts`,
-/// `blockStreamOutage.test.ts`, `rollbackGuard.test.ts`, `streamEndpoints.test.ts`,
-/// `advisoryLockPoll.test.ts`, migration runner parsing, and `drain_limit_order_levels`.
+/// Unit tests for the block stream, rollback guard, endpoint checks, lock polling,
+/// migration runner parsing, and `drain_limit_order_levels`.
 namespace pkg_db_stream
 
 priv fn u256_of(v: u64) -> uint.U256 {

@@ -1,8 +1,4 @@
 /// EVM V3 Limit Orders event decoder, processors, and startup catch-up.
-/// Exact port of:
-/// - `src/evm/limitOrdersEvent.ts`
-/// - `src/evm/limitOrdersProcessors.ts`
-/// - `src/evm/limitOrdersCatchUp.ts`
 namespace pkg_evm_addons
 
 pub const MIN_LIMIT_ORDER_LEVEL: i32 = -887228i32
@@ -101,7 +97,7 @@ pub struct LimitOrdersSyncEntry {
 }
 
 // ---------------------------------------------------------------------------
-// Log parsing (exact parity with `src/evm/limitOrdersEvent.ts`)
+// Log parsing
 // ---------------------------------------------------------------------------
 
 priv fn require_valid_level(level: i32, label: str) fails { pkg_types.IndexerError } {
@@ -379,7 +375,7 @@ pub fn decode_limit_orders_manager_transfer(
 }
 
 // ---------------------------------------------------------------------------
-// Encoders (parity with `src/evm/limitOrdersEvent.ts` test helpers)
+// Encoders
 // ---------------------------------------------------------------------------
 
 priv const MASK_UINT128: uint.U256 = uint.U256.from_limbs([
@@ -471,7 +467,7 @@ pub fn encode_limit_order_set_batch_log(
 }
 
 // ---------------------------------------------------------------------------
-// Processor validation & filter descriptors (`src/evm/limitOrdersProcessors.ts`)
+// Processor validation & filter descriptors
 // ---------------------------------------------------------------------------
 
 pub fn validate_limit_orders_config(cfg: LimitOrdersProcessorConfig) fails { pkg_types.IndexerError } {
@@ -529,7 +525,7 @@ pub fn process_limit_orders_log(
 }
 
 // ---------------------------------------------------------------------------
-// Deploy blocks & catch-up planning (`src/evm/limitOrdersCatchUp.ts`)
+// Deploy blocks & catch-up planning
 // ---------------------------------------------------------------------------
 
 pub fn limit_orders_deploy_block_for_chain(chain_id: i64) -> Option<i64> {
@@ -734,7 +730,7 @@ pub fn parse_block_by_number_json(
     })
 }
 
-/// Fetches a numbered block with `nullBlockRetry.ts` semantics: retries a `null` block response
+/// Fetches a numbered block and retries a `null` block response
 /// up to `max_retries` times with `retry_delay_ms` delay, and fails closed if still `null` so a
 /// lagging RPC replica can never be misinterpreted as a reorg/non-canonical cursor.
 pub fn rpc_fetch_block_by_number_with_retry(
@@ -881,7 +877,7 @@ priv fn build_address_array_json(addresses: [abi.Address20]) -> str {
     out.into_str_lossy()
 }
 
-/// Exact port of `fetchLogsChecked` in `src/evm/logStream.ts`: bisects sequentially when
+/// Fetches logs, bisecting sequentially when the
 /// response count lands exactly on `suspect_log_count`.
 pub fn rpc_fetch_logs_checked(
     rpc_url: str,
@@ -1094,7 +1090,7 @@ pub fn group_raw_logs_by_block(
 }
 
 // ---------------------------------------------------------------------------
-// PostgreSQL sync-state helpers (`src/_shared/dao.ts`)
+// PostgreSQL sync-state helpers
 // ---------------------------------------------------------------------------
 
 pub fn load_limit_order_synced_block(

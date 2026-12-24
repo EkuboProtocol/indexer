@@ -1,5 +1,4 @@
-/// All price fetchers and job orchestration mirroring `src/price-sync/jobs.ts`,
-/// `src/price-sync/worker.ts`, and `src/price-sync/fetchers/{chainlink.ts,chainlinkFeeds.ts,chainlinkCatalog.ts,ekuboQuoter.ts,sushiswap.ts,coingecko.ts,nativeMirror.ts,bridgeMirror.ts}`.
+/// All price fetchers and job orchestration.
 namespace pkg_price_monitor
 
 pub const DEFAULT_MULTICALL3_HEX: str = "0xcA11bde05977b3631167028862bE2a173976CA11"
@@ -233,7 +232,7 @@ pub fn decode_chainlink_round_data(data: [u8]) -> Option<ChainlinkRoundData> {
 }
 
 // ---------------------------------------------------------------------------
-// Chainlink catalog discovery & validation (`chainlinkFeeds.ts`, `chainlink.ts`)
+// Chainlink catalog discovery & validation
 // ---------------------------------------------------------------------------
 
 pub fn chainlink_feed_max_age_seconds(heartbeat_seconds: i64) -> i64 {
@@ -308,7 +307,7 @@ priv struct RankedFeed {
     pub rank: i64
 }
 
-/// Exact parity with `discoverChainlinkFeedsDetailed(catalog, tokens)`.
+/// Matches the catalog's feeds with the tokens, reporting what was skipped.
 pub fn discover_chainlink_feeds_detailed(
     catalog_json: str,
     tokens: [ChainlinkToken],
@@ -985,7 +984,7 @@ pub fn run_chainlink_job(
 }
 
 // ---------------------------------------------------------------------------
-// Ekubo Quoter fetcher (`src/price-sync/fetchers/ekuboQuoter.ts`)
+// Ekubo Quoter fetcher
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -1145,7 +1144,7 @@ pub fn run_quoter_job_detailed(
             failed: failed_count,
         }
     }
-    // Stamp at batch persist time (matching TypeScript `toPriceUpdates` at end of `quoter.plan`)
+    // Stamp at batch persist time
     // so early tokens in a multi-token chain receive the full 180s validity window.
     let stamped_ms = now_epoch_ms()
     let updates: Vec<PriceUpdate> = Vec.with_capacity(quoted_count)
@@ -1181,7 +1180,7 @@ pub fn run_quoter_job(
 }
 
 // ---------------------------------------------------------------------------
-// SushiSwap fetcher (`src/price-sync/fetchers/sushiswap.ts`)
+// SushiSwap fetcher
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -1271,7 +1270,7 @@ pub fn run_sushiswap_job(
 }
 
 // ---------------------------------------------------------------------------
-// CoinGecko fetcher (`src/price-sync/fetchers/coingecko.ts`)
+// CoinGecko fetcher
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -1357,8 +1356,7 @@ pub fn CoinGeckoTokenState.new() -> CoinGeckoTokenState {
     }
 }
 
-/// Removes addresses from `probed` and `priced` that are no longer in `current_addrs`
-/// (matching `forgetDroppedTokens` in `src/price-sync/fetchers/coingecko.ts`).
+/// Removes addresses from `probed` and `priced` that are no longer in `current_addrs`.
 pub fn CoinGeckoTokenState.forget_dropped_tokens(mut st: CoinGeckoTokenState, current_addrs: [str]) {
     let next_probed = Map.new<str, bool>()
     let next_priced = Map.new<str, bool>()
@@ -1841,7 +1839,7 @@ pub fn run_bridge_mirror_job(
 }
 
 // ---------------------------------------------------------------------------
-// Complete job registry matching `src/price-sync/jobs.ts`
+// Complete job registry
 // ---------------------------------------------------------------------------
 
 pub fn default_quoter_specs(interval_ms: i64) -> Vec<QuoterJobSpec> {

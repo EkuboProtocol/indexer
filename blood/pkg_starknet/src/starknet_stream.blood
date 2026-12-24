@@ -2,7 +2,6 @@
 /// `group_events_by_block` (fail-closed v0.10 transaction_index/event_index floor),
 /// `read_range` pagination with continuation token loop guard, and `complete_blocks`
 /// header/timestamp verification.
-/// Mirrors `src/starknet/eventStream.ts`, `src/_shared/rpcEnvelope.ts`, and `src/_shared/rpcRecords.ts`.
 namespace pkg_starknet
 
 pub const BLOCK_NOT_FOUND_CODE: i64 = 24i64
@@ -39,14 +38,14 @@ pub fn is_retryable_http_status(status: u16) -> bool {
     status == 403u16 || status == 408u16 || status == 413u16 || status == 429u16 || status >= 500u16
 }
 
-/// Parsed JSON-RPC 2.0 response envelope (`src/_shared/rpcEnvelope.ts`).
+/// Parsed JSON-RPC 2.0 response envelope.
 @derive(Eq, Show)
 pub enum RpcEnvelopeResult {
     Ok(str)
     Err(StarknetRpcError)
 }
 
-/// Validates a JSON-RPC 2.0 envelope strictly matching `src/_shared/rpcEnvelope.ts`:
+/// Validates a JSON-RPC 2.0 envelope strictly:
 /// - Must be a JSON object
 /// - `jsonrpc === "2.0"` and `id === 1`
 /// - Must contain exactly one of `result` or `error`
@@ -139,7 +138,7 @@ pub fn parse_rpc_envelope(body_json: str) -> RpcEnvelopeResult fails { pkg_types
 }
 
 // ---------------------------------------------------------------------------
-// Event filtering & v0.10 grouping (`src/starknet/eventStream.ts`)
+// Event filtering & v0.10 grouping
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -798,7 +797,7 @@ pub fn StarknetRpc.get_events(
 }
 
 // ---------------------------------------------------------------------------
-// StarknetAdapter (`src/starknet/eventStream.ts::createStarknetAdapter`)
+// StarknetAdapter
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)

@@ -1,8 +1,6 @@
 /// Starknet Launchy deployments, event selectors, filter builders, factory & payout decoders,
 /// Core `PoolInitialized` + `PositionUpdated` correlation, startup plan validation,
 /// PostgreSQL reward-factory lookup, and forward capture helpers.
-/// Mirrors `src/starknet/launchyDeployments.ts`, `launchy.ts`, `launchyStartup.ts`,
-/// `launchyCaptureJournal.ts`, and `launchyForwardCapture.ts`.
 namespace pkg_starknet
 
 pub const LAUNCHY_CHAIN: i64 = 0x534e5f4d41494ei64
@@ -50,7 +48,7 @@ pub struct LaunchyDeployment {
     pub route: bool
 }
 
-/// Returns all 4 Launchy deployments in exact order from `src/starknet/launchyDeployments.ts`.
+/// Returns all 4 Launchy deployments. Their order sets the filter IDs.
 pub fn launchy_deployments() -> Vec<LaunchyDeployment> {
     [
         LaunchyDeployment {
@@ -139,7 +137,7 @@ pub fn launchy_selectors() -> LaunchySelectors {
     }
 }
 
-/// Exact parity with `src/starknet/launchy.ts::launchyFilters(firstId)` (37 filters total).
+/// The Launchy event filters, 37 in total.
 pub fn launchy_filters(first_id: u32) -> Vec<StarknetStreamFilter> {
     let sels = launchy_selectors()
     let factory_sels: [uint.U256; 9] = [
@@ -167,7 +165,6 @@ pub fn launchy_filters(first_id: u32) -> Vec<StarknetStreamFilter> {
     filters
 }
 
-/// Exact parity with `activeLaunchyFilters` in `src/starknet.ts`.
 pub fn active_launchy_filters(
     first_id: u32,
     ready: bool,
@@ -408,7 +405,6 @@ priv fn decode_launch_event(
     })
 }
 
-/// Exact parity with `src/starknet/launchy.ts::decodeLaunchyFactory`.
 pub fn decode_launchy_factory(
     event: pkg_types.StreamStarknetEvent,
     earlier: [pkg_types.StreamStarknetEvent],
@@ -485,7 +481,6 @@ pub fn decode_launchy_factory(
     .None
 }
 
-/// Exact parity with `src/starknet/launchy.ts::decodeLaunchyPayout`.
 pub fn decode_launchy_payout(event: pkg_types.StreamStarknetEvent) -> pkg_types.LaunchyEventInsert fails { pkg_types.IndexerError } {
     if event.keys.len() != 2u64 || event.data.len() != 2u64 {
         fail pkg_types.IndexerError.Decode("Unexpected Launchy HolderRewardPaid event layout")
@@ -531,7 +526,7 @@ pub fn launchy_field_get(rec: pkg_types.LaunchyEventInsert, key: str) -> Option<
     .None
 }
 
-/// Exact SQL parity with `DAO.launchyRewardFactory` in `src/_shared/dao.ts`.
+/// The factory that launched a reward token, if one did.
 pub fn launchy_reward_factory(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -791,7 +786,7 @@ pub fn decode_launchy_block_with_maps(
 }
 
 // ---------------------------------------------------------------------------
-// Startup plan validation & forward capture (`launchyStartup.ts`, `launchyForwardCapture.ts`)
+// Startup plan validation & forward capture
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -820,7 +815,6 @@ priv fn is_all_digits(s: str) -> bool {
     true
 }
 
-/// Exact parity with `validateStartupBoundary` in `src/starknet/launchyStartup.ts`.
 pub fn validate_startup_boundary(meta: LaunchyStartupPlanMeta) fails { pkg_types.IndexerError } {
     if meta.version != 1i64 || meta.chain != std.text.show(LAUNCHY_CHAIN) || meta.start_number != LAUNCHY_START {
         fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan identity")
@@ -830,7 +824,7 @@ pub fn validate_startup_boundary(meta: LaunchyStartupPlanMeta) fails { pkg_types
     }
 }
 
-/// Exact parity with `readLaunchyStartupPlan` checksum & envelope checks.
+/// Checks the plan's size, checksum and envelope.
 pub fn verify_launchy_startup_plan_bytes(bytes: [u8], expected_sha256_hex: str) -> LaunchyStartupPlanMeta fails { pkg_types.IndexerError } {
     if bytes.is_empty() || bytes.len() > 8_000_000u64 {
         fail pkg_types.IndexerError.Validation("Missing or oversized Launchy startup plan")

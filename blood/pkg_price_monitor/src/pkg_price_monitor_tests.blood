@@ -1,5 +1,4 @@
-/// Comprehensive unit test suite for `pkg_price_monitor`, porting behavioral
-/// assertions from all 14 TypeScript test files in `src/price-sync/` and `scripts/`.
+/// Unit tests for `pkg_price_monitor`.
 namespace pkg_price_monitor
 
 priv fn make_base_env() -> pkg_types.EnvMap {
@@ -9,7 +8,7 @@ priv fn make_base_env() -> pkg_types.EnvMap {
 }
 
 // ---------------------------------------------------------------------------
-// Config tests (`src/price-sync/config.test.ts`)
+// Config tests
 // ---------------------------------------------------------------------------
 
 test "price sync config empty env uses documented defaults" {
@@ -94,7 +93,7 @@ test "price sync config rejects invalid startup settings" {
 }
 
 // ---------------------------------------------------------------------------
-// Job validation tests (`validatePriceSyncJobs.test.ts` + `jobs.test.ts`)
+// Job validation tests
 // ---------------------------------------------------------------------------
 
 test "price sync job id and validation rules match typescript" {
@@ -128,7 +127,7 @@ test "price sync job id and validation rules match typescript" {
     ]
     assert try { validate_price_sync_jobs(emp)?; false } catch { _e => true }
 
-    // Full registry from jobs.ts passes validation
+    // The full job registry passes validation
     let cfg = load_price_sync_config(make_base_env())?
     let metas = create_price_sync_job_metas(cfg)
     validate_price_sync_jobs(metas)?
@@ -156,7 +155,7 @@ test "first launch delay never waits longer than one interval" {
 }
 
 // ---------------------------------------------------------------------------
-// Persistence & validity tests (`persistPriceUpdates.test.ts`)
+// Persistence & validity tests
 // ---------------------------------------------------------------------------
 
 test "price validity and row validation match typescript" {
@@ -183,7 +182,7 @@ test "price validity and row validation match typescript" {
 }
 
 // ---------------------------------------------------------------------------
-// Quota report & quota gate tests (`quotaReport.test.ts` + `coingeckoQuotaRules.test.ts`)
+// Quota report & quota gate tests
 // ---------------------------------------------------------------------------
 
 test "quota report assesses healthy, low, exhausted, and pace verdicts" {
@@ -253,7 +252,7 @@ test "quota log rules detect exhaustion, recovery, and stale suppression" {
 }
 
 // ---------------------------------------------------------------------------
-// SushiSwap tests (`sushiswap.test.ts`)
+// SushiSwap tests
 // ---------------------------------------------------------------------------
 
 test "sushiswap native alias rekeys sentinel and falls back to wrapped native" {
@@ -298,7 +297,7 @@ test "quoter price calculation handles price impact cap and decimals" {
 }
 
 // ---------------------------------------------------------------------------
-// Chainlink tests (`chainlink.test.ts` + `chainlinkFeeds.test.ts`)
+// Chainlink tests
 // ---------------------------------------------------------------------------
 
 test "chainlink config parsing, heartbeat max age, and reference agreement" {
@@ -375,7 +374,7 @@ test "chainlink round tracker and feed price validation" {
 }
 
 // ---------------------------------------------------------------------------
-// CoinGecko tests (`coingecko.test.ts`)
+// CoinGecko tests
 // ---------------------------------------------------------------------------
 
 test "coingecko fresh token update, batching, and native mappings" {
@@ -413,7 +412,7 @@ test "coingecko fresh token update, batching, and native mappings" {
 }
 
 // ---------------------------------------------------------------------------
-// Head-lag rules tests (`scripts/headLagRules.test.ts`)
+// Head-lag rules tests
 // ---------------------------------------------------------------------------
 
 test "head lag rules parse, sustain, recover, and evaluate failures" {

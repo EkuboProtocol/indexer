@@ -1,6 +1,6 @@
-/// Per-chain immutable/isolated `.env` cascade configuration (`src/config.ts`),
-/// secret redaction (`src/_shared/redactSecrets.ts`), hex address loading (`src/_shared/loadHexAddresses.ts`),
-/// duration formatting (`src/_shared/msToHumanShort.ts`), and multi-chain supervisor config parsing.
+/// Per-chain immutable/isolated `.env` cascade configuration,
+/// secret redaction, hex address loading,
+/// duration formatting, and multi-chain supervisor config parsing.
 namespace pkg_types
 
 /// Isolated environment variable map so 15 chains + `token-price-sync` can run concurrently
@@ -379,7 +379,6 @@ priv fn merge_dotenv_file_if_exists(mut env: EnvMap, path: str) needs { std.sys.
     }
 }
 
-/// Exact parity with `src/config.ts::isProduction`.
 pub fn is_production(env: EnvMap) -> bool {
     match env.get("NODE_ENV") {
         .Some(v) => std.text.eq_ignore_ascii_case(trim_ws(v), "production"),
@@ -387,7 +386,8 @@ pub fn is_production(env: EnvMap) -> bool {
     }
 }
 
-/// Exact parity with `src/config.ts::requireDeployedRpcUrl` — must be checked BEFORE `load_config`!
+/// In production the RPC URL must come from the environment. Check this BEFORE
+/// `load_config`, which reads committed files.
 pub fn require_deployed_rpc_url(network_type: NetworkType, env: EnvMap) fails { IndexerError } {
     if !is_production(env) {
         return
@@ -403,7 +403,7 @@ pub fn require_deployed_rpc_url(network_type: NetworkType, env: EnvMap) fails { 
     }
 }
 
-/// Exact parity with `src/config.ts::loadConfig(networkType)` cascading `.env` files in `base_dir`.
+/// Loads the cascading `.env` files in `base_dir`.
 pub fn load_config(mut env: EnvMap, base_dir: str, network_type: Option<NetworkType>) needs { std.sys.Fs } {
     if network_type is .Some(nt) {
         let nt_str = nt.as_str()
@@ -466,7 +466,7 @@ pub fn env_non_negative_i64(env: EnvMap, name: str, fallback: i64) -> i64 fails 
     }
 }
 
-/// Exact parity with `src/_shared/loadHexAddresses.ts`: validates `^0x[0-9a-fA-F]+$` and parses into `uint.U256`.
+/// Validates `^0x[0-9a-fA-F]+$` and parses into `uint.U256`.
 pub fn parse_hex_u256_strict(raw: str) -> Option<uint.U256> {
     let t = trim_ws(raw)
     if t.len() < 3u64 || t.byte(0u64) != '0' || t.byte(1u64) != 'x' {
@@ -482,7 +482,7 @@ pub fn parse_hex_u256_strict(raw: str) -> Option<uint.U256> {
     }
 }
 
-/// Exact parity with `loadOptionalHexAddress(envName, env)` for 20-byte EVM addresses.
+/// Loads a 20-byte EVM address, if set.
 pub fn load_optional_evm_address(env: EnvMap, env_name: str) -> Option<abi.Address20> fails { IndexerError } {
     match env.get(env_name) {
         .None => .None,
@@ -498,7 +498,7 @@ pub fn load_optional_evm_address(env: EnvMap, env_name: str) -> Option<abi.Addre
     }
 }
 
-/// Exact parity with `loadOptionalHexAddress(envName, env)` for 252-bit Starknet felts (`U256`).
+/// Loads a 252-bit Starknet felt, if set.
 pub fn load_optional_felt_u256(env: EnvMap, env_name: str) -> Option<uint.U256> fails { IndexerError } {
     match env.get(env_name) {
         .None => .None,
@@ -511,7 +511,6 @@ pub fn load_optional_felt_u256(env: EnvMap, env_name: str) -> Option<uint.U256> 
     }
 }
 
-/// Exact parity with `src/_shared/msToHumanShort.ts`.
 pub fn ms_to_human_short(ms_in: i64, num_parts: u64) -> str {
     if ms_in <= 0i64 || num_parts == 0u64 {
         return "0ms"
@@ -897,9 +896,8 @@ pub fn redact_single_url_and_parts(text: str, url: str) -> str {
     redact_userinfo_bytes(out)
 }
 
-/// Exact parity with `src/_shared/redactSecrets.ts::redactSecrets(text, env)` and
-/// `src/price-sync/redactLogs.ts` (including extra URLs, `COINGECKO_API_KEY`, `MONITOR_REPORT_TOKEN`,
-/// and `PG_CONNECTION_STRING`).
+/// Removes secrets from a log line: provider keys in URLs, including the extra ones,
+/// `COINGECKO_API_KEY`, `MONITOR_REPORT_TOKEN` and `PG_CONNECTION_STRING`.
 pub fn redact_secrets_with_urls(text: str, env: EnvMap, extra_urls: [str]) -> str {
     let urls: Vec<str> = []
     let vars: [str; 2] = ["EVM_RPC_URL", "STARKNET_RPC_URL"]

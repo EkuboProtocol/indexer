@@ -1,5 +1,4 @@
-/// Advisory locks, cursor & block DAO methods (`src/_shared/dao.ts` +
-/// `src/_shared/advisoryLockPoll.ts`), and internal query/exec helpers.
+/// Advisory locks, cursor & block DAO methods and internal query/exec helpers.
 namespace pkg_db_stream
 
 pub const ADVISORY_LOCK_INITIAL_DELAY_MS: u64 = 100u64

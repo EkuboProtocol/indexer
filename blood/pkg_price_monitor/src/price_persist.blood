@@ -1,6 +1,6 @@
-/// Price persistence SQL (`src/price-sync/persistPriceUpdates.ts`), expiration
+/// Price persistence SQL, expiration
 /// refresh (`refresh_expired_erc20_token_latest_prices`), `last_stored_price_at`
-/// resume helper, and HTTP JSON helper (`src/price-sync/http.ts`).
+/// resume helper, and HTTP JSON helper.
 namespace pkg_price_monitor
 
 pub const PRICE_HTTP_TIMEOUT_MS: u64 = 30_000u64
@@ -16,8 +16,7 @@ pub struct ValidatedPriceRow {
     pub valid_until_iso: str
 }
 
-/// Validates one `PriceUpdate` and converts it to its exact SQL row tuple,
-/// matching `src/price-sync/persistPriceUpdates.ts::toPriceRow`.
+/// Validates one `PriceUpdate` and converts it to its exact SQL row tuple.
 pub fn to_price_row(
     source: str,
     update: PriceUpdate,
@@ -102,7 +101,7 @@ pub fn param_f64_array(items: [f64]) -> pg.Param {
 
 pub const PERSIST_PRICE_UPDATES_SQL: str = "INSERT INTO erc20_tokens_usd_prices (chain_id, token_address, \"timestamp\", source, value, valid_until) SELECT data.chain_id, data.token_address, data.timestamp, data.source, data.usd_price, data.valid_until FROM unnest($1::int8[], $2::numeric[], $3::timestamptz[], $4::text[], $5::double precision[], $6::timestamptz[]) AS data (chain_id, token_address, timestamp, source, usd_price, valid_until) JOIN erc20_tokens AS t ON t.chain_id = data.chain_id AND t.token_address = data.token_address"
 
-/// Single-statement batch insert into `erc20_tokens_usd_prices` with 100% SQL parity.
+/// Single-statement batch insert into `erc20_tokens_usd_prices`.
 pub fn persist_price_updates(
     mut conn: pg.Conn,
     source: str,
@@ -154,7 +153,7 @@ pub fn refresh_expired_prices(
     }
 }
 
-/// Exact parity with `lastStoredPriceAt(sql, job)` for `resume_from_last_run` jobs.
+/// When a `resume_from_last_run` job last stored a price.
 pub fn last_stored_price_at(
     mut conn: pg.Conn,
     source: str,
@@ -185,7 +184,7 @@ pub fn last_stored_price_at(
 }
 
 // ---------------------------------------------------------------------------
-// HTTP JSON client helpers (`src/price-sync/http.ts`)
+// HTTP JSON client helpers
 // ---------------------------------------------------------------------------
 
 pub struct HttpHeaderKV {

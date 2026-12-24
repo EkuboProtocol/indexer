@@ -36,7 +36,7 @@ jobs:
           sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Blood typecheck, release unit tests, and PostgreSQL 18 differential parity gate
+      - name: Blood typecheck, release unit tests and end-to-end gate
         run: |
           set -euo pipefail
           (
@@ -47,9 +47,7 @@ jobs:
             mkdir -p bin
             blood build --release ekubo_indexer.main -o bin/ekubo-indexer
           )
-          bun parity-harness/verifyFilterCompleteness.ts ./blood/bin/ekubo-indexer
-          bun parity-harness/run.ts --blood-bin "$PWD/blood/bin/ekubo-indexer"
-          bun parity-harness/verifyLiveChainParity.ts --blood-bin "$PWD/blood/bin/ekubo-indexer" --bench-runs 1
+          bun tests/e2e/run.ts blood/bin/ekubo-indexer
 
       # Pinned: with `latest` the action asks the GitHub API for the newest
       # release and silently falls back to v1.98.1 when that call fails, which
