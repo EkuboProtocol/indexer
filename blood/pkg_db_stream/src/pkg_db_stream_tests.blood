@@ -329,10 +329,10 @@ test "block stream rate observation and window anchoring" {
     observe_block_rate(mut st, 160i64, 1_070_000i64)
     assert(reorg_window_blocks_for(st, opts) == 360i64)
 
-    // Window never starts above cursor_block + 1 even if finalized overtook cursor
+    // Finality ahead of the cursor neither raises nor narrows the window
     st.finalized = .Some(mk_head(150i64, 150u64, 0i64))
     let w = window_for(st, 200i64, opts)
-    assert(w.from == 101i64)
+    assert(w.from == 1i64)
     assert(w.to == 200i64)
 }
 
@@ -688,4 +688,20 @@ test "finality at the cursor must match the committed hash" {
     accept_pending_finalized(mut st, .Some(candidate), .None)?
     assert(st.finalized is .None)
     assert(st.pending_finalized is .Some(_))
+}
+
+test "finality never narrows the overlap, so a late log at a finalized tip is recovered" {
+    let opts = block_stream_defaults()
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 1000i64, unique_key: .Some(u256_of(1000u64)) }, opts, 0i64)?
+    st.seeded = true
+    st.retained_from = 500i64
+    st.finalized = .Some(mk_head(1001i64, 1001u64, 0i64))
+    finish_tick(mut st, 1001i64, u256_of(1001u64), opts)
+    assert(window_for(st, 1002i64, opts).from == 502i64)
+    let next = Map.new<i64, pkg_types.BlockDigest>()
+    next.insert(1001i64, mk_digest(1001u64, 1u64))
+    let inv = reconcile_window(mut st, next, 502i64, 1002i64)
+    assert(inv is .Some(_))
+    assert(st.cursor_block == 1000i64)
+    assert(st.finalized is .None)
 }

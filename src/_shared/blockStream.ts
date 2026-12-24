@@ -355,7 +355,6 @@ function windowFor(
   head: number,
   opts: Resolved,
 ): { from: number; to: number } {
-  const earliest = (state.finalized?.number ?? 0) + 1;
   // The window hangs below the cursor, not below the head, and it is re-read
   // unconditionally. Both of those matter once the poll interval can grow.
   //
@@ -383,20 +382,14 @@ function windowFor(
   // of the window. That fraction is at most a half, and is whatever
   // `reorgWindowSeconds` works out to on this chain once the rate is known.
   //
-  // Never start above the cursor. `earliest` is an optimisation -- a finalized
-  // block cannot reorg, so there is no point re-reading below it -- but on a
-  // chain that finalises in under a second it can overtake a cursor that fell a
-  // few blocks behind, and letting it raise `from` would skip those blocks
-  // silently.
+  // Finality does not shorten it. A finalized block cannot reorg, but the first
+  // read of one can still have been short: a log index that lags its headers
+  // answers with fewer logs and no error. BNB Chain, Monad and Polygon finalize
+  // within a block or two of the head, so flooring the window at finality left
+  // blocks there with a single read and made that miss permanent.
   const from = Math.max(
     1,
-    Math.min(
-      state.cursorBlock + 1,
-      Math.max(
-        earliest,
-        state.cursorBlock + 1 - reorgWindowBlocksFor(state, opts),
-      ),
-    ),
+    state.cursorBlock + 1 - reorgWindowBlocksFor(state, opts),
   );
   return { from, to: Math.min(head, from + opts.maxLogRangeBlocks - 1) };
 }
@@ -678,8 +671,8 @@ function maybeRollback<TEvent>(
   // and the next cursor-anchored scan starts a full window below where the last
   // prune assumed. Every event-bearing block in the gap then reads as diverged,
   // `rollbackTo` clears the remainder of the map, and the next tick diffs
-  // against nothing -- the cursor walks down to `earliest` on a chain that
-  // reorged exactly once.
+  // against nothing -- the cursor walks down a window at a time on a
+  // chain that reorged exactly once.
   //
   // Flooring the comparison is what makes that structurally impossible, rather
   // than merely unlikely at the current window widths. Blocks below the floor
@@ -927,7 +920,6 @@ function finishTick(
   state.cursorBlock = Math.max(state.cursorBlock, plan.to);
   if (plan.to >= state.cursorBlock) state.cursorHash = plan.head.hash;
   state.lastHeadHash = state.cursorHash ?? "";
-  const earliest = (state.finalized?.number ?? 0) + 1;
   // Retain to the widest window any later tick could scan, not to this tick's.
   //
   // The window is measured, so it grows when the chain speeds up. Forgetting to
@@ -937,7 +929,7 @@ function finishTick(
   // new below my cursor": it sees `before === undefined, after !== undefined`
   // and reports a reorg. `rollbackTo` then clears every remaining entry, so the
   // next tick diffs against an empty map and rolls back again, walking the
-  // cursor backwards a window at a time until `earliest` floors it. Measured on
+  // cursor backwards a window at a time. Measured on
   // a chain whose hashes were pure functions of block number, so nothing ever
   // reorged: 34 invalidates, ~30 blocks each. Ethereum at 640 s is squarely in
   // range -- one missed slot inside a sample swings the window by ~18 blocks.
@@ -945,10 +937,7 @@ function finishTick(
   // `reorgWindowBlocksFor` is bounded by half the span, so that bound is the
   // widest scan possible and retaining to it is sufficient. `emitted` holds
   // only event-bearing blocks, so the extra entries cost nothing.
-  forgetBelow(
-    state,
-    Math.max(earliest, state.cursorBlock - maxReorgWindowBlocks(opts)),
-  );
+  forgetBelow(state, state.cursorBlock - maxReorgWindowBlocks(opts));
 }
 
 async function checkStartingCursor<TEvent>(

@@ -194,16 +194,11 @@ pub fn should_warn_window_capped(mut state: BlockStreamState, opts: BlockStreamO
 }
 
 /// Cursor-anchored re-read window (`windowFor`). Never starts above `cursor_block + 1`.
+/// Finality does not shorten it: a finalized block cannot reorg, but its first read can
+/// still have been short, and on fast-finality chains that would be its only read.
 pub fn window_for(state: BlockStreamState, head_number: i64, opts: BlockStreamOptions) -> StreamWindow {
-    let fin_num = match state.finalized {
-        .Some(f) => f.number,
-        .None => 0i64,
-    }
-    let earliest = fin_num + 1i64
     let anchored = (state.cursor_block + 1i64) - reorg_window_blocks_for(state, opts)
-    let lower = if earliest > anchored { earliest } else { anchored }
-    let capped_to_cursor = if state.cursor_block + 1i64 < lower { state.cursor_block + 1i64 } else { lower }
-    let from = if capped_to_cursor < 1i64 { 1i64 } else { capped_to_cursor }
+    let from = if anchored < 1i64 { 1i64 } else { anchored }
     let max_to = from + opts.max_log_range_blocks - 1i64
     let to = if head_number < max_to { head_number } else { max_to }
     StreamWindow { from, to }
@@ -468,13 +463,7 @@ pub fn finish_tick(
         state.cursor_hash = .Some(head_hash)
     }
     state.last_head_hash = state.cursor_hash
-    let fin_num = match state.finalized {
-        .Some(f) => f.number,
-        .None => 0i64,
-    }
-    let earliest = fin_num + 1i64
-    let retain_target = state.cursor_block - max_reorg_window_blocks(opts)
-    let keep_from = if earliest > retain_target { earliest } else { retain_target }
+    let keep_from = state.cursor_block - max_reorg_window_blocks(opts)
     forget_below(mut state, keep_from)
 }
 

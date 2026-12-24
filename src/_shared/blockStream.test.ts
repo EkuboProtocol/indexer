@@ -744,3 +744,52 @@ for (const quiet of [false, true]) {
     ]);
   });
 }
+
+it("re-reads the tip after it finalizes, so a late log on a fast-finality chain is recovered", async () => {
+  // Finality at the head: BNB Chain, Monad and Polygon. The log index only
+  // catches up with block 101 after the stream has already finalized it.
+  let tick = 0;
+  let finalizedAt: number | null = null;
+  const end = new Error("end fixture");
+  const adapter: ChainAdapter<string> = {
+    label: "fixture",
+    async fetchBlock(n) {
+      return head(n);
+    },
+    async fetchHead() {
+      if (++tick > 200 || (finalizedAt !== null && tick > finalizedAt + 5))
+        throw end;
+      return head(100 + tick);
+    },
+    async fetchFinalized() {
+      return head(100 + tick);
+    },
+    async readRange(from, to) {
+      return finalizedAt !== null && from <= 101 && to >= 101
+        ? [block(101, "0x65")]
+        : [];
+    },
+    async completeFresh() {},
+  };
+  let recovered = 0;
+  try {
+    for await (const message of createBlockStream({
+      adapter,
+      startingCursor: { orderKey: 100n },
+      options: { ...options, providerOutageBudgetMs: 1 },
+    })) {
+      if (
+        message._tag === "finalize" &&
+        message.finalize.cursor.orderKey > 101n
+      )
+        finalizedAt ??= tick;
+      if (message._tag === "data" && message.data.data[0]?.logs[0] === "0x65")
+        recovered++;
+    }
+  } catch (error) {
+    if (error !== end) throw error;
+  }
+
+  expect(finalizedAt).not.toBeNull();
+  expect(recovered).toBe(1);
+});
