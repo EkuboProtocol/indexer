@@ -39,7 +39,7 @@ function printUsageAndExit(): never {
   console.log(`Usage: bun parity-harness/run.ts [options]
   --ts-only              Verify Bun TS baseline only (no Blood binary needed)
   --blood-bin <path>     Run side-by-side differential parity against Blood binary
-  --scenarios A,B,...,H  Comma-separated subset of scenarios (default: all)
+  --scenarios A,B,...,I  Comma-separated subset of scenarios (default: all)
   --keep-containers      Leave postgres:18 Docker containers running on exit`);
   process.exit(0);
 }
@@ -83,7 +83,7 @@ function parseArgs(argv: string[]): CliArgs {
   const state: CliArgs = {
     tsOnly: false,
     bloodBin: null,
-    scenarios: new Set(["A", "B", "C", "D", "E", "F", "G", "H"]),
+    scenarios: new Set(["A", "B", "C", "D", "E", "F", "G", "H", "I"]),
     keepContainers: false,
   };
 
@@ -1811,6 +1811,50 @@ async function runScenarioH(h: HarnessContext) {
   );
 }
 
+async function runScenarioI(h: HarnessContext) {
+  const started = Date.now();
+  const { chainId, step2Blocks } = h.scenarioB;
+  const env = { ...h.scenarioB.env, EVM_RPC_URL: `${h.baseUrl}/evm/i` };
+  async function verify(cmd: string[], dbUrl: string, sql: Sql) {
+    h.replay.resetFinalityReplica();
+    await runSide(cmd, env, dbUrl, sql, chainId, 104, {
+      requireFinalized: 102,
+    });
+    const rows =
+      await sql`SELECT s.block_number::int AS height, b.block_hash::text AS hash
+      FROM swaps s JOIN blocks b USING (chain_id, block_number) ORDER BY s.block_number`;
+    if (
+      rows.length !== 2 ||
+      [102, 104].some(
+        (n, i) =>
+          rows[i]?.height !== n ||
+          rows[i]?.hash !== BigInt(step2Blocks.get(n)!.hash).toString(),
+      )
+    )
+      throw new Error(
+        `Finality skipped a replacement swap: ${JSON.stringify(rows)}`,
+      );
+  }
+  await withDbPair(
+    h.pgTs,
+    h.pgBlood,
+    h.templateDb,
+    "scenario_i",
+    async (ctx) => {
+      await verify(["bun", resolve(ROOT, "src/evm.ts")], ctx.tsUrl, ctx.tsSql);
+      if (ctx.bloodUrl && ctx.bloodSql && h.args.bloodBin)
+        await verify([h.args.bloodBin, "evm"], ctx.bloodUrl, ctx.bloodSql);
+      h.pushSummary({
+        name: "I: Finality ahead of a lagging replica",
+        ok: true,
+        durationMs: Date.now() - started,
+        rowCounts: await collectTableRowCounts(ctx.tsSql),
+        details: "finalized=102, both replacement swaps present",
+      });
+    },
+  );
+}
+
 async function runRequestedScenarios(ctx: HarnessContext): Promise<void> {
   const { scenarios } = ctx.args;
   if (scenarios.has("A")) await runScenarioA(ctx);
@@ -1827,6 +1871,7 @@ async function runRequestedScenarios(ctx: HarnessContext): Promise<void> {
   if (scenarios.has("F")) await runScenarioF(ctx);
   if (scenarios.has("G")) await runScenarioG(ctx);
   if (scenarios.has("H")) await runScenarioH(ctx);
+  if (scenarios.has("I")) await runScenarioI(ctx);
 }
 
 async function stopContainers(

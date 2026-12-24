@@ -683,3 +683,64 @@ it("replays a mid-backfill fork when a newer endpoint disagrees with the cursor"
     [100, 101, 102, 103, 104, 105].map((n) => canonical(n).hash),
   );
 });
+
+for (const quiet of [false, true]) {
+  it(`defers a replacement fork's finality on a ${quiet ? "quiet" : "fresh"} orphaned cursor`, async () => {
+    // The finalized tag comes from B. A lagging replica serves a consistent
+    // empty suffix on A, then catches up when we verify the finalized header.
+    let onReplacement = false;
+    let readOnce = false;
+    const replacement = (n: number) => head(n, `0xb${n}`);
+    const stream = createBlockStream({
+      startingCursor: { orderKey: 100n, uniqueKey: head(100).hash },
+      loadPreviousCursor: async () => ({
+        orderKey: 100n,
+        uniqueKey: head(100).hash,
+      }),
+      options: { ...options, maxLogRangeBlocks: 20 },
+      adapter: historyAdapter({
+        async fetchHead() {
+          return onReplacement ? replacement(110) : head(105);
+        },
+        async fetchFinalized() {
+          return quiet && !readOnce ? head(100) : replacement(103);
+        },
+        async fetchBlock(n) {
+          if (n === 103) onReplacement = true;
+          return onReplacement && n > 100 ? replacement(n) : head(n);
+        },
+        async readRange(from, to) {
+          readOnce = true;
+          return onReplacement
+            ? [101, 102, 103]
+                .filter((n) => from <= n && n <= to)
+                .map((n) => block(n, replacement(n).hash))
+            : [];
+        },
+      }),
+    });
+    const trace: string[] = [];
+    for await (const message of stream) {
+      if (message._tag === "data")
+        trace.push(`data ${message.data.endCursor.orderKey}`);
+      if (message._tag === "invalidate")
+        trace.push(`rewind ${message.invalidate.cursor.orderKey}`);
+      if (
+        message._tag === "finalize" &&
+        message.finalize.cursor.orderKey === 103n
+      ) {
+        trace.push("finalize 103");
+        break;
+      }
+    }
+    expect(trace).toEqual([
+      "data 105",
+      "rewind 100",
+      "data 101",
+      "data 102",
+      "data 103",
+      "data 110",
+      "finalize 103",
+    ]);
+  });
+}

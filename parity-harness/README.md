@@ -20,7 +20,7 @@ bun parity-harness/run.ts --blood-bin /home/moody/Work/ekubo/indexer/blood/bin/e
 
 - `--ts-only`: Run all scenarios against Bun TS on ephemeral `postgres:18` and assert expected tables, row counts, notifications, and reports.
 - `--blood-bin <path>`: Run both Bun TS (`ekubo-parity-pg-ts-*`) and Blood (`ekubo-parity-pg-blood-*`) side-by-side and assert **zero diffs**.
-- `--scenarios A,B,C,D,E,F,G,H`: Run a subset of scenarios (default: all).
+- `--scenarios A,B,C,D,E,F,G,H,I`: Run a subset of scenarios (default: all).
 - `--keep-containers`: Leave the ephemeral Docker containers running for inspection.
 
 ## Blood Binary CLI & Env Contract
@@ -36,6 +36,8 @@ The harness invokes `<blood-bin>` with these subcommands and matching environmen
 > Note: Unmodified Bun TS hardcodes `https://pro-api.coingecko.com/api/v3` and `https://api.sushi.com` inside `src/price-sync/fetchers/{coingecko,sushiswap}.ts`. The harness injects `parity-harness/fetchRedirectPreload.ts` via `bun --preload` exclusively for the TS subprocess so zero files under `src/` are modified. Blood reads `COINGECKO_BASE_URL` and `SUSHISWAP_API_BASE_URL` directly.
 
 ## Scenarios
+
+Use `--scenarios I` to exercise a replica catching up between reconciliation and finality confirmation. The first branch ends at empty block 103. A new finalized block at 102 belongs to the replacement branch. Both workers must store the replacement swaps at 102 and 104 before the test can pass.
 
 Run `--scenarios H` to test interrupted transactions independently on both workers.
 The fixture kills each process while a block is waiting to update its cursor, verifies that the transaction disappeared, then restarts on a replacement fork. It checks replay of a partial block after an empty height and verifies that a stale finalized height cannot lower the database watermark on restart.

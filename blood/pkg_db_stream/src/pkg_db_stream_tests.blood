@@ -397,12 +397,12 @@ test "block stream seed gap rollback and finality ordering" {
     let ready = can_accept_pending_finalized(st, 98i64)
     assert(ready is .Some(_))
     let bad_fin = false
-    let _ = try { accept_pending_finalized(mut st, u256_of(123u64))? } catch {
+    let _ = try { accept_pending_finalized(mut st, .Some(mk_head(98i64, 123u64, 2_000i64)), .None)? } catch {
         pkg_types.IndexerError.Rpc(_) => { bad_fin = true }
         _ => ()
     }
     assert(bad_fin)
-    let ok_fin = try { accept_pending_finalized(mut st, u256_of(98u64))?; true } catch { _ => false }
+    let ok_fin = try { accept_pending_finalized(mut st, .Some(mk_head(98i64, 98u64, 2_000i64)), .None)?; true } catch { _ => false }
     assert(ok_fin)
     let fin_msg = finalize_if_due(mut st)
     assert(fin_msg == .Some(pkg_types.IndexerCursor { order_key: 98i64, unique_key: .Some(u256_of(98u64)) }))
@@ -658,4 +658,34 @@ test "empty landing retains a hash only while the original cursor still verifies
     let anchored = anchor_empty_landing(mut st, prev, .Some(target), .Some(mk_head(100i64, 100u64, 2_000i64)))?
     assert(anchored.unique_key == .Some(u256_of(98u64)))
     assert(st.cursor_hash == anchored.unique_key)
+}
+
+test "finality requires a matching cursor after the candidate even on a quiet fork" {
+    let opts = block_stream_defaults()
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 105i64, unique_key: .Some(u256_of(105u64)) }, opts, 0i64)?
+    let candidate = mk_head(103i64, 203u64, 2_000i64)
+    assert(record_pending_finalized(mut st, candidate, 3_000i64))
+    accept_pending_finalized(mut st, .Some(candidate.clone_val()), .None)?
+    assert(st.finalized is .None)
+    accept_pending_finalized(mut st, .Some(candidate.clone_val()), .Some(mk_head(104i64, 105u64, 3_000i64)))?
+    assert(st.finalized is .None)
+    let replacement = mk_head(105i64, 205u64, 3_000i64)
+    accept_pending_finalized(mut st, .Some(candidate.clone_val()), .Some(replacement.clone_val()))?
+    assert(st.finalized is .None)
+    assert(st.pending_finalized is .Some(_))
+    assert(finalize_if_due(mut st) is .None)
+    let _ = rollback_to(mut st, 101i64)
+    finish_tick(mut st, 105i64, replacement.hash, opts)
+    accept_pending_finalized(mut st, .Some(candidate.clone_val()), .Some(replacement))?
+    assert(finalize_if_due(mut st) == .Some(pkg_types.IndexerCursor { order_key: 103i64, unique_key: .Some(candidate.hash) }))
+}
+
+test "finality at the cursor must match the committed hash" {
+    let opts = block_stream_defaults()
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 103i64, unique_key: .Some(u256_of(103u64)) }, opts, 0i64)?
+    let candidate = mk_head(103i64, 203u64, 2_000i64)
+    assert(record_pending_finalized(mut st, candidate, 3_000i64))
+    accept_pending_finalized(mut st, .Some(candidate), .None)?
+    assert(st.finalized is .None)
+    assert(st.pending_finalized is .Some(_))
 }

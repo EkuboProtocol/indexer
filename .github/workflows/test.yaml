@@ -38,7 +38,7 @@ jobs:
           blood build --release ekubo_indexer.main -o bin/ekubo-indexer
       - name: Verify 16-network event filter parity (Bun TS vs Blood)
         run: bun parity-harness/verifyFilterCompleteness.ts ./blood/bin/ekubo-indexer
-      - name: Verify PostgreSQL 18 differential & cutover parity (Scenarios A–H)
+      - name: Verify PostgreSQL 18 differential & cutover parity (Scenarios A–I)
         run: bun parity-harness/run.ts --blood-bin "$PWD/blood/bin/ekubo-indexer"
       - name: Verify live mainnet replay parity (Ethereum, Arbitrum, Starknet)
         run: bun parity-harness/verifyLiveChainParity.ts --blood-bin "$PWD/blood/bin/ekubo-indexer" --bench-runs 1

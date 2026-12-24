@@ -291,7 +291,11 @@ events the store never took. That is expected and bounded, not a fault. Rollback
 orphaned head/gas metadata and any finalized cursor above the rollback height.
 
 Newly reported finality remains pending until the previous window has been
-reconciled, its hash checked, and its history indexed. It cannot move the read
+reconciled and the worker has indexed through the candidate. The worker checks
+the candidate's numbered header, then verifies the cursor hash again. This also
+applies on quiet polls. A replica that catches up to a replacement fork between
+reads must not advance finality over a cursor on the old fork. The candidate
+stays pending until the two hashes agree with one history. It cannot move the read
 floor first and hide a reorg that happened just before finalization. Current RPC
 finality is not used to bound recovery of previously stored, possibly orphaned
 events. EVM uses `finalized`; Starknet uses `l1_accepted`.

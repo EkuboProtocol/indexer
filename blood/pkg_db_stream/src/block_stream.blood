@@ -527,14 +527,25 @@ pub fn can_accept_pending_finalized(
     }
 }
 
-/// Verifies `verified_hash` against `pending_finalized` and promotes it to `state.finalized`.
+/// A replica may catch up between the snapshot and the finality read.
+/// Confirm the reconciled cursor *after* reading the candidate. A mismatch
+/// must leave finality pending so the next turn can replay the changed suffix.
 pub fn accept_pending_finalized(
     mut state: BlockStreamState,
-    verified_hash: uint.U256,
+    candidate: Option<pkg_types.ChainHead>,
+    cursor_after: Option<pkg_types.ChainHead>,
 ) fails { pkg_types.IndexerError } {
     let .Some(pending) = state.pending_finalized else { return }
-    if verified_hash != pending.hash {
+    let canonical = require_valid_header(candidate, pending.number, false)?
+    if canonical.hash != pending.hash {
         fail pkg_types.IndexerError.Rpc("Finalized block disagrees with the canonical chain")
+    }
+    if pending.number > state.cursor_block { return }
+    if pending.number == state.cursor_block {
+        if state.cursor_hash != .Some(canonical.hash) { return }
+    } else {
+        let .Some(tip) = cursor_after else { return }
+        if tip.number != state.cursor_block || state.cursor_hash != .Some(tip.hash) { return }
     }
     let accepted = pending.clone_val()
     state.finalized = .Some(accepted)
