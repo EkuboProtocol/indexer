@@ -8,9 +8,8 @@ priv fn sn_blocks_to_digests(blocks: [pkg_types.StreamStarknetBlock]) -> Map<i64
     for i in 0u64..blocks.len() {
         let b = blocks[i]
         out.insert(b.header.number, pkg_types.BlockDigest {
-            hash_hex: b.header.hash_hex.clone(),
             hash: b.header.hash,
-            log_count: b.logs.len(),
+            event_count: pkg_starknet.get_planned_events(b),
         })
     }
     out
@@ -312,7 +311,6 @@ priv fn run_starknet_locked_loop(
     let last_block_received_ms = pkg_price_monitor.now_epoch_ms()
     watchdog.touch(last_block_received_ms)
     let blocks_indexed_count: i64 = 0i64
-    let reorg_retries: u32 = 0u32
     let rebuild_filters = false
 
     while !cancel.is_cancelled() {
@@ -632,30 +630,9 @@ priv fn run_starknet_locked_loop(
                     // `reconcileSnapshot`
                     let digests = sn_blocks_to_digests(all_blocks.view_of())
                     let rollback_cursor_opt: Option<pkg_types.IndexerCursor> = if !cursor_changed {
-                        let was_seeded = state.seeded
-                        let rb = pkg_db_stream.reconcile_window(mut state, digests, plan_win.from, plan_win.to)
-                        if !was_seeded && (rb is .None) {
-                            let check_to = std.num.min<i64>(plan_win.to, state.cursor_block)
-                            if check_to >= plan_win.from {
-                                let floor = starting_cursor_block + 1i64
-                                let query_from = std.num.max<i64>(plan_win.from, floor)
-                                let stored_hashes = pkg_db_stream.dao_load_stored_block_hashes(
-                                    mut conn,
-                                    chain_id,
-                                    query_from,
-                                    check_to,
-                                )?
-                                if pkg_db_stream.first_unstored_block(digests, stored_hashes, query_from, check_to) is .Some(missing_blk) {
-                                    .Some(pkg_db_stream.rollback_to(mut state, missing_blk))
-                                } else {
-                                    .None
-                                }
-                            } else {
-                                .None
-                            }
-                        } else {
-                            rb
-                        }
+                        pkg_db_stream.reconcile_stored_window(
+                            mut conn, chain_id, mut state, digests, plan_win, starting_cursor_block,
+                        )?
                     } else {
                         match pkg_db_stream.find_common_emitted_block(state, digests) {
                             .Some(common_blk) => .Some(pkg_db_stream.rollback_to(mut state, common_blk + 1i64)),
@@ -677,7 +654,12 @@ priv fn run_starknet_locked_loop(
                         }
                     }
 
-                    if rollback_cursor_opt is .Some(inv_cur) {
+                    if rollback_cursor_opt is .Some(rollback) {
+                        let inv_cur = if rollback.unique_key.is_none() && rollback.order_key > 0i64 {
+                            let landing = adapter.fetch_block(rollback.order_key)?
+                            let tip = adapter.fetch_block(current_cursor.order_key)?
+                            pkg_db_stream.anchor_empty_landing(mut state, current_cursor, landing, tip)?
+                        } else { rollback }
                         let prev_blk = current_cursor.order_key
                         log_worker_warn(
                             wtag,
@@ -735,12 +717,12 @@ priv fn run_starknet_locked_loop(
 
                     for fi in 0u64..fresh_blocks.len() {
                         let blk = fresh_blocks[fi].clone()
+                        let planned = pkg_starknet.get_planned_events(blk).to_i32()
                         pkg_db_stream.record_emitted_block(
                             mut state,
                             blk.header.number,
                             blk.header.hash,
-                            blk.header.hash_hex.clone(),
-                            blk.logs.len(),
+                            planned.to_u64(),
                             pkg_price_monitor.now_epoch_ms(),
                         )
                         last_block_received_ms = pkg_price_monitor.now_epoch_ms()
@@ -749,7 +731,6 @@ priv fn run_starknet_locked_loop(
                             order_key: blk.header.number,
                             unique_key: .Some(blk.header.hash),
                         }
-                        let planned = pkg_starknet.get_planned_events(blk).to_i32()
                         let head_rec = blk.header.to_block_head()
                         let prev_cursor = current_cursor
                         pkg_db_stream.runtime_begin_block_tx(
@@ -998,45 +979,6 @@ priv fn run_starknet_locked_loop(
                     if err is .RollbackRefused(ref_msg) {
                         log_worker_warn(wtag, "Rollback refused: ${ref_msg}", env)
                         fail err
-                    }
-                    if is_non_canonical_cursor_err(err) {
-                        let prev_blk = current_cursor.order_key
-                        let (next_cur, next_retries) = pkg_db_stream.runtime_recover_non_canonical_cursor(
-                            mut conn,
-                            chain_id,
-                            current_cursor,
-                            reorg_retries,
-                            "${err}",
-                        )?
-                        log_worker_warn(
-                            wtag,
-                            "Non-canonical cursor recovery stepped back from block ${prev_blk} to block ${next_cur.order_key} (retry=${next_retries})",
-                            env,
-                        )
-                        current_cursor = next_cur
-                        reorg_retries = next_retries
-                        proc_state.pending_position_fees_collected = .None
-                        if launchy_enabled {
-                            launchy_ready = pkg_db_stream.dao_has_ready_launchy_coverage(
-                                mut conn,
-                                chain_id,
-                                pkg_starknet.LAUNCHY_CORE,
-                            )?
-                            if !launchy_ready {
-                                let cap_opt: Option<i64> = pkg_db_stream.dao_open_launchy_capture(
-                                    mut conn,
-                                    chain_id,
-                                    pkg_starknet.LAUNCHY_START,
-                                    current_cursor,
-                                ) ?? .None
-                                capture_boundary = cap_opt
-                                capture_healthy = cap_opt is .Some(_)
-                            } else {
-                                capture_boundary = .None
-                                capture_healthy = false
-                            }
-                        }
-                        continue
                     }
                     fail err
                 }

@@ -1,3 +1,4 @@
+import { countFilterMatches } from "./_shared/blockStream";
 import type { EventKey } from "./_shared/eventKey";
 import { logger } from "./_shared/logger";
 import { parseCommonBlockHeader } from "./_shared/parseBlockHeader";
@@ -187,19 +188,11 @@ export async function createStarknetEntrypoint(
           ),
           maxLogRangeBlocks: positiveInt("GET_LOGS_RANGE_SIZE", 500),
           reorgWindowSeconds: positiveInt("REORG_WINDOW_SECONDS", 120),
-          heartbeatIntervalMs: Number(
-            streamOptions.heartbeatInterval.seconds * 1000n,
-          ),
           onWarning: (message, detail) => logger.warn({ message, ...detail }),
         },
       });
     },
-    getPlannedEvents(block: StarknetStreamBlock) {
-      return block.logs.reduce(
-        (total, event) => total + (event.filterIds?.length ?? 0),
-        0,
-      );
-    },
+    getPlannedEvents: countFilterMatches,
     async processBlock({ block, blockNumber, dao, previousCursor }) {
       let eventsProcessed = 0;
 

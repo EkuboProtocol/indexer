@@ -320,23 +320,6 @@ pub fn parse_rpc_envelope(body: str) -> std.json.Cursor fails { pkg_types.Indexe
 // JSON-RPC request builders (using `std.json.Writer` where helpful / clean escaping)
 // ---------------------------------------------------------------------------
 
-priv fn push_json_string(mut out: str, s: str) {
-    let buf = std.bytes.Bytes.with_capacity(s.len() + 4u64)
-    buf.push_byte('"')
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b == '"' {
-            buf.push_str("\\\"")
-        } else if b == '\\' {
-            buf.push_str("\\\\")
-        } else {
-            buf.push_byte(b)
-        }
-    }
-    buf.push_byte('"')
-    out.push(buf.to_str() ?? "\"\"")
-}
-
 pub fn build_chain_id_request() -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}"
 }

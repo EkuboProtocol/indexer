@@ -21,9 +21,8 @@ priv fn mk_head(number: i64, hash_val: u64, ts_ms: i64) -> pkg_types.ChainHead {
 priv fn mk_digest(hash_val: u64, log_count: u64) -> pkg_types.BlockDigest {
     let h = u256_of(hash_val)
     pkg_types.BlockDigest {
-        hash_hex: abi.format_hex_u256(h),
         hash: h,
-        log_count,
+        event_count: log_count,
     }
 }
 
@@ -260,46 +259,46 @@ test "stream endpoints validation and alchemy cap" {
 }
 
 test "rpc record validation and representable index" {
-    let idx0 = require_representable_index(0i64, 10i64, "log index")?
-    assert(idx0 == 0i64)
-    let idx_max = require_representable_index(65_535i64, 10i64, "log index")?
-    assert(idx_max == 65_535i64)
+    let idx0 = pkg_types.require_representable_index(0i64, 10i64, "log index")?
+    assert(idx0 == 0i32)
+    let idx_max = pkg_types.require_representable_index(65_535i64, 10i64, "log index")?
+    assert(idx_max == 65_535i32)
     let bad_idx = false
-    let _ = try { require_representable_index(65_536i64, 10i64, "log index")? } catch {
-        pkg_types.IndexerError.Validation(_) => { bad_idx = true; 0i64 }
-        _ => 0i64
+    let _ = try { pkg_types.require_representable_index(65_536i64, 10i64, "log index")? } catch {
+        pkg_types.IndexerError.Validation(_) => { bad_idx = true; 0i32 }
+        _ => 0i32
     }
     assert(bad_idx)
 
     let seen_tok = Set.new<str>()
     let tok_ok = try {
-        check_continuation_token(.None, mut seen_tok)?
-        check_continuation_token(.Some("p1"), mut seen_tok)?
+        pkg_types.check_continuation_token(.None, mut seen_tok)?
+        pkg_types.check_continuation_token(.Some("p1"), mut seen_tok)?
         true
     } catch { _ => false }
     assert(tok_ok)
     let tok_dup = false
-    let _ = try { check_continuation_token(.Some("p1"), mut seen_tok)? } catch {
+    let _ = try { pkg_types.check_continuation_token(.Some("p1"), mut seen_tok)? } catch {
         pkg_types.IndexerError.Rpc(_) => { tok_dup = true }
         _ => ()
     }
     assert(tok_dup)
 
-    let seen_ev = Map.new<str, str>()
+    let seen_ev = Map.new<str, uint.U256>()
     let ev_ok = try {
-        record_event_identity(mut seen_ev, 10i64, u256_of(0xaau64), "0:0")?
-        record_event_identity(mut seen_ev, 10i64, u256_of(0xaau64), "0:1")?
+        pkg_types.record_event_identity(mut seen_ev, 10i64, u256_of(0xaau64), "0:0")?
+        pkg_types.record_event_identity(mut seen_ev, 10i64, u256_of(0xaau64), "0:1")?
         true
     } catch { _ => false }
     assert(ev_ok)
     let mixed = false
-    let _ = try { record_event_identity(mut seen_ev, 10i64, u256_of(0xbbu64), "0:2")? } catch {
+    let _ = try { pkg_types.record_event_identity(mut seen_ev, 10i64, u256_of(0xbbu64), "0:2")? } catch {
         pkg_types.IndexerError.Rpc(msg) => { assert(msg.contains("Mixed")); mixed = true }
         _ => ()
     }
     assert(mixed)
     let dup_pos = false
-    let _ = try { record_event_identity(mut seen_ev, 10i64, u256_of(0xaau64), "0:1")? } catch {
+    let _ = try { pkg_types.record_event_identity(mut seen_ev, 10i64, u256_of(0xaau64), "0:1")? } catch {
         pkg_types.IndexerError.Rpc(msg) => { assert(msg.contains("Duplicate")); dup_pos = true }
         _ => ()
     }
@@ -373,8 +372,8 @@ test "block stream seed gap rollback and finality ordering" {
     assert(st.emitted.len() == 2u64)
 
     // One-sided gap check finds block 98 missing from store
-    let stored = Map.new<i64, uint.U256>()
-    stored.insert(95i64, u256_of(95u64))
+    let stored = Map.new<i64, pkg_types.BlockDigest>()
+    stored.insert(95i64, mk_digest(95u64, 1u64))
     assert(first_unstored_block(digests, stored, 90i64, 100i64) == .Some(98i64))
 
     // Rollback preserves landing block hash when recorded
@@ -602,4 +601,61 @@ test "run_migrations disables worker io_timeout_ms during slow DDL and restores 
         let _ = try std.sys.Fs.remove_tree(tmp_dir)
         assert(ok_client)
     }
+}
+
+test "lagging replica cannot seed a partial restart window" {
+    let opts = block_stream_defaults()
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(u256_of(100u64)) }, opts, 0i64)?
+    assert(window_for_with_range_cap(st, 98i64, opts) is .None)
+}
+
+test "deep rewind compares the replayed suffix and drops stale head hints" {
+    let opts = block_stream_defaults()
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 1000i64, unique_key: .Some(u256_of(1000u64)) }, opts, 0i64)?
+    st.seeded = true
+    st.retained_from = 990i64
+    st.last_head_hash = st.cursor_hash
+    let _ = rollback_to(mut st, 901i64)
+    assert(st.retained_from == 901i64)
+    assert(st.last_head_hash is .None)
+    finish_tick(mut st, 910i64, u256_of(910u64), opts)
+    let next = Map.new<i64, pkg_types.BlockDigest>()
+    next.insert(905i64, mk_digest(905u64, 1u64))
+    let inv = reconcile_window(mut st, next, 900i64, 911i64)
+    assert(inv is .Some(_))
+    assert(st.cursor_block == 904i64)
+}
+
+test "failover discards pending provider finality and requests a fresh reading" {
+    let st = init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .None }, block_stream_defaults(), 0i64)?
+    assert(record_pending_finalized(mut st, mk_head(101i64, 101u64, 1_000i64), 1_000i64))
+    on_endpoint_switched(mut st)
+    assert(st.pending_finalized is .None)
+    assert(st.last_finalized_refresh_ms == 0i64)
+}
+
+test "restart checks filter counts in one direction, including multi-match logs" {
+    let digests = Map.new<i64, pkg_types.BlockDigest>()
+    digests.insert(99i64, mk_digest(99u64, 2u64))
+    let stored = Map.new<i64, pkg_types.BlockDigest>()
+    stored.insert(99i64, mk_digest(99u64, 1u64))
+    assert(first_unstored_block(digests, stored, 90i64, 100i64) == .Some(99i64))
+    stored.insert(99i64, mk_digest(99u64, 3u64))
+    assert(first_unstored_block(digests, stored, 90i64, 100i64) is .None)
+}
+
+test "empty landing retains a hash only while the original cursor still verifies" {
+    let prev = pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(u256_of(100u64)) }
+    let st = init_stream_state(prev, block_stream_defaults(), 0i64)?
+    let _ = rollback_to(mut st, 99i64)
+    let target = mk_head(98i64, 98u64, 1_000i64)
+    let stale = try {
+        let _ = anchor_empty_landing(mut st, prev, .Some(target.clone_val()), .Some(mk_head(100i64, 999u64, 2_000i64)))?
+        false
+    } catch { e => e is .StaleSnapshot(_) }
+    assert(stale)
+    assert(st.cursor_hash is .None)
+    let anchored = anchor_empty_landing(mut st, prev, .Some(target), .Some(mk_head(100i64, 100u64, 2_000i64)))?
+    assert(anchored.unique_key == .Some(u256_of(98u64)))
+    assert(st.cursor_hash == anchored.unique_key)
 }

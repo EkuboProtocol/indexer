@@ -24,7 +24,7 @@ test("compute reward period distributes rewards across lockers", async () => {
     const poolKeyId = await seedPoolKey(client);
     await seedSwaps(client, poolKeyId);
     await seedPositions(client, poolKeyId);
-    const { campaignId, rewardPeriodId } = await seedCampaign(client);
+    const { rewardPeriodId } = await seedCampaign(client);
 
     const {
       rows: [{ rows_inserted }],

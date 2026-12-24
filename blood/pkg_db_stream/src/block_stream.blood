@@ -220,7 +220,9 @@ pub fn window_for_with_range_cap(
         .Some(cap) => if cap >= win.from && cap < win.to { cap } else { win.to },
         .None => win.to,
     }
-    if win.from > to {
+    // Wait for the replica to serve the full overlap. A partial seed would
+    // misclassify the unseen suffix as new events on the next poll.
+    if win.from > to || to < state.cursor_block {
         .None
     } else {
         .Some(StreamWindow { from: win.from, to })
@@ -304,7 +306,7 @@ pub fn first_divergent_block(
             .None => a_opt.is_none(),
             .Some(b) => match a_opt {
                 .None => false,
-                .Some(a) => b.hash == a.hash && b.log_count == a.log_count,
+                .Some(a) => b.hash == a.hash && b.event_count == a.event_count,
             },
         }
         if !same {
@@ -337,7 +339,7 @@ pub fn first_divergent_block(
 /// mismatched in `stored`.
 pub fn first_unstored_block(
     digests: Map<i64, pkg_types.BlockDigest>,
-    stored: Map<i64, uint.U256>,
+    stored: Map<i64, pkg_types.BlockDigest>,
     from: i64,
     to: i64,
 ) -> Option<i64> {
@@ -350,7 +352,8 @@ pub fn first_unstored_block(
         }
         let .Some(digest) = digests.get_view(bn) else { continue }
         let matched = match stored.get_view(bn) {
-            .Some(sh) => sh == digest.hash,
+            // A smaller current filter set must not erase historical rows.
+            .Some(sh) => sh.hash == digest.hash && sh.event_count >= digest.event_count,
             .None => false,
         }
         if !matched {
@@ -375,9 +378,8 @@ pub fn seed_window(
         if bn <= state.cursor_block {
             if digests.get_view(bn) is .Some(d) {
                 state.emitted.insert(bn, pkg_types.BlockDigest {
-                    hash_hex: d.hash_hex.clone(),
                     hash: d.hash,
-                    log_count: d.log_count,
+                    event_count: d.event_count,
                 })
             }
         }
@@ -417,6 +419,16 @@ pub fn rollback_to(mut state: BlockStreamState, block: i64) -> pkg_types.Indexer
         let _ = state.emitted.remove(to_remove[i])
     }
     let landing_block = block - 1i64
+    // The suffix will be emitted again even if it was below the old retention floor.
+    state.retained_from = std.num.min<i64>(state.retained_from, block)
+    state.last_head_hash = .None
+    state.range_cap = .None
+    if state.finalized is .Some(fin) {
+        if fin.number > landing_block {
+            state.finalized = .None
+            state.finalized_emitted = 0i64
+        }
+    }
     state.cursor_block = landing_block
     let landing_hash: Option<uint.U256> = match state.emitted.get_view(landing_block) {
         .Some(d) => .Some(d.hash),
@@ -431,15 +443,13 @@ pub fn record_emitted_block(
     mut state: BlockStreamState,
     block_number: i64,
     hash: uint.U256,
-    hash_hex: str,
-    log_count: u64,
+    event_count: u64,
     now_ms: i64,
 ) {
     state.quiet_polls = 0i64
     state.emitted.insert(block_number, pkg_types.BlockDigest {
-        hash_hex: hash_hex.clone(),
         hash,
-        log_count,
+        event_count,
     })
     state.last_heartbeat_ms = now_ms
 }
@@ -604,6 +614,8 @@ pub fn clear_read_failures(mut state: BlockStreamState) {
 /// Clears endpoint-specific observations when `StickyRpc` switches endpoints, keeping failure streak.
 pub fn on_endpoint_switched(mut state: BlockStreamState) {
     state.last_head = .None
+    state.pending_finalized = .None
+    state.last_finalized_refresh_ms = 0i64
     state.last_read_failed = false
     state.range_cap = .None
 }
@@ -647,6 +659,23 @@ pub fn reconcile_window(
     .Some(rollback_to(mut state, divergent))
 }
 
+/// If a rollback lands on an empty block, bind its hash to the prefix
+/// that was checked by the snapshot. Never attach a new fork to old rows.
+pub fn anchor_empty_landing(
+    mut state: BlockStreamState,
+    previous: pkg_types.IndexerCursor,
+    landing: Option<pkg_types.ChainHead>,
+    rechecked: Option<pkg_types.ChainHead>,
+) -> pkg_types.IndexerCursor fails { pkg_types.IndexerError } {
+    let target = require_valid_header(landing, state.cursor_block, true)?
+    let tip = require_valid_header(rechecked, previous.order_key, true)?
+    if previous.unique_key != .Some(tip.hash) {
+        fail pkg_types.IndexerError.StaleSnapshot("Cursor changed while verifying rollback target")
+    }
+    state.cursor_hash = .Some(target.hash)
+    pkg_types.IndexerCursor { order_key: target.number, unique_key: .Some(target.hash) }
+}
+
 /// Highest block number present in both `state.emitted` and `digests` with matching hash and log count.
 pub fn find_common_emitted_block(
     state: BlockStreamState,
@@ -658,7 +687,7 @@ pub fn find_common_emitted_block(
         let bn = keys[i]
         let .Some(old) = state.emitted.get_view(bn) else { continue }
         let .Some(next) = digests.get_view(bn) else { continue }
-        if old.hash == next.hash && old.log_count == next.log_count {
+        if old.hash == next.hash && old.event_count == next.event_count {
             best = match best {
                 .None => .Some(bn),
                 .Some(cur) => if bn > cur { .Some(bn) } else { .Some(cur) },
@@ -690,7 +719,7 @@ pub fn require_valid_header(
 
 pub fn validate_range_block_order(
     block_numbers: [i64],
-    log_counts: [u64],
+    event_counts: [u64],
     block_hashes: [uint.U256],
     from: i64,
     anchor: pkg_types.ChainHead,
@@ -698,8 +727,8 @@ pub fn validate_range_block_order(
     let previous = from - 1i64
     for i in 0u64..block_numbers.len() {
         let bn = block_numbers[i]
-        require_block_in_range(bn, from, anchor.number)?
-        if bn <= previous || log_counts[i] == 0u64 {
+        pkg_types.require_block_in_range(bn, from, anchor.number)?
+        if bn <= previous || event_counts[i] == 0u64 {
             fail pkg_types.IndexerError.Rpc("RPC range must contain ordered, distinct event-bearing blocks")
         }
         if bn == anchor.number && block_hashes[i] != anchor.hash {

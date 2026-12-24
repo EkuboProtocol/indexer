@@ -9,6 +9,7 @@ import {
 import { StaleSnapshotError } from "../_shared/blockSnapshot";
 import {
   createBlockStream,
+  countFilterMatches,
   requireRepresentableIndex,
   type BlockStreamOptions,
   type ChainAdapter,
@@ -291,6 +292,7 @@ export function createStarknetAdapter({
 
   return {
     label: "starknet",
+    countEvents: countFilterMatches,
 
     fetchHead: () => fetchHeader("latest"),
 
@@ -342,6 +344,8 @@ export function createStarknetAdapter({
             throw error;
           });
 
+        if (!Array.isArray(page?.events))
+          throw new Error("starknet_getEvents events must be an array");
         for (const event of page.events) {
           requireBlockInRange(event.block_number!, from, to);
           if (event.block_hash == null)

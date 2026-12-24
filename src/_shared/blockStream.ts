@@ -33,11 +33,13 @@ export type StreamMessage<TEvent> =
   | { _tag: "invalidate"; invalidate: { cursor: IndexerCursor } }
   | {
       _tag: "data";
-      data: { endCursor: IndexerCursor; data: StreamBlock<TEvent>[] };
+      data: { endCursor: IndexerCursor; data: [StreamBlock<TEvent>] };
     };
 
 export interface ChainAdapter<TEvent> {
   readonly label: string;
+  /** blocks.num_events counts filter matches, which can exceed the number of logs. */
+  countEvents?(block: StreamBlock<TEvent>): number;
 
   fetchHead(): Promise<ChainHead | null>;
 
@@ -194,14 +196,21 @@ export function requireRepresentableIndex(
   return eventIndex;
 }
 
+export function countFilterMatches(
+  block: StreamBlock<{ filterIds: number[] }>,
+): number {
+  return block.logs.reduce((total, event) => total + event.filterIds.length, 0);
+}
+
 export function digestBlocks<TEvent>(
   blocks: StreamBlock<TEvent>[],
+  countEvents?: ChainAdapter<TEvent>["countEvents"],
 ): Map<number, BlockDigest> {
   const digests = new Map<number, BlockDigest>();
   for (const block of blocks) {
     digests.set(Number(block.header.blockNumber), {
       hash: block.header.blockHash,
-      logCount: block.logs.length,
+      logCount: countEvents?.(block) ?? block.logs.length,
     });
   }
   return digests;
@@ -407,12 +416,15 @@ function rollbackTo<TEvent>(
     if (key >= block) state.emitted.delete(key);
   }
   state.cursorBlock = block - 1;
+  state.retainedFrom = Math.min(state.retainedFrom, block);
+  state.lastHeadHash = "";
+  state.rangeCap = null;
+  if (state.finalized && state.finalized.number >= block) {
+    state.finalized = null;
+    state.finalizedEmitted = 0;
+  }
 
-  // Carry the hash when the block we land on is one we recorded. Without it the
-  // stored cursor has no `unique_key`, and a restart in the window between this
-  // rollback and the next data message would skip the canonicality check
-  // entirely -- right after the one event that makes it worth doing. Only
-  // event-bearing blocks are in `emitted`, so this is best-effort by nature.
+  // The adapter verifies an empty landing before the invalidate is published.
   const landing = state.emitted.get(block - 1);
   state.cursorHash = landing?.hash ?? null;
 
@@ -633,7 +645,8 @@ async function planRead<TEvent>(
     state.rangeCap !== null && state.rangeCap >= from
       ? Math.min(windowTo, state.rangeCap)
       : windowTo;
-  return from > to ? null : { from, to, head };
+  // A partial restart window would silently seed the unseen suffix as empty.
+  return from > to || to < state.cursorBlock ? null : { from, to, head };
 }
 
 function maybeRollback<TEvent>(
@@ -704,7 +717,11 @@ async function reconcileWindow<TEvent>(
 export type LoadStoredBlocks = (
   from: number,
   to: number,
-) => Promise<{ from: number; hashes: Map<number, string> }>;
+) => Promise<{
+  from: number;
+  hashes: Map<number, string>;
+  counts?: Map<number, number>;
+}>;
 
 /**
  * The lowest block at or below the cursor that carries events on chain but is
@@ -720,13 +737,20 @@ export function firstUnstoredBlock(
   stored: Map<number, string>,
   from: number,
   to: number,
+  counts?: Map<number, number>,
 ): number | undefined {
   let lowest: number | undefined;
   for (const [blockNumber, digest] of digests) {
     if (blockNumber < from || blockNumber > to) continue;
     const hash = stored.get(blockNumber);
-    if (hash !== undefined && sameHash(hash, digest.hash)) continue;
-    if (lowest === undefined || blockNumber < lowest) lowest = blockNumber;
+    const count = counts?.get(blockNumber);
+    if (
+      hash !== undefined &&
+      sameHash(hash, digest.hash) &&
+      (count === undefined || count >= digest.logCount)
+    )
+      continue;
+    lowest = Math.min(lowest ?? blockNumber, blockNumber);
   }
   return lowest;
 }
@@ -762,6 +786,7 @@ async function verifySeedAgainstStore<TEvent>(
     stored.hashes,
     Math.max(plan.from, stored.from),
     to,
+    stored.counts,
   );
   if (missing === undefined) return null;
   opts.onWarning?.(
@@ -863,13 +888,14 @@ export function initStreamState(
 async function* emitFresh<TEvent>(
   state: StreamState,
   fresh: StreamBlock<TEvent>[],
+  countEvents?: ChainAdapter<TEvent>["countEvents"],
 ): AsyncGenerator<StreamMessage<TEvent>> {
   if (fresh.length > 0) state.quietPolls = 0;
 
   for (const block of fresh) {
     state.emitted.set(Number(block.header.blockNumber), {
       hash: block.header.blockHash,
-      logCount: block.logs.length,
+      logCount: countEvents?.(block) ?? block.logs.length,
     });
     state.lastHeartbeat = Date.now();
     yield dataMessage(block);
@@ -952,6 +978,29 @@ async function checkStartingCursor<TEvent>(
   return { _tag: "invalidate", invalidate: { cursor } };
 }
 
+async function anchorEmptyLanding<T>(
+  adapter: ChainAdapter<T>,
+  state: StreamState,
+  previous: { number: number; hash: string },
+  rollback: Extract<StreamMessage<T>, { _tag: "invalidate" }>,
+) {
+  const target = requireHeader(
+    await adapter.fetchBlock(state.cursorBlock),
+    state.cursorBlock,
+  );
+  const tip = requireHeader(
+    await adapter.fetchBlock(previous.number),
+    previous.number,
+  );
+  if (!sameHash(tip.hash, previous.hash)) {
+    throw new StaleSnapshotError(
+      "Cursor changed while verifying rollback target",
+    );
+  }
+  state.cursorHash = target.hash;
+  rollback.invalidate.cursor.uniqueKey = target.hash;
+}
+
 async function reconcileSnapshot<T>(
   args: CreateBlockStreamArgs<T>,
   state: StreamState,
@@ -959,15 +1008,30 @@ async function reconcileSnapshot<T>(
   plan: { from: number; to: number },
   opts: Resolved,
 ): Promise<StreamMessage<T> | null> {
-  const digests = digestBlocks(snapshot.blocks);
+  const digests = digestBlocks(snapshot.blocks, args.adapter.countEvents);
   if (!snapshot.cursorChanged) {
-    return reconcileWindow<T>(
+    const { cursorBlock, cursorHash } = state;
+    const rollback = await reconcileWindow<T>(
       state,
       digests,
       plan,
       opts,
       args.loadStoredBlocks,
     );
+    if (
+      rollback?._tag === "invalidate" &&
+      cursorHash &&
+      !state.cursorHash &&
+      state.cursorBlock > 0
+    ) {
+      await anchorEmptyLanding(
+        args.adapter,
+        state,
+        { number: cursorBlock, hash: cursorHash },
+        rollback,
+      );
+    }
+    return rollback;
   }
 
   // A matching stored block proves the whole ancestry beneath it, even when
@@ -1141,6 +1205,8 @@ async function selectEndpoint<TEvent>(
   });
   if (switched) {
     state.lastHead = null;
+    state.pendingFinalized = null;
+    state.lastFinalizedRefresh = 0;
     state.lastReadFailed = false;
     state.rangeCap = null;
   }
@@ -1232,7 +1298,7 @@ export async function* createBlockStream<TEvent>(
     const { fresh, anchor } = snapshot;
     const completedPlan = { ...plan, head: anchor };
     const tail = tailMessage(state, fresh, anchor);
-    yield* emitFresh(state, fresh);
+    yield* emitFresh(state, fresh, adapter.countEvents);
     if (tail) yield tail;
 
     finishTick(state, completedPlan, opts);

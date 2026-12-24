@@ -10,7 +10,6 @@ import {
   GUARD,
   LAUNCHY_CHAIN,
   LAUNCHY_START,
-  TOKEN_CLASS,
   deployments,
 } from "../src/starknet/launchyDeployments";
 import {

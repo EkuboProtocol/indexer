@@ -27,7 +27,6 @@ pub enum IndexerError {
     Db(str)
     Rpc(str)
     StaleSnapshot(str)
-    NonCanonicalCursor(str)
     RollbackRefused(str)
     Decode(str)
     Validation(str)
@@ -104,9 +103,9 @@ pub fn ChainHead.to_block_head(h: ChainHead) -> BlockHead {
 
 @derive(Eq, Show)
 pub struct BlockDigest {
-    pub hash_hex: str
     pub hash: uint.U256
-    pub log_count: u64
+    /// Number of matched filter hits, the unit stored in blocks.num_events.
+    pub event_count: u64
 }
 
 @derive(Copy, Eq, Show)

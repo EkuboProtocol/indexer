@@ -159,7 +159,10 @@ Chainlink jobs are disabled when the interval is zero/unset or the config is emp
 
 ## Block streams
 
-EVM and Starknet share `src/_shared/blockStream.ts`. The adapters read filtered
+Production EVM and Starknet workers share the Blood stream core in
+`blood/pkg_db_stream`. The TypeScript reference workers share
+`src/_shared/blockStream.ts`. See the [correctness argument and RPC evidence](docs/INDEXING-ENGINE-CORRECTNESS.md).
+The adapters read filtered
 ranges of events; only event-bearing blocks need event processing. Empty ranges
 still write a durable cursor and head, without inserting empty `blocks` rows.
 
@@ -275,11 +278,11 @@ hash matches. Without a verified checkpoint it rebuilds from the configured init
 boundary (block zero if none is supplied), rather than guessing a rewind depth.
 An unavailable checkpoint stops recovery.
 
-Startup verifies the persisted cursor before seeding the window. If its hash is
+Startup verifies the persisted cursor and waits for a head covering it before seeding the window. If its hash is
 missing, recovery replays from verified stored history. A second check during the
 range catches a reorg between startup verification and seeding. The seeded window
 is then checked against the `blocks` table: an event-bearing block at or below the
-cursor that is missing from it, or stored under another hash, is rolled back and
+cursor that is missing, has a different hash, or contains fewer filter matches than the new read is rolled back and
 re-indexed. Without that, a block skipped just before a restart -- a provider
 whose log index lagged its head for one read -- was adopted as already emitted and
 lost for good (EKU-272, Ethereum block 25739240). Adding a filter address and restarting

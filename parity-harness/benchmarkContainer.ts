@@ -24,7 +24,6 @@ import { startPgContainer } from "./pgContainer";
 import {
   buildChainlinkMulticallResponse,
   FIXED_CG_UPDATED_AT,
-  PRICE_SYNC_EXCLUDED,
   PRICE_SYNC_USDC,
   PRICE_SYNC_WBTC,
   PRICE_SYNC_WETH,

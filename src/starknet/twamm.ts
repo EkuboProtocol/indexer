@@ -41,7 +41,6 @@ export const parseStateKey = combineParsers({
   token1: { index: 1, parser: parseAddress },
   fee: { index: 2, parser: parseU128 },
 });
-export type StateKey = GetParserType<typeof parseStateKey>;
 
 export const parseVirtualOrdersExecuted = combineParsers({
   key: { index: 0, parser: parseStateKey },

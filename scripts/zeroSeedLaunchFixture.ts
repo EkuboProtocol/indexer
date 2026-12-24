@@ -85,7 +85,6 @@ const FEE_5 = 922337203685477580n;
 const FEE_03 = 55340232221128654n;
 // The highest Q0.64 rate, 2^64 - 1: just under 100%.
 const FEE_MAX = 2n ** 64n - 1n;
-const SPACING = 100;
 const WIDTH = 4605200;
 const ASK_18_18 = -13815500;
 const REQUESTED_SUPPLY = 1_000_000_000n * 10n ** 18n;

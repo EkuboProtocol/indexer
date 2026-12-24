@@ -1,4 +1,3 @@
-import type { Sql } from "postgres";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Hex } from "viem";
@@ -9,7 +8,6 @@ import {
   GUARD,
   GUARD_CLASS,
   LAUNCHY_CHAIN,
-  LAUNCHY_START,
   TOKEN_CLASS,
   deployments as LAUNCHY_DEPLOYMENTS,
 } from "../../src/starknet/launchyDeployments";

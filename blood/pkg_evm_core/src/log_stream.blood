@@ -3,7 +3,6 @@
 /// 1:1 parity with `src/evm/logStream.ts` and `src/_shared/rpcRecords.ts`.
 namespace pkg_evm_core
 
-pub const MAX_EVENT_INDEX: i64 = 65_536i64
 pub const MAX_ADDRESSES_PER_GET_LOGS: u64 = 1_000u64
 pub const DEFAULT_SUSPECT_LOG_COUNT: u64 = 10_000u64
 
@@ -85,61 +84,6 @@ pub fn DiscoveredAddresses.add_known_for_source(
         set.insert(addresses[i], true)
     }
     d.by_source.insert(move key, move set)
-}
-
-/// Checks `0 <= idx < 65536` matching `blockStream.ts::requireRepresentableIndex`.
-pub fn require_representable_index(
-    event_index: i64,
-    block_number: i64,
-    numbering: str,
-) -> i32 fails { pkg_types.IndexerError } {
-    if event_index < 0i64 || event_index >= MAX_EVENT_INDEX {
-        fail pkg_types.IndexerError.Validation(
-            "Block ${block_number} contains an event at index ${event_index}, which compute_event_id cannot represent (the limit is ${MAX_EVENT_INDEX}) for ${numbering}"
-        )
-    }
-    event_index.to_i32()
-}
-
-/// Checks `from <= block_number <= to` matching `rpcRecords.ts::requireBlockInRange`.
-pub fn require_block_in_range(
-    block_number: i64,
-    from_block: i64,
-    to_block: i64,
-) fails { pkg_types.IndexerError } {
-    if block_number < from_block || block_number > to_block {
-        fail pkg_types.IndexerError.Rpc(
-            "RPC returned block ${block_number} outside requested range ${from_block}..${to_block}"
-        )
-    }
-}
-
-/// Records `(block_number, block_hash, log_index)` matching `rpcRecords.ts::recordEventIdentity`.
-pub fn record_event_identity(
-    mut seen: Map<str, uint.U256>,
-    block_number: i64,
-    block_hash: uint.U256,
-    event_position: str,
-) fails { pkg_types.IndexerError } {
-    if block_number < 0i64 {
-        fail pkg_types.IndexerError.Rpc("Invalid event block number ${block_number}")
-    }
-    let block_key = "block:${block_number}"
-    match seen.get_view(block_key) {
-        .Some(held) => {
-            if held != block_hash {
-                fail pkg_types.IndexerError.Rpc("Mixed block hashes for block ${block_number}")
-            }
-        }
-        .None => {
-            seen.insert(block_key, block_hash)
-        }
-    }
-    let event_key = "${block_number}:${event_position}"
-    if seen.contains(event_key) {
-        fail pkg_types.IndexerError.Rpc("Duplicate event position ${event_key}")
-    }
-    seen.insert(event_key, block_hash)
 }
 
 priv fn named_address(
@@ -288,28 +232,6 @@ priv fn clone_u32_vec(xs: [u32]) -> Vec<u32> {
     out
 }
 
-priv fn sort_stream_logs_by_log_index(mut logs: Vec<pkg_types.StreamEvmLog>) {
-    let n = logs.len()
-    for i in 1u64..n {
-        let j = i
-        while j > 0u64 && logs[j - 1u64].log_index > logs[j].log_index {
-            logs.swap(j - 1u64, j)
-            j -= 1u64
-        }
-    }
-}
-
-priv fn sort_stream_blocks_by_number(mut blocks: Vec<pkg_types.StreamEvmBlock>) {
-    let n = blocks.len()
-    for i in 1u64..n {
-        let j = i
-        while j > 0u64 && blocks[j - 1u64].header.number > blocks[j].header.number {
-            blocks.swap(j - 1u64, j)
-            j -= 1u64
-        }
-    }
-}
-
 priv struct MatchedLogItem {
     block_header: pkg_types.ChainHead
     log: pkg_types.StreamEvmLog
@@ -416,9 +338,9 @@ pub fn group_logs_by_block(
             continue
         }
         let block_number = log.block_number
-        let tx_idx = require_representable_index(log.transaction_index, block_number, "the transaction index")?
-        let log_idx = require_representable_index(log.log_index, block_number, "the block-wide log index")?
-        record_event_identity(mut seen, block_number, log.block_hash, "${log_idx}")?
+        let tx_idx = pkg_types.require_representable_index(log.transaction_index, block_number, "the transaction index")?
+        let log_idx = pkg_types.require_representable_index(log.log_index, block_number, "the block-wide log index")?
+        pkg_types.record_event_identity(mut seen, block_number, log.block_hash, "${log_idx}")?
 
         let ts_ms: i64 = match log.block_timestamp_sec {
             .Some(s) => s * 1000i64,
@@ -537,6 +459,13 @@ pub fn fetch_logs_checked(
         ),
     }
     if logs.len() != suspect_log_count {
+        // Each accepted leaf must respect its own bounds before concatenation.
+        for i in 0u64..logs.len() {
+            pkg_types.require_block_in_range(logs[i].block_number, from_block, to_block)?
+            if logs[i].removed {
+                fail pkg_types.IndexerError.Rpc("eth_getLogs returned a removed log in a numbered range")
+            }
+        }
         return logs
     }
     if from_block == to_block {
@@ -580,17 +509,11 @@ pub fn fetch_logs_for_addresses(
         }
         start = end
     }
-    for i in 0u64..out.len() {
-        require_block_in_range(out[i].block_number, from_block, to_block)?
-        if out[i].removed {
-            fail pkg_types.IndexerError.Rpc("eth_getLogs returned a removed log in a numbered range")
-        }
-    }
     out
 }
 
 /// Exact parity with `logStream.ts::completeBlocks`:
-/// fills missing block timestamps (and `head`'s `baseFeePerGas`) via `eth_getBlockByNumber`,
+/// Completes every fresh event block from `eth_getBlockByNumber` or the anchor,
 /// verifying block number and block hash match the log read.
 pub fn complete_fresh_timestamps(
     endpoint: EvmRpcEndpoint,
@@ -599,19 +522,17 @@ pub fn complete_fresh_timestamps(
 ) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     for i in 0u64..blocks.len() {
         let number = blocks[i].header.number
-        if number != head.number && blocks[i].header.timestamp_ms > 0i64 {
-            continue
-        }
+        // A provider timestamp does not bind an intermediate log to this fork.
         let filled_opt: Option<pkg_types.ChainHead> = if number == head.number {
             .Some(head.clone_val())
         } else {
             evm_eth_get_block_by_number(endpoint, .Number(number))?
         }
         let .Some(filled) = filled_opt else {
-            fail pkg_types.IndexerError.Rpc("Could not verify event-bearing block ${number}")
+            fail pkg_types.IndexerError.StaleSnapshot("Could not verify event-bearing block ${number}")
         }
         if filled.number != number || filled.hash != blocks[i].header.hash {
-            fail pkg_types.IndexerError.Rpc(
+            fail pkg_types.IndexerError.StaleSnapshot(
                 "Block ${number} changed hash between log read (${blocks[i].header.hash_hex}) and header read (${filled.hash_hex})"
             )
         }

@@ -35,8 +35,6 @@ export const QUOTA_MAX_AGE_MS = 150 * 60_000;
 /** Consecutive definitive sweeps that make a finding, as `publicEndpointRules.ts`. */
 export const ENDPOINT_SUSTAIN_CHECKS = 2;
 export const QUOTER_LAG_SECONDS = 300;
-/** Reports dated further ahead than this are refused as a clock fault. */
-export const MAX_FUTURE_MS = 60_000;
 
 export type HeadLagReport =
   | {

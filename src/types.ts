@@ -1,4 +1,4 @@
-import type { LoadStoredBlocks } from "./_shared/blockStream";
+import type { LoadStoredBlocks, StreamMessage } from "./_shared/blockStream";
 import type {
   DAO,
   DiscoveredAddressSource,
@@ -14,7 +14,6 @@ export function isNetworkTypeValid(
 }
 
 export interface StreamOptions {
-  finality: "accepted";
   startingCursor: IndexerCursor;
   loadPreviousCursor?: (before: number) => Promise<IndexerCursor | null>;
   loadStoredBlocks?: LoadStoredBlocks;
@@ -22,10 +21,6 @@ export interface StreamOptions {
   loadDiscoveredAddresses?: (
     source: DiscoveredAddressSource,
   ) => Promise<`0x${string}`[]>;
-  heartbeatInterval: {
-    seconds: bigint;
-    nanos: number;
-  };
 }
 
 export interface PrepareStartupOptions {
@@ -38,7 +33,9 @@ export interface NetworkEntrypoint<TBlock> {
     cursor: IndexerCursor,
     options?: PrepareStartupOptions,
   ): Promise<void>;
-  createStream(streamOptions: StreamOptions): AsyncIterable<any>;
+  createStream(
+    streamOptions: StreamOptions,
+  ): AsyncIterable<StreamMessage<unknown>>;
   getPlannedEvents(block: TBlock): number;
   processBlock(params: {
     previousCursor?: IndexerCursor;

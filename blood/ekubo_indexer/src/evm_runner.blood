@@ -598,9 +598,8 @@ priv fn evm_blocks_to_digests(blocks: [pkg_types.StreamEvmBlock]) -> Map<i64, pk
     for i in 0u64..blocks.len() {
         let b = blocks[i]
         out.insert(b.header.number, pkg_types.BlockDigest {
-            hash_hex: b.header.hash_hex.clone(),
             hash: b.header.hash,
-            log_count: b.logs.len(),
+            event_count: get_evm_planned_events(b).to_u64(),
         })
     }
     out
@@ -630,15 +629,6 @@ priv fn evm_validate_range_blocks(
 
 priv fn is_stale_snapshot_err(e: pkg_types.IndexerError) -> bool {
     e is .StaleSnapshot(_)
-}
-
-priv fn is_non_canonical_cursor_err(e: pkg_types.IndexerError) -> bool {
-    match e {
-        .NonCanonicalCursor(_) => true,
-        .Rpc(msg) => msg.contains("Starting cursor is not canonical"),
-        .Validation(msg) => msg.contains("Starting cursor is not canonical"),
-        _ => false,
-    }
 }
 
 priv fn evm_common_stored_cursor(
@@ -968,9 +958,8 @@ priv fn run_evm_locked_loop(
     let last_block_received_ms = pkg_price_monitor.now_epoch_ms()
     watchdog.touch(last_block_received_ms)
     let blocks_indexed_count: i64 = 0i64
-    let reorg_retries: u32 = 0u32
 
-    while !cancel.is_cancelled() {
+    if !cancel.is_cancelled() {
             let iter_res: Result<(), pkg_types.IndexerError> = try {
                 let state = pkg_db_stream.init_stream_state(current_cursor, stream_opts, pkg_price_monitor.now_epoch_ms())?
                 // Seed known discovered addresses from DB once per stream run
@@ -1281,31 +1270,9 @@ priv fn run_evm_locked_loop(
                     // `reconcileSnapshot`
                     let digests = evm_blocks_to_digests(all_blocks.view_of())
                     let rollback_cursor_opt: Option<pkg_types.IndexerCursor> = if !cursor_changed {
-                        let was_seeded = state.seeded
-                        let rb = pkg_db_stream.reconcile_window(mut state, digests, plan_win.from, plan_win.to)
-                        if !was_seeded && (rb is .None) {
-                            // `verifySeedAgainstStore` (`first_unstored_block`)
-                            let check_to = std.num.min<i64>(plan_win.to, state.cursor_block)
-                            if check_to >= plan_win.from {
-                                let floor = starting_cursor_block + 1i64
-                                let query_from = std.num.max<i64>(plan_win.from, floor)
-                                let stored_hashes = pkg_db_stream.dao_load_stored_block_hashes(
-                                    mut conn,
-                                    chain_id,
-                                    query_from,
-                                    check_to,
-                                )?
-                                if pkg_db_stream.first_unstored_block(digests, stored_hashes, query_from, check_to) is .Some(missing_blk) {
-                                    .Some(pkg_db_stream.rollback_to(mut state, missing_blk))
-                                } else {
-                                    .None
-                                }
-                            } else {
-                                .None
-                            }
-                        } else {
-                            rb
-                        }
+                        pkg_db_stream.reconcile_stored_window(
+                            mut conn, chain_id, mut state, digests, plan_win, starting_cursor_block,
+                        )?
                     } else {
                         match pkg_db_stream.find_common_emitted_block(state, digests) {
                             .Some(common_blk) => .Some(pkg_db_stream.rollback_to(mut state, common_blk + 1i64)),
@@ -1327,7 +1294,12 @@ priv fn run_evm_locked_loop(
                         }
                     }
 
-                    if rollback_cursor_opt is .Some(inv_cur) {
+                    if rollback_cursor_opt is .Some(rollback) {
+                        let inv_cur = if rollback.unique_key.is_none() && rollback.order_key > 0i64 {
+                            let landing = rpc.eth_get_block_by_number(.Number(rollback.order_key))?
+                            let tip = rpc.eth_get_block_by_number(.Number(current_cursor.order_key))?
+                            pkg_db_stream.anchor_empty_landing(mut state, current_cursor, landing, tip)?
+                        } else { rollback }
                         let prev_blk = current_cursor.order_key
                         log_worker_warn(
                             wtag,
@@ -1370,12 +1342,12 @@ priv fn run_evm_locked_loop(
 
                     for fi in 0u64..fresh_blocks.len() {
                         let blk = fresh_blocks[fi].clone()
+                        let planned = get_evm_planned_events(blk)
                         pkg_db_stream.record_emitted_block(
                             mut state,
                             blk.header.number,
                             blk.header.hash,
-                            blk.header.hash_hex.clone(),
-                            blk.logs.len(),
+                            planned.to_u64(),
                             pkg_price_monitor.now_epoch_ms(),
                         )
                         last_block_received_ms = pkg_price_monitor.now_epoch_ms()
@@ -1384,7 +1356,6 @@ priv fn run_evm_locked_loop(
                             order_key: blk.header.number,
                             unique_key: .Some(blk.header.hash),
                         }
-                        let planned = get_evm_planned_events(blk)
                         let head_rec = blk.header.to_block_head()
                         pkg_db_stream.runtime_begin_block_tx(
                             mut conn,
@@ -1623,29 +1594,10 @@ priv fn run_evm_locked_loop(
                 }
             }
             match iter_res {
-                .Ok(()) => break,
+                .Ok(()) => (),
                 .Err(err) => {
                     if err is .RollbackRefused(ref_msg) {
                         log_worker_warn(wtag, "Rollback refused: ${ref_msg}", env)
-                        fail err
-                    }
-                    if is_non_canonical_cursor_err(err) {
-                        let prev_blk = current_cursor.order_key
-                        let (next_cur, next_retries) = pkg_db_stream.runtime_recover_non_canonical_cursor(
-                            mut conn,
-                            chain_id,
-                            current_cursor,
-                            reorg_retries,
-                            "${err}",
-                        )?
-                        log_worker_warn(
-                            wtag,
-                            "Non-canonical cursor recovery stepped back from block ${prev_blk} to block ${next_cur.order_key} (retry=${next_retries})",
-                            env,
-                        )
-                        current_cursor = next_cur
-                        reorg_retries = next_retries
-                        continue
                     }
                     fail err
                 }

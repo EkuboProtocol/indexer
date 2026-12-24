@@ -1,3 +1,4 @@
+import { countFilterMatches } from "./_shared/blockStream";
 import { createPublicClient, http } from "viem";
 import type { DAO } from "./_shared/dao";
 import {
@@ -411,16 +412,11 @@ export async function createEvmEntrypoint(
           maxLogRangeBlocks,
           reorgWindowSeconds: positiveInt("REORG_WINDOW_SECONDS", 120),
           suspectLogCount: () => rpc.current.suspectLogCount,
-          heartbeatIntervalMs: Number(
-            streamOptions.heartbeatInterval.seconds * 1000n,
-          ),
           onWarning: (message, detail) => logger.warn({ message, ...detail }),
         },
       });
     },
-    getPlannedEvents(block: EvmBlock) {
-      return block.logs.reduce((total, log) => total + log.filterIds.length, 0);
-    },
+    getPlannedEvents: countFilterMatches,
     async processBlock({ block, blockNumber, dao }) {
       await launchCatchUp(dao, blockNumber);
       // Pools initialized before the v2.1 address was configured. Only marked

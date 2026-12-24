@@ -66,7 +66,6 @@ export const parseDelta = combineParsers({
   amount0: { index: 0, parser: parseI129 },
   amount1: { index: 1, parser: parseI129 },
 });
-export type Delta = GetParserType<typeof parseDelta>;
 export const parsePositionUpdatedEvent = combineParsers({
   locker: { index: 0, parser: parseAddress },
   pool_key: { index: 1, parser: parsePoolKey },

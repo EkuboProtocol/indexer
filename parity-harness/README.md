@@ -1,6 +1,6 @@
 # Ekubo Indexer Differential Parity Harness
 
-Side-by-side PostgreSQL 18 differential verification suite comparing the unmodified Bun TypeScript indexer against the Blood (`ekubo-indexer`) binary across every table, row, column, `LISTEN`/`NOTIFY` notification, and off-host monitor HTTP report.
+Side-by-side PostgreSQL 18 differential verification suite comparing the Bun TypeScript reference indexer against the Blood (`ekubo-indexer`) binary across every table, row, column, `LISTEN`/`NOTIFY` notification, and off-host monitor HTTP report.
 
 ## Running
 
@@ -20,7 +20,7 @@ bun parity-harness/run.ts --blood-bin /home/moody/Work/ekubo/indexer/blood/bin/e
 
 - `--ts-only`: Run all scenarios against Bun TS on ephemeral `postgres:18` and assert expected tables, row counts, notifications, and reports.
 - `--blood-bin <path>`: Run both Bun TS (`ekubo-parity-pg-ts-*`) and Blood (`ekubo-parity-pg-blood-*`) side-by-side and assert **zero diffs**.
-- `--scenarios A,B,C,D,E`: Run a subset of scenarios (default: all).
+- `--scenarios A,B,C,D,E,F,G,H`: Run a subset of scenarios (default: all).
 - `--keep-containers`: Leave the ephemeral Docker containers running for inspection.
 
 ## Blood Binary CLI & Env Contract
@@ -36,6 +36,9 @@ The harness invokes `<blood-bin>` with these subcommands and matching environmen
 > Note: Unmodified Bun TS hardcodes `https://pro-api.coingecko.com/api/v3` and `https://api.sushi.com` inside `src/price-sync/fetchers/{coingecko,sushiswap}.ts`. The harness injects `parity-harness/fetchRedirectPreload.ts` via `bun --preload` exclusively for the TS subprocess so zero files under `src/` are modified. Blood reads `COINGECKO_BASE_URL` and `SUSHISWAP_API_BASE_URL` directly.
 
 ## Scenarios
+
+Run `--scenarios H` to test interrupted transactions independently on both workers.
+The fixture kills each process while a block is waiting to update its cursor, verifies that the transaction disappeared, then restarts on a replacement fork. It checks replay of a partial block after an empty height and verifies that a stale finalized height cannot lower the database watermark on restart.
 
 - **A — EVM Mainnet V2 + V3 + MEVCapture v2.1 + LimitOrders + ZeroSeedLaunch**: Exercises every V2/V3 log processor, LimitOrders startup catch-up + live `SetBatch`/`Take`, MEVCapture v2.1 `eth_call` pinned to `blockHash` + `AnchorGateFailed` + swap surcharges, and ZeroSeedLaunch frozen `853b608` metadata + discovered `LaunchToken` mints/transfers/approvals.
 - **B — Empty Block Advancement, Finality & 2-Block Reorg**: Indexes blocks `100..103` (empty block `103` writes no `blocks` row, emits `NOTIFY blocks`), finalizes `101`, then triggers a 2-block reorg at `102..103` with new head `104`, verifying `blocks_delete` notifications, `fork_counter` bump, and converged state.

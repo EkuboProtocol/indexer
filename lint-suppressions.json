@@ -90,7 +90,7 @@
       "count": 9
     },
     "typescript(no-unnecessary-type-assertion)": {
-      "count": 33
+      "count": 31
     },
     "typescript(only-throw-error)": {
       "count": 1

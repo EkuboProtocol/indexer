@@ -16,7 +16,6 @@ export const parseCall = combineParsers({
   selector: { index: 1, parser: parseFelt252 },
   calldata: { index: 2, parser: parseSpanOf(parseFelt252) },
 });
-export type CallType = GetParserType<typeof parseCall>;
 
 export const parseGovernorProposedEvent = combineParsers({
   id: { index: 0, parser: parseFelt252 },
@@ -77,7 +76,6 @@ export const parseGovernorConfig = combineParsers({
   execution_delay: { index: 5, parser: parseU64 },
   execution_window: { index: 6, parser: parseU64 },
 });
-export type GovernorConfig = GetParserType<typeof parseGovernorConfig>;
 
 export const parseGovernorReconfigured = combineParsers({
   new_config: { index: 0, parser: parseGovernorConfig },

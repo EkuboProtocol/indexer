@@ -19,8 +19,6 @@ pub fn advisory_lock_next_delay_ms(current_ms: u64) -> u64 {
     }
 }
 
-/// Computes the exact `compute_event_id` packing (`block_number << 32 | tx_idx << 16 | ev_idx`)
-/// when needed client-side.
 pub fn dao_exec_checked(
     mut conn: pg.Conn,
     sql: str,
@@ -117,12 +115,12 @@ pub fn dao_load_previous_block_cursor(
     .Some(pkg_types.IndexerCursor { order_key, unique_key: .Some(block_hash) })
 }
 
-pub fn dao_load_stored_block_hashes(
+pub fn dao_load_stored_block_digests(
     mut conn: pg.Conn,
     chain_id: i64,
     from: i64,
     to: i64,
-) -> Map<i64, uint.U256> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Map<i64, pkg_types.BlockDigest> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 3] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(from),
@@ -130,16 +128,18 @@ pub fn dao_load_stored_block_hashes(
     ]
     let res = dao_query_checked(
         mut conn,
-        "SELECT block_number, block_hash FROM blocks WHERE chain_id = $1 AND block_number BETWEEN $2 AND $3",
+        "SELECT block_number, block_hash, num_events FROM blocks WHERE chain_id = $1 AND block_number BETWEEN $2 AND $3",
         params,
-        "loadStoredBlockHashes",
+        "loadStoredBlockDigests",
     )?
-    let out = Map.new<i64, uint.U256>()
+    let out = Map.new<i64, pkg_types.BlockDigest>()
     for i in 0u64..res.rows.len() {
         let row = res.rows[i]
         let bn = pkg_types.cell_req_i64(row, 0u64, "block_number")?
         let bh = pkg_types.cell_req_u256(row, 1u64, "block_hash")?
-        out.insert(bn, bh)
+        let count = pkg_types.cell_req_i64(row, 2u64, "num_events")?
+        if count < 0i64 { fail pkg_types.IndexerError.Db("Negative event count at block ${bn}") }
+        out.insert(bn, pkg_types.BlockDigest { hash: bh, event_count: count.to_u64() })
     }
     out
 }
@@ -211,7 +211,8 @@ pub fn dao_update_finalized_cursor(
         pkg_types.param_i64(expected_cursor.order_key),
         pkg_types.param_numeric_opt_u256(expected_cursor.unique_key),
     ]
-    let sql = "UPDATE indexer_cursor SET finalized_order_key = $1, finalized_unique_key = $2, last_updated = NOW() WHERE chain_id = $3 AND order_key = $4 AND unique_key IS NOT DISTINCT FROM $5"
+    // A restarted worker must preserve both fields when its replica lags.
+    let sql = "UPDATE indexer_cursor SET finalized_order_key = GREATEST(finalized_order_key, $1), finalized_unique_key = CASE WHEN finalized_order_key > $1 THEN finalized_unique_key ELSE $2 END, last_updated = NOW() WHERE chain_id = $3 AND order_key = $4 AND unique_key IS NOT DISTINCT FROM $5 AND $1 <= order_key AND (finalized_order_key IS DISTINCT FROM $1 OR finalized_unique_key IS NULL OR finalized_unique_key IS NOT DISTINCT FROM $2)"
     let count = dao_exec_checked(mut conn, sql, params, "updateFinalizedCursor")?
     if count == 0i64 {
         let exp_desc = pkg_types.IndexerCursor.describe(.Some(expected_cursor))
@@ -291,88 +292,6 @@ pub fn dao_insert_block_if_absent(
     )?
 }
 
-pub fn dao_refresh_pool_states_swapped_in(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    block_number: i64,
-) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_i64(block_number)]
-    let res = dao_query_checked(
-        mut conn,
-        "SELECT DISTINCT pool_key_id FROM swaps WHERE chain_id = $1 AND block_number = $2",
-        params,
-        "refreshPoolStatesSwappedIn(select)",
-    )?
-    let out: Vec<str> = []
-    for i in 0u64..res.rows.len() {
-        let pk_id = pkg_types.cell_req_i64(res.rows[i], 0u64, "pool_key_id")?
-        let rparams: [pg.Param; 1] = [pkg_types.param_i64(pk_id)]
-        let _ = dao_query_checked(
-            mut conn,
-            "SELECT refresh_pool_state($1::int8)",
-            rparams,
-            "refresh_pool_state",
-        )?
-        out.push(std.text.show(pk_id))
-    }
-    out
-}
-
-pub fn dao_pool_states_snapshot(
-    mut conn: pg.Conn,
-    chain_id: i64,
-) -> Map<str, str> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
-    let res = dao_query_checked(
-        mut conn,
-        "SELECT ps.pool_key_id, concat_ws(',', ps.sqrt_ratio, ps.tick, ps.liquidity, ps.last_event_id, ps.last_position_update_event_id) AS state FROM pool_states ps JOIN pool_keys pk USING (pool_key_id) WHERE pk.chain_id = $1",
-        params,
-        "poolStatesSnapshot",
-    )?
-    let out = Map.new<str, str>()
-    for i in 0u64..res.rows.len() {
-        let row = res.rows[i]
-        let pk_id = pkg_types.cell_req_str(row, 0u64, "pool_key_id")?
-        let state = pkg_types.cell_req_str(row, 1u64, "state")?
-        out.insert(move pk_id, move state)
-    }
-    out
-}
-
-pub fn dao_rows_referencing_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    block_number: i64,
-) -> Map<str, i64> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let res = dao_query_checked(
-        mut conn,
-        "SELECT DISTINCT cl.relname AS table_name FROM pg_constraint c JOIN pg_class cl ON cl.oid = c.conrelid JOIN pg_namespace ns ON ns.oid = cl.relnamespace WHERE c.contype = 'f' AND c.confrelid = 'public.blocks'::regclass AND ns.nspname = 'public'",
-        [],
-        "rowsReferencingBlock(tables)",
-    )?
-    let out = Map.new<str, i64>()
-    for i in 0u64..res.rows.len() {
-        let table_name = pkg_types.cell_req_str(res.rows[i], 0u64, "table_name")?
-        let quoted = try { pg.quote_ident(table_name)? } catch {
-            e => fail pkg_types.IndexerError.Db("invalid table identifier ${table_name}: ${e}"),
-        }
-        let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_i64(block_number)]
-        let cnt_res = dao_query_checked(
-            mut conn,
-            "SELECT count(*) AS n FROM ${quoted} WHERE chain_id = $1 AND block_number = $2",
-            params,
-            "rowsReferencingBlock(${table_name})",
-        )?
-        if !cnt_res.rows.is_empty() {
-            let n = pkg_types.cell_req_i64(cnt_res.rows[0u64], 0u64, "n")?
-            if n > 0i64 {
-                out.insert(move table_name, n)
-            }
-        }
-    }
-    out
-}
-
 pub fn dao_load_discovered_addresses(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -401,4 +320,24 @@ pub fn dao_load_discovered_addresses(
             out
         }
     }
+}
+
+/// Both adapters reconcile the same event counts and durable restart boundary.
+pub fn reconcile_stored_window(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    mut state: BlockStreamState,
+    digests: Map<i64, pkg_types.BlockDigest>,
+    window: StreamWindow,
+    starting_cursor_block: i64,
+) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let seeded = state.seeded
+    let rollback = reconcile_window(mut state, digests, window.from, window.to)
+    if seeded || rollback.is_some() { return rollback }
+    let from = std.num.max<i64>(window.from, starting_cursor_block + 1i64)
+    let to = std.num.min<i64>(window.to, state.cursor_block)
+    if from > to { return .None }
+    let stored = dao_load_stored_block_digests(mut conn, chain_id, from, to)?
+    let .Some(missing) = first_unstored_block(digests, stored, from, to) else { return .None }
+    .Some(rollback_to(mut state, missing))
 }

@@ -273,8 +273,42 @@ function rpcDouble(handlers: {
 }
 
 describe("fetchLogsChecked", () => {
+  it.each([null, ""])("rejects a non-array result (%p)", async (value) => {
+    const rpc = { request: async () => value } as RpcLike;
+    const failure = await fetchLogsChecked(rpc, {
+      fromBlock: 1,
+      toBlock: 2,
+      addresses: [CORE],
+      suspectLogCount: 2,
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(String(failure)).toMatch(/array/);
+  });
+
+  it("checks each half against its own requested range", async () => {
+    const second = log({ blockNumber: "0x2" });
+    const rpc = rpcDouble({
+      logs: (from, to) =>
+        from !== to
+          ? [log({ blockNumber: "0x1" }), second]
+          : from === 1
+            ? [second]
+            : [],
+    });
+    const failure = await fetchLogsChecked(rpc, {
+      fromBlock: 1,
+      toBlock: 2,
+      addresses: [CORE],
+      suspectLogCount: 2,
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(String(failure)).toMatch(/outside/);
+  });
+
   it("returns a response comfortably under the cap", async () => {
-    const rpc = rpcDouble({ logs: () => [log(), log()] });
+    const rpc = rpcDouble({
+      logs: () => [log({ blockNumber: "0x1" }), log({ blockNumber: "0x2" })],
+    });
     expect(
       await fetchLogsChecked(rpc, {
         fromBlock: 1,
@@ -940,20 +974,6 @@ describe("createLogStream startup rollback depth", () => {
   });
 });
 
-const ALCHEMY_TOO_LARGE =
-  "Invalid parameters were provided to the RPC method.\n" +
-  "Double check you have provided the correct parameters.\n\n" +
-  'Request body: {"method":"eth_getLogs"}\n\n' +
-  "Details: Log response size exceeded. You can make eth_getLogs requests " +
-  "with up to a 5,000 block range and no limit on the response size, or you " +
-  "can request any block range with a cap of 10K logs in the response.";
-
-function rpcError(message: string, code: number): Error {
-  const error = new Error(message) as Error & { code: number };
-  error.code = code;
-  return error;
-}
-
 describe("groupLogsByBlock event index", () => {
   it("carries the block-wide log index through unchanged", () => {
     const [block] = groupLogsByBlock(
@@ -1348,7 +1368,10 @@ describe("fetchLogsChecked on an eth_getLogs error", () => {
 describe("fetchLogsChecked at the suspect count", () => {
   it("still splits a successful response sitting exactly on the cap", async () => {
     const rpc = rpcDouble({
-      logs: (from, to) => (to - from >= 9 ? [log(), log()] : [log()]),
+      logs: (from, to) =>
+        to - from >= 9
+          ? [log(), log()]
+          : [log({ blockNumber: numberToHex(from) })],
     });
 
     const logs = await fetchLogsChecked(rpc, {
@@ -1362,7 +1385,9 @@ describe("fetchLogsChecked at the suspect count", () => {
   });
 
   it("believes a response that overshoots the cap", async () => {
-    const rpc = rpcDouble({ logs: () => [log(), log(), log()] });
+    const rpc = rpcDouble({
+      logs: () => Array.from({ length: 3 }, () => log({ blockNumber: "0x5" })),
+    });
 
     const logs = await fetchLogsChecked(rpc, {
       fromBlock: 5,
@@ -2008,21 +2033,10 @@ describe("EVM timestamp completion across a reorg", () => {
     expect(blocks[0]!.header.timestamp.getTime()).toBe(0);
   });
 
-  it("uses timestamped intermediate logs without requesting their headers", async () => {
+  it("checks timestamped intermediate logs against the numbered block", async () => {
     const blocks = groupLogsByBlock([log({ blockHash: "0xaaa" })], [filter()]);
-    const timestamp = blocks[0]!.header.timestamp;
-    const adapter = createEvmAdapter(
-      {
-        request: async () => {
-          throw new Error("unexpected RPC");
-        },
-      } as RpcLike,
-      [filter()],
-      10_000,
-    );
-    await adapter.completeFresh(blocks, head);
-    expect(blocks[0]!.header.timestamp).toEqual(timestamp);
-    expect(blocks[0]!.header.baseFeePerGas).toBeNull();
+    await makeAdapter("0xaaa").completeFresh(blocks, head);
+    expect(blocks[0]!.header.timestamp.getTime()).toBe(1_700_000_000_000);
   });
 
   it("fills timestamps when the hash matches case-insensitively", async () => {
@@ -2063,8 +2077,8 @@ describe("timestamped EVM range fencing", () => {
   for (const changed of [false, true]) {
     it(
       changed
-        ? "rejects a changed anchor without intermediate header reads"
-        : "checks only cursor and anchor after timestamped range results",
+        ? "rejects a changed anchor after checking intermediate headers"
+        : "checks intermediate blocks, cursor and anchor after timestamped range results",
       async () => {
         const requests: string[] = [];
         const rpc = {
@@ -2081,11 +2095,15 @@ describe("timestamped EVM range fencing", () => {
             }
             const number = Number(params[0]);
             requests.push(`header:${number}`);
-            if (number !== 99 && number !== 101)
-              throw new Error("unexpected intermediate header");
+
             return {
               number: numberToHex(number),
-              hash: changed && number === 101 ? "0xdead" : numberToHex(number),
+              hash:
+                number === 100
+                  ? "0xaaa"
+                  : changed && number === 101
+                    ? "0xdead"
+                    : numberToHex(number),
               timestamp: "0x6553f100",
             };
           },
@@ -2111,8 +2129,34 @@ describe("timestamped EVM range fencing", () => {
           expect(result.fresh).toHaveLength(1);
           expect(result.cursorChanged).toBe(false);
         }
-        expect(requests).toEqual(["logs", "header:99", "header:101"]);
+        expect(requests).toEqual([
+          "logs",
+          "header:100",
+          "header:99",
+          "header:101",
+        ]);
       },
     );
   }
+});
+
+it("rejects orphaned intermediate logs even when the provider supplies a timestamp", async () => {
+  const rpc: RpcLike = {
+    request: (async () => ({
+      number: "0x64",
+      hash: "0xbb",
+      timestamp: "0x6553f100",
+    })) as RpcLike["request"],
+  };
+  const adapter = createEvmAdapter(rpc, [filter()], 10_000);
+  const orphan = groupLogsByBlock([log({ blockHash: "0xaa" })], [filter()]);
+  const failure = await adapter
+    .completeFresh(orphan, {
+      number: 101,
+      hash: "0xcc",
+      timestamp: new Date(),
+      baseFeePerGas: null,
+    })
+    .catch((err: unknown) => String(err));
+  expect(failure).toMatch(/changed hash/);
 });
