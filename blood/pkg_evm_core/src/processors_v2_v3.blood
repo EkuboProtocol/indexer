@@ -180,9 +180,12 @@ priv fn check_topic0(topics: [uint.U256], expected: uint.U256, label: str) fails
     }
 }
 
-priv fn u256_to_u64_strict(v: uint.U256, label: str) -> u64 fails { pkg_types.IndexerError } {
+/// V2 order times are `uint256`. Collecting from an order that does not exist reports any time it is
+/// given, so one beyond `u64` is stored as the latest time there is, like any other far future.
+priv fn v2_order_time(word: [u8; 32]) -> u64 {
+    let v = decode_abi_u256(word)
     if v.limbs[1u64] != 0u64 || v.limbs[2u64] != 0u64 || v.limbs[3u64] != 0u64 {
-        fail pkg_types.IndexerError.Decode("${label}: value overflows u64")
+        return 18_446_744_073_709_551_615u64
     }
     v.limbs[0u64]
 }
@@ -579,8 +582,8 @@ pub fn decode_and_handle_into(
             let sell_token = decode_abi_address(read_word_32(log.data, 64u64)?, "V2.OrderUpdated.sellToken")?
             let buy_token = decode_abi_address(read_word_32(log.data, 96u64)?, "V2.OrderUpdated.buyToken")?
             let fee = decode_abi_u64(read_word_32(log.data, 128u64)?, "V2.OrderUpdated.fee")?
-            let start_time = u256_to_u64_strict(decode_abi_u256(read_word_32(log.data, 160u64)?), "V2.OrderUpdated.startTime")?
-            let end_time = u256_to_u64_strict(decode_abi_u256(read_word_32(log.data, 192u64)?), "V2.OrderUpdated.endTime")?
+            let start_time = v2_order_time(read_word_32(log.data, 160u64)?)
+            let end_time = v2_order_time(read_word_32(log.data, 192u64)?)
             let sale_rate_delta = decode_abi_i112(read_word_32(log.data, 224u64)?, "V2.OrderUpdated.saleRateDelta")?
             let (token0, token1, is_selling_token1) = sort_token_pair(sell_token, buy_token)
             let emitter_addr = abi.Address20.from_u256(key.emitter) ?? abi.Address20.ZERO
@@ -613,8 +616,8 @@ pub fn decode_and_handle_into(
             let sell_token = decode_abi_address(read_word_32(log.data, 64u64)?, "V2.OrderProceedsWithdrawn.sellToken")?
             let buy_token = decode_abi_address(read_word_32(log.data, 96u64)?, "V2.OrderProceedsWithdrawn.buyToken")?
             let fee = decode_abi_u64(read_word_32(log.data, 128u64)?, "V2.OrderProceedsWithdrawn.fee")?
-            let start_time = u256_to_u64_strict(decode_abi_u256(read_word_32(log.data, 160u64)?), "V2.OrderProceedsWithdrawn.startTime")?
-            let end_time = u256_to_u64_strict(decode_abi_u256(read_word_32(log.data, 192u64)?), "V2.OrderProceedsWithdrawn.endTime")?
+            let start_time = v2_order_time(read_word_32(log.data, 160u64)?)
+            let end_time = v2_order_time(read_word_32(log.data, 192u64)?)
             let amount = decode_abi_u128(read_word_32(log.data, 224u64)?, "V2.OrderProceedsWithdrawn.amount")?
             let (token0, token1, is_selling_token1) = sort_token_pair(sell_token, buy_token)
             let emitter_addr = abi.Address20.from_u256(key.emitter) ?? abi.Address20.ZERO

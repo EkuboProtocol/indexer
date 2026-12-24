@@ -213,8 +213,7 @@ test "buildOrdinaryFilters returns all 29 filters in exact order" {
 }
 
 test "v5 positions protocol fees correlates SavedBalance in same transaction" {
-    let cfg = test_processor_config()
-    let state = StarknetEventProcessorState.new(cfg)
+    let collections: Vec<PositionFeesCollectedEvent> = []
     let collected_data = u_vec([
         // pool_key
         "0x300", "0x400", "0x1", "0x2", "0x3",
@@ -223,7 +222,7 @@ test "v5 positions protocol fees correlates SavedBalance in same transaction" {
         // delta: (-50, -75)
         "0x32", "0x1", "0x4b", "0x1",
     ])
-    let ops1 = process_starknet_event(mut state, test_event_key(10i32, 2i32), 4u32, collected_data)?
+    let ops1 = process_starknet_event(test_processor_config(), mut collections, test_event_key(10i32, 2i32), 4u32, collected_data)?
     assert(ops1.len() == 1u64)
     match ops1[0u64] {
         .PositionFeesCollected { data, .. } => {
@@ -234,7 +233,7 @@ test "v5 positions protocol fees correlates SavedBalance in same transaction" {
     }
 
     let saved0 = u_vec(["0x200", "0x300", "0x50524f544f434f4c5f46454553", "0xb"])
-    let ops2 = process_starknet_event(mut state, test_event_key(11i32, 2i32), 9u32, saved0)?
+    let ops2 = process_starknet_event(test_processor_config(), mut collections, test_event_key(11i32, 2i32), 9u32, saved0)?
     assert(ops2.len() == 1u64)
     match ops2[0u64] {
         .PositionFeesWithheld { data, key } => {
@@ -246,7 +245,7 @@ test "v5 positions protocol fees correlates SavedBalance in same transaction" {
     }
 
     let saved1 = u_vec(["0x200", "0x400", "0x50524f544f434f4c5f46454553", "0x11"])
-    let ops3 = process_starknet_event(mut state, test_event_key(12i32, 2i32), 9u32, saved1)?
+    let ops3 = process_starknet_event(test_processor_config(), mut collections, test_event_key(12i32, 2i32), 9u32, saved1)?
     assert(ops3.len() == 1u64)
     match ops3[0u64] {
         .PositionFeesWithheld { data, key } => {
@@ -257,22 +256,18 @@ test "v5 positions protocol fees correlates SavedBalance in same transaction" {
         _ => assert(false),
     }
 
-    // Different transaction_index is ignored
-    let ops_other_tx = process_starknet_event(mut state, test_event_key(21i32, 3i32), 9u32, saved0)?
-    assert(ops_other_tx.is_empty())
-
     // Different salt is ignored
     let wrong_salt = u_vec(["0x200", "0x300", "0x1", "0xb"])
-    let ops_wrong_salt = process_starknet_event(mut state, test_event_key(13i32, 2i32), 9u32, wrong_salt)?
+    let ops_wrong_salt = process_starknet_event(test_processor_config(), mut collections, test_event_key(13i32, 2i32), 9u32, wrong_salt)?
     assert(ops_wrong_salt.is_empty())
 }
 
 test "ordinary processors cover PoolInitialized, TokenRegistryV3, TWAMM, Governor, LimitOrders, Spline" {
-    let state = StarknetEventProcessorState.new(test_processor_config())
+    let collections: Vec<PositionFeesCollectedEvent> = []
 
     // PoolInitialized (filter 6)
     let pi = u_vec(["0x1", "0x2", "0x3", "0x4", "0x5", "0xa", "0x1", "0x7", "0x1"])
-    let pi_ops = process_starknet_event(mut state, test_event_key(0i32, 0i32), 6u32, pi)?
+    let pi_ops = process_starknet_event(test_processor_config(), mut collections, test_event_key(0i32, 0i32), 6u32, pi)?
     assert(pi_ops.len() == 1u64)
     match pi_ops[0u64] {
         .PoolInitialized { data, .. } => {
@@ -284,7 +279,7 @@ test "ordinary processors cover PoolInitialized, TokenRegistryV3, TWAMM, Governo
 
     // TokenRegistryV3 (filter 13)
     let tr3 = u_vec(["0x999", "0x0", "0x456b75626f", "0x5", "0x0", "0x454b42", "0x3", "0x12", "0x1000"])
-    let tr3_ops = process_starknet_event(mut state, test_event_key(1i32, 0i32), 13u32, tr3)?
+    let tr3_ops = process_starknet_event(test_processor_config(), mut collections, test_event_key(1i32, 0i32), 13u32, tr3)?
     assert(tr3_ops.len() == 1u64)
     match tr3_ops[0u64] {
         .TokenRegistrationV3 { data, .. } => {
@@ -297,7 +292,7 @@ test "ordinary processors cover PoolInitialized, TokenRegistryV3, TWAMM, Governo
 
     // TWAMM OrderUpdated (filter 14): sell_token > buy_token => is_selling_token1 = true
     let tw = u_vec(["0x11", "0x22", "0x200", "0x100", "0x3", "0x64", "0xc8", "0x5", "0x0"])
-    let tw_ops = process_starknet_event(mut state, test_event_key(2i32, 0i32), 14u32, tw)?
+    let tw_ops = process_starknet_event(test_processor_config(), mut collections, test_event_key(2i32, 0i32), 14u32, tw)?
     assert(tw_ops.len() == 1u64)
     match tw_ops[0u64] {
         .TwammOrderUpdated { data, .. } => {
@@ -310,7 +305,7 @@ test "ordinary processors cover PoolInitialized, TokenRegistryV3, TWAMM, Governo
 
     // GovernorProposed backwards-compatible without config_version (filter 19)
     let gp = u_vec(["0x1", "0x2", "0x0"])
-    let gp_ops = process_starknet_event(mut state, test_event_key(3i32, 0i32), 19u32, gp)?
+    let gp_ops = process_starknet_event(test_processor_config(), mut collections, test_event_key(3i32, 0i32), 19u32, gp)?
     assert(gp_ops.len() == 1u64)
     match gp_ops[0u64] {
         .GovernorProposed { data, .. } => {
@@ -321,7 +316,7 @@ test "ordinary processors cover PoolInitialized, TokenRegistryV3, TWAMM, Governo
 
     // GovernorCreationThresholdBreached (filter 21) emits GovernorCanceled
     let gb = u_vec(["0x77", "0x1234"])
-    let gb_ops = process_starknet_event(mut state, test_event_key(4i32, 0i32), 21u32, gb)?
+    let gb_ops = process_starknet_event(test_processor_config(), mut collections, test_event_key(4i32, 0i32), 21u32, gb)?
     assert(gb_ops.len() == 1u64)
     match gb_ops[0u64] {
         .GovernorCanceled { data, .. } => {
@@ -339,7 +334,7 @@ test "ordinary processors cover PoolInitialized, TokenRegistryV3, TWAMM, Governo
         "0x0", "0x0", "0x0", "0x0",
         "0x0", "0x0",
     ])
-    let sp0_ops = process_starknet_event(mut state, test_event_key(5i32, 0i32), 29u32, sp0)?
+    let sp0_ops = process_starknet_event(test_processor_config(), mut collections, test_event_key(5i32, 0i32), 29u32, sp0)?
     assert(sp0_ops.is_empty())
 }
 
@@ -865,32 +860,35 @@ test "Launchy mainnet block 19173103, claim 19173914, and block 19188831 decode 
     }
 }
 
-test "process_block_events resets PendingPositionFeesCollected across tx and block boundaries" {
-    let cfg = StarknetEventProcessorConfig {
-        core_address: LAUNCHY_CORE,
-        positions_address: LAUNCHY_POSITIONS,
-        nft_address: u("0x11"),
-        token_registry_address: u("0x12"),
-        token_registry_v2_address: u("0x13"),
-        token_registry_v3_address: u("0x14"),
-        twamm_address: u("0x15"),
-        staker_address: u("0x16"),
-        governor_address: u("0x17"),
-        oracle_address: u("0x18"),
-        limit_orders_address: u("0x19"),
-        spline_liquidity_provider_address: u("0x1a"),
-    }
-    let state = StarknetEventProcessorState.new(cfg)
-
-    // Block 100 ends with PositionFeesCollected (filter 4) at tx_index = 0
-    let pfc_data = u_vec([
-        "0x100", "0x200", "0x3e8", "0x3c", "0x0",
-        "0x77",
-        "0x2e0af29598b407c8716b17f6d2795eca1b471413fa03fb145a5e33722184067",
-        "0x3c", "0x0", "0x78", "0x0",
-        "0x50", "0x0", "0x60", "0x0",
+/// A collection by the Positions contract from a pool of tokens 0x300 and 0x400.
+priv fn collected_fees(salt: str, amount0: str, amount1: str) -> Vec<uint.U256> {
+    u_vec([
+        "0x300", "0x400", "0x3e8", "0x3c", "0x0",
+        salt.clone(), "0x200", "0x3c", "0x0", "0x78", "0x0",
+        amount0.clone(), "0x1", amount1.clone(), "0x1",
     ])
-    let blk1 = pkg_types.StreamStarknetBlock {
+}
+
+priv fn saved_fees(token: str, amount: str) -> Vec<uint.U256> {
+    u_vec(["0x200", token.clone(), "0x50524f544f434f4c5f46454553", amount.clone()])
+}
+
+test "withheld fees belong to the collection that is waiting for them in the same transaction" {
+    // Transaction, filter and data. While 0x1 is collected, its pool's extension collects 0x2,
+    // which has nothing to collect, and 0x3, which has.
+    let events: Vec<(i32, u32, Vec<uint.U256>)> = [
+        (0i32, 4u32, collected_fees("0x1", "0x50", "0x14")),
+        (0i32, 4u32, collected_fees("0x2", "0x0", "0x0")),
+        (0i32, 4u32, collected_fees("0x3", "0x64", "0x0")),
+        (0i32, 9u32, saved_fees("0x300", "0x14")),
+        (0i32, 9u32, saved_fees("0x300", "0x10")),
+        (0i32, 9u32, saved_fees("0x400", "0x4")),
+        // Nothing is waiting any more, and a collection does not reach the next transaction.
+        (0i32, 9u32, saved_fees("0x300", "0x1")),
+        (0i32, 4u32, collected_fees("0x4", "0x50", "0x0")),
+        (1i32, 9u32, saved_fees("0x300", "0x10")),
+    ]
+    let block = pkg_types.StreamStarknetBlock {
         header: pkg_types.ChainHead {
             number: 100i64,
             hash_hex: test_block_hash(),
@@ -898,48 +896,29 @@ test "process_block_events resets PendingPositionFeesCollected across tx and blo
             timestamp_ms: 1_000_000i64,
             base_fee_per_gas: .None,
         },
-        logs: [pkg_types.StreamStarknetEvent {
-            address: LAUNCHY_CORE,
-            keys: [SEL_POSITION_FEES_COLLECTED],
-            data: pfc_data,
-            transaction_hash: u("0xaaa"),
-            transaction_index: 0i32,
-            event_index: 0i32,
-            filter_ids: [4u32],
-        }],
+        logs: [],
     }
-    let (ops1, _) = process_block_events(mut state, blk1)?
-    assert(ops1.len() == 1u64)
-    assert(state.pending_position_fees_collected is .None)
-
-    // Replacement block 100 (after reorg) has ONLY SavedBalance (filter 9) at same tx_index = 0:
-    // must NOT emit a bogus PositionFeesWithheld from the orphaned block!
-    let sb_data = u_vec([
-        "0x2e0af29598b407c8716b17f6d2795eca1b471413fa03fb145a5e33722184067",
-        "0x100",
-        "0x50524f544f434f4c5f46454553",
-        "0x5",
-    ])
-    let blk1_reorg = pkg_types.StreamStarknetBlock {
-        header: pkg_types.ChainHead {
-            number: 100i64,
-            hash_hex: test_block_hash(),
-            hash: u(test_block_hash()),
-            timestamp_ms: 1_000_000i64,
-            base_fee_per_gas: .None,
-        },
-        logs: [pkg_types.StreamStarknetEvent {
-            address: LAUNCHY_CORE,
-            keys: [SEL_SAVED_BALANCE],
-            data: sb_data,
-            transaction_hash: u("0xbbb"),
-            transaction_index: 0i32,
-            event_index: 0i32,
-            filter_ids: [9u32],
-        }],
+    for i in 0u64..events.len() {
+        let (transaction_index, filter_id, data) = events[i].clone()
+        block.logs.push(pkg_types.StreamStarknetEvent {
+            address: u("0x100"),
+            keys: [],
+            data,
+            transaction_hash: uint.U256.from_u64(transaction_index.to_u64()),
+            transaction_index,
+            event_index: i.to_i32(),
+            filter_ids: [filter_id],
+        })
     }
-    let (ops2, _) = process_block_events(mut state, blk1_reorg)?
-    assert(ops2.is_empty())
+    let withheld: Vec<str> = []
+    let (ops, _) = process_block_events(test_processor_config(), block)?
+    for i in 0u64..ops.len() {
+        if ops[i] is .PositionFeesWithheld { data, .. } {
+            withheld.push("${data.salt}:${data.amount0.to_dec_str()}:${data.amount1.to_dec_str()}")
+        }
+    }
+    let list = std.text.join(withheld, " ")
+    assert(list == "3:20:0 1:16:0 1:0:4")
 }
 
 test "non-array RPC records cannot advance an empty range" {
@@ -958,7 +937,7 @@ test "non-array RPC records cannot advance an empty range" {
 }
 
 test "only the fee Positions withholds counts as withheld" {
-    let state = StarknetEventProcessorState.new(test_processor_config())
+    let collections: Vec<PositionFeesCollectedEvent> = []
     let key = test_event_key(0i32, 0i32)
     // 0x50 of token 0x300 and 0x60 of token 0x400 were collected.
     let collected = u_vec([
@@ -966,7 +945,7 @@ test "only the fee Positions withholds counts as withheld" {
         "0x77", "0x200", "0x3c", "0x0", "0x78", "0x0",
         "0x50", "0x1", "0x60", "0x1",
     ])
-    let _ = process_starknet_event(mut state, key, 4u32, collected)?
+    let _ = process_starknet_event(test_processor_config(), mut collections, key, 4u32, collected)?
     // Token, amount and whether the save is the withheld fee. Anyone may save to this key, and a
     // zero amount would break the table's check and stop the chain.
     let saves: [(str, str, bool); 6] = [
@@ -980,7 +959,8 @@ test "only the fee Positions withholds counts as withheld" {
     for i in 0u64..saves.len() {
         let (token, amount, withheld) = saves[i]
         let ops = process_starknet_event(
-            mut state,
+            test_processor_config(),
+            mut collections,
             key,
             9u32,
             u_vec(["0x200", token.clone(), "0x50524f544f434f4c5f46454553", amount.clone()]),
@@ -990,7 +970,7 @@ test "only the fee Positions withholds counts as withheld" {
 }
 
 test "collecting from a position whose bounds cannot exist stores nothing" {
-    let state = StarknetEventProcessorState.new(test_processor_config())
+    let collections: Vec<PositionFeesCollectedEvent> = []
     // Lower bound, amount and what comes of it: an operation, nothing or an error.
     let cases: [(str, str, Option<u64>); 3] = [
         ("0x3c", "0x0", .Some(1u64)),
@@ -1000,7 +980,7 @@ test "collecting from a position whose bounds cannot exist stores nothing" {
     for i in 0u64..cases.len() {
         let (lower, amount, expected) = cases[i]
         let read = try {
-            process_starknet_event(mut state, test_event_key(0i32, 0i32), 4u32, u_vec([
+            process_starknet_event(test_processor_config(), mut collections, test_event_key(0i32, 0i32), 4u32, u_vec([
                 "0x300", "0x400", "0x3e8", "0x3c", "0x0",
                 "0x77", "0x999", lower.clone(), "0x0", "0x78", "0x0",
                 amount.clone(), "0x1", "0x0", "0x1",

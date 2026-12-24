@@ -89,8 +89,9 @@ pub fn dao_insert_position_updated_with_synthetic_protocol_fees_paid(
 }
 
 /// Core lets anyone collect the fees of a position that does not exist, even in a pool that does
-/// not, and reports zero. Without a pool there is nothing to store that against. A pool that is
-/// missing while fees were collected is an error.
+/// not, and reports zero. Without a pool there is nothing to store that against. `pool_keys` outlives
+/// a rollback, so only `pool_states` tells that the pool exists on this fork. A pool that is missing
+/// while fees were collected is an error.
 pub fn dao_insert_position_fees_collected(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -114,7 +115,7 @@ pub fn dao_insert_position_fees_collected(
     ]
     let _ = dao_exec_checked(
         mut conn,
-        "INSERT INTO position_fees_collected (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, delta0, delta1) SELECT $1, $2, $3, $4, $5, $6, pk.pool_key_id, $8, $9, $10, $11, -$12, -$13 FROM (SELECT 1) event LEFT JOIN pool_keys pk ON pk.chain_id = $1 AND pk.core_address = $6 AND pk.pool_id = $7 WHERE pk.pool_key_id IS NOT NULL OR $12 <> 0 OR $13 <> 0",
+        "INSERT INTO position_fees_collected (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, locker, salt, lower_bound, upper_bound, delta0, delta1) SELECT $1, $2, $3, $4, $5, $6, pk.pool_key_id, $8, $9, $10, $11, -$12, -$13 FROM (SELECT 1) event LEFT JOIN pool_keys pk ON pk.chain_id = $1 AND pk.core_address = $6 AND pk.pool_id = $7 WHERE $12 <> 0 OR $13 <> 0 OR EXISTS (SELECT 1 FROM pool_states ps WHERE ps.pool_key_id = pk.pool_key_id)",
         params,
         "insertPositionFeesCollectedEvent",
     )?
@@ -368,7 +369,8 @@ pub fn dao_insert_starknet_extension_call_points(
 }
 
 /// Core also takes fees for a pool that does not exist, from whichever contract its key names as the
-/// extension. They belong to no position and are lost, so nothing is stored.
+/// extension. They belong to no position and are lost, so nothing is stored. `pool_keys` outlives a
+/// rollback, so only `pool_states` tells that the pool exists on this fork.
 pub fn dao_insert_fees_accumulated(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -388,7 +390,7 @@ pub fn dao_insert_fees_accumulated(
     ]
     let _ = dao_exec_checked(
         mut conn,
-        "INSERT INTO fees_accumulated (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, delta0, delta1) SELECT $1, $2, $3, $4, $5, $6, pool_key_id, $8, $9 FROM pool_keys WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7",
+        "INSERT INTO fees_accumulated (chain_id, block_number, transaction_index, event_index, transaction_hash, emitter, pool_key_id, delta0, delta1) SELECT $1, $2, $3, $4, $5, $6, pool_key_id, $8, $9 FROM pool_keys JOIN pool_states USING (pool_key_id) WHERE chain_id = $1 AND core_address = $6 AND pool_id = $7",
         params,
         "insertFeesAccumulatedEvent",
     )?

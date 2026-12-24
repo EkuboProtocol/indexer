@@ -1109,8 +1109,6 @@ pub fn dao_insert_evm_limit_order_set_batch(
 
 priv struct ZeroSeedLaunchInfo {
     controller: uint.U256
-    token0: uint.U256
-    token1: uint.U256
     current_owner: Option<uint.U256>
 }
 
@@ -1147,7 +1145,7 @@ priv fn load_zero_seed_launch(
     let params: [pg.Param; 1] = [pkg_types.param_i64(pool_key_id)]
     let res = dao_query_checked(
         mut conn,
-        "SELECT c.controller, pk.token0, pk.token1, s.current_owner FROM zero_seed_launch_created c JOIN pool_keys pk USING (pool_key_id) JOIN zero_seed_launch_states s USING (pool_key_id) WHERE c.pool_key_id = $1",
+        "SELECT c.controller, s.current_owner FROM zero_seed_launch_created c JOIN zero_seed_launch_states s USING (pool_key_id) WHERE c.pool_key_id = $1",
         params,
         "zeroSeedLaunch",
     )?
@@ -1157,9 +1155,7 @@ priv fn load_zero_seed_launch(
     let row = res.rows[0u64]
     ZeroSeedLaunchInfo {
         controller: pkg_types.cell_req_u256(row, 0u64, "controller")?,
-        token0: pkg_types.cell_req_u256(row, 1u64, "token0")?,
-        token1: pkg_types.cell_req_u256(row, 2u64, "token1")?,
-        current_owner: pkg_types.cell_opt_u256(row, 3u64, "current_owner")?,
+        current_owner: pkg_types.cell_opt_u256(row, 1u64, "current_owner")?,
     }
 }
 

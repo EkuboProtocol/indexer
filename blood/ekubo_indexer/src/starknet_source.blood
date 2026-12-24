@@ -25,8 +25,7 @@ pub fn write_starknet_block_events(
     indexing: StarknetIndexing,
     block: pkg_types.StreamStarknetBlock,
 ) -> u64 needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let state = pkg_starknet.StarknetEventProcessorState.new(indexing.config)
-    let (ops, events) = pkg_starknet.process_block_events(mut state, block)?
+    let (ops, events) = pkg_starknet.process_block_events(indexing.config, block)?
     if pkg_starknet.block_has_launchy_events(block) {
         let launchy_ops = pkg_starknet.decode_launchy_block(mut conn, chain_id, block, rpc_url)?
         events += launchy_ops.len()

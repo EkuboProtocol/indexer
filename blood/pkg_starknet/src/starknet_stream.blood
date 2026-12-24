@@ -45,9 +45,8 @@ pub fn matching_filter_ids(
 ) -> Vec<u32> {
     let ids: Vec<u32> = []
     for i in 0u64..filters.len() {
-        let f = filters[i].clone()
-        if event_matches_filter(address, keys, f) {
-            ids.push(f.id)
+        if event_matches_filter(address, keys, filters[i]) {
+            ids.push(filters[i].id)
         }
     }
     ids
@@ -81,15 +80,14 @@ pub fn selector_prefilter(filters: [StarknetStreamFilter]) -> Option<Vec<uint.U2
 /// - Validates indices in `0..65536` and checks duplicate/conflicting event identities.
 /// - Sorts blocks ascending by number and events ascending by `(transaction_index, event_index)`.
 pub fn group_events_by_block(
-    events: [EmittedEvent],
+    move events: Vec<EmittedEvent>,
     filters: [StarknetStreamFilter],
 ) -> Vec<pkg_types.StreamStarknetBlock> fails { pkg_types.IndexerError } {
     let block_index_by_num = Map.new<i64, u64>()
     let seen_events = Map.new<str, uint.U256>()
     let blocks: Vec<pkg_types.StreamStarknetBlock> = []
 
-    for i in 0u64..events.len() {
-        let ev = events[i].clone()
+    for ev in move events {
         let filter_ids = matching_filter_ids(ev.from_address, ev.keys, filters)
         if filter_ids.is_empty() {
             continue
@@ -376,13 +374,13 @@ pub fn read_starknet_range(
             }
         }
         let (page, next_token) = parse_get_events_page_json(raw)?
-        for i in 0u64..page.len() {
-            pkg_types.require_block_in_range(page[i].block_number, from_block, to_block)?
-            events.push(page[i].clone())
+        for event in move page {
+            pkg_types.require_block_in_range(event.block_number, from_block, to_block)?
+            events.push(event)
         }
         pkg_types.check_continuation_token(next_token.clone(), mut tokens)?
         if next_token is .None {
-            return group_events_by_block(events, filters)?
+            return group_events_by_block(move events, filters)?
         }
         continuation_token = next_token
     }

@@ -318,8 +318,11 @@ priv fn ChainWorker.step(
     w.state.reading = .None
 
     // Every block with events, then the end of the range, so that the cursor covers all of it.
-    for i in 0u64..blocks.len() {
-        w.write_block(mut conn, watchdog, headers[i], .Some(blocks[i].clone()))?
+    let quiet = blocks.is_empty()
+    let i = 0u64
+    for block in move blocks {
+        w.write_block(mut conn, watchdog, headers[i], .Some(block))?
+        i += 1u64
     }
     if w.state.cursor.order_key < end.number {
         w.write_block(mut conn, watchdog, end, .None)?
@@ -330,7 +333,7 @@ priv fn ChainWorker.step(
         return 0i64
     }
     w.refresh_finality(mut conn)?
-    w.state.quiet_polls = if blocks.is_empty() { w.state.quiet_polls + 1i64 } else { 0i64 }
+    w.state.quiet_polls = if quiet { w.state.quiet_polls + 1i64 } else { 0i64 }
     pkg_db_stream.poll_interval_for(w.state, opts)
 }
 
@@ -462,8 +465,8 @@ priv fn ChainWorker.read_range(
                 range.to,
                 mut discovered,
             )?
-            for i in 0u64..blocks.len() {
-                out.push(.Evm(blocks[i].clone()))
+            for block in move blocks {
+                out.push(.Evm(block))
             }
         }
         .Starknet(indexing) => {
@@ -474,8 +477,8 @@ priv fn ChainWorker.read_range(
                 range.to,
                 end.hash_hex,
             )?
-            for i in 0u64..blocks.len() {
-                out.push(.Starknet(blocks[i].clone()))
+            for block in move blocks {
+                out.push(.Starknet(block))
             }
         }
     }

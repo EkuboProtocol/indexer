@@ -357,7 +357,8 @@ function withWords(log: RawLog, words: Record<number, bigint>): RawLog {
  * Events that contracts allow but no real position or order makes: an order
  * key with any time, fees of a pool that does not exist, a launch passed on by
  * its owner while being paid, and a log so late in its block that its index
- * needs more than 16 bits. None may stop the chain.
+ * needs more than 16 bits. None may stop the chain. The pool that does not exist
+ * did on the fork indexed first, which must make no difference.
  */
 async function evmUnusualEvents(scene: Scene) {
   const { chainId, finalizedBlock: tip } = a;
@@ -401,6 +402,10 @@ async function evmUnusualEvents(scene: Scene) {
   const [ownerTopic, launchTopic, , owner] = passedOn.topics;
   const nextOwner = numberToHex(0xcafe, { size: 32 });
   const [paidTopic, , , recipient] = paid.topics;
+  const initialized = recorded(
+    "PoolInitialized(bytes32,(address,address,bytes32),int32,uint96)",
+    a.env.CORE_V3_ADDRESS,
+  );
   const unusual: RawLog[] = [
     withWords(collected, { 1: 0xdeadn, 3: 0n, 4: 0n }),
     withWords(accumulated, { 0: 0xdeadn }),
@@ -408,7 +413,7 @@ async function evmUnusualEvents(scene: Scene) {
       4: ((config >> 128n) << 128n) | (2n ** 128n - 1n),
       5: 0n,
     }),
-    withWords(withdrawnV2, { 5: latest, 6: latest, 7: 0n }),
+    withWords(withdrawnV2, { 5: latest + 1n, 6: 2n ** 256n - 1n, 7: 0n }),
     claimed,
     { ...passedOn, topics: [ownerTopic, launchTopic, owner, nextOwner] },
     { ...paid, topics: [paidTopic, launchTopic, owner, recipient] },
@@ -426,12 +431,42 @@ async function evmUnusualEvents(scene: Scene) {
     transactionIndex: numberToHex(i === late ? 3 : 2),
     logIndex: numberToHex(i === late ? 70_000 : i),
   }));
-  const view = evmView(chainId, blocks, tip + 1, tip);
-  view.call = (key) => a.ethCalls.get(key);
+  const replaced = { ...block, hash: numberToHex(0xf0, { size: 32 }) };
+  replaced.logs = [
+    {
+      ...block.logs[0],
+      ...withWords(initialized, { 0: 0xdeadn }),
+      blockHash: replaced.hash,
+      blockNumber: numberToHex(replaced.number),
+      transactionIndex: "0x0",
+      logIndex: "0x0",
+    },
+  ];
+  const viewOf = (last: typeof block) => {
+    const view = evmView(
+      chainId,
+      new Map(blocks).set(tip + 1, last),
+      tip + 1,
+      tip,
+    );
+    view.call = (key) => a.ethCalls.get(key);
+    return view;
+  };
+  let view = viewOf(replaced);
   await scene.index(
     "evm",
     { ...a.env, EVM_RPC_URL: scene.evm("/unusual", () => view) },
     { chainId, head: tip + 1 },
+    async (worker) => {
+      const pool = await scene.sql`
+        SELECT 1 FROM pool_keys JOIN pool_states USING (pool_key_id)
+        WHERE pool_id = ${0xdead}`;
+      check(pool.length === 1, "The pool of the first fork is missing");
+      view = viewOf(block);
+      await worker.until("the other fork", () =>
+        cursorReached(scene.sql, { chainId, head: tip + 1, forks: 1 }),
+      );
+    },
   );
 
   const at = scene.sql`block_number = ${tip + 1}`;
@@ -898,6 +933,7 @@ async function finalityOnAnotherFork(scene: Scene) {
   );
 }
 
+/** Pools initialized before the range, with a state as their initialization leaves it. */
 async function seedPools(sql: Sql, chainId: string, pools: SeedPoolKey[] = []) {
   const integer = (hex: string | null) => (hex ? String(BigInt(hex)) : null);
   for (const pool of pools)
@@ -916,6 +952,9 @@ async function seedPools(sql: Sql, chainId: string, pools: SeedPoolKey[] = []) {
       stableswap_center_tick: pool.stableswapCenterTick,
       stableswap_amplification: pool.stableswapAmplification,
     })}`;
+  await sql`
+    INSERT INTO pool_states (pool_key_id, sqrt_ratio, tick, liquidity, last_event_id)
+    SELECT pool_key_id, 1, 0, 0, compute_event_id(0, 0, 0) FROM pool_keys`;
 }
 
 const QUICK = {

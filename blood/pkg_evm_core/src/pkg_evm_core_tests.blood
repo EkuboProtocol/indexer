@@ -516,7 +516,7 @@ test "log stream discovers addresses before matching same transaction logs" {
     ]
     let tokens = Set.new<abi.Address20>()
     tokens.insert(token)
-    let blocks = group_logs_by_block(logs, filters, tokens)?
+    let blocks = group_logs_by_block(move logs, filters, tokens)?
     assert blocks.len() == 2u64
     assert blocks[0u64].header.number == 10i64
     assert blocks[0u64].logs.len() == 3u64
@@ -535,15 +535,23 @@ test "log stream discovers addresses before matching same transaction logs" {
         make_raw_log(10i64, 0i64, factory, [created], uint.U256.from_u64(10u64)),
         make_raw_log(10i64, 1i64, factory, [created], uint.U256.from_u64(99u64)),
     ]
-    let mixed = try { group_logs_by_block(bad_logs, filters, Set.new<abi.Address20>())? }
+    let mixed = try { group_logs_by_block(move bad_logs, filters, Set.new<abi.Address20>())? }
     assert mixed is .Err(_)
 
     // An index that an event ID cannot hold must fail closed
     let bad_idx: Vec<RawEvmLog> = [
         make_raw_log(10i64, 4_294_967_296i64, factory, [created], uint.U256.from_u64(10u64)),
     ]
-    let ovf = try { group_logs_by_block(bad_idx, filters, Set.new<abi.Address20>())? }
+    let ovf = try { group_logs_by_block(move bad_idx, filters, Set.new<abi.Address20>())? }
     assert ovf is .Err(_)
+
+    // A later log of an earlier transaction could share its event ID, so it must fail closed
+    let first = make_raw_log(10i64, 0i64, factory, [created], uint.U256.from_u64(10u64))
+    let second = make_raw_log(10i64, 1i64, factory, [created], uint.U256.from_u64(10u64))
+    first.transaction_index = 1i64
+    second.transaction_index = 0i64
+    let unordered = try { group_logs_by_block([first, second], filters, Set.new<abi.Address20>())? }
+    assert unordered is .Err(_)
 }
 
 // ---------------------------------------------------------------------------

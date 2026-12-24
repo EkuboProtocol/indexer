@@ -75,7 +75,7 @@ priv fn matching_filter_ids(
 /// Keeps the logs that a processor matches, in blocks and logs of ascending order. Refuses two
 /// hashes for one block, two logs in one place, and indexes that an event ID cannot hold.
 pub fn group_logs_by_block(
-    logs: [RawEvmLog],
+    move logs: Vec<RawEvmLog>,
     processors: [EvmProcessor],
     discovered: Set<abi.Address20>,
 ) -> Vec<pkg_types.StreamEvmBlock> fails { pkg_types.IndexerError } {
@@ -83,8 +83,7 @@ pub fn group_logs_by_block(
     let block_index = Map.new<i64, u64>()
     let blocks: Vec<pkg_types.StreamEvmBlock> = []
 
-    for i in 0u64..logs.len() {
-        let log = logs[i]
+    for log in move logs {
         let filter_ids = matching_filter_ids(log, processors, discovered)
         if filter_ids.is_empty() {
             continue
@@ -117,8 +116,8 @@ pub fn group_logs_by_block(
         }
         blocks[at].logs.push(pkg_types.StreamEvmLog {
             address: log.address,
-            topics: log.topics.clone(),
-            data: log.data.clone(),
+            topics: log.topics,
+            data: log.data,
             transaction_hash: log.transaction_hash,
             transaction_index: tx_idx,
             log_index: log_idx,
@@ -129,6 +128,12 @@ pub fn group_logs_by_block(
     blocks.sort_by(|a, b| a.header.number.cmp(b.header.number))
     for i in 0u64..blocks.len() {
         blocks[i].logs.sort_by(|a, b| a.log_index.cmp(b.log_index))
+        // Event IDs are only unique while later logs never belong to earlier transactions.
+        for j in 1u64..blocks[i].logs.len() {
+            if blocks[i].logs[j].transaction_index < blocks[i].logs[j - 1u64].transaction_index {
+                fail pkg_types.IndexerError.Rpc("Block ${blocks[i].header.number} has logs out of transaction order")
+            }
+        }
     }
     blocks
 }
@@ -164,14 +169,10 @@ pub fn fetch_logs_checked(
     let middle: i64 = from_block + ((to_block - from_block) / 2i64)
     let left = fetch_logs_checked(url, from_block, middle, addresses)?
     let right = fetch_logs_checked(url, middle + 1i64, to_block, addresses)?
-    let combined: Vec<RawEvmLog> = Vec.with_capacity(left.len() + right.len())
-    for i in 0u64..left.len() {
-        combined.push(left[i].clone())
+    for log in move right {
+        left.push(log)
     }
-    for i in 0u64..right.len() {
-        combined.push(right[i].clone())
-    }
-    combined
+    left
 }
 
 /// chunks address list by `MAX_ADDRESSES_PER_GET_LOGS`, verifies block range and `!removed`.
@@ -190,8 +191,8 @@ pub fn fetch_logs_for_addresses(
             chunk.push(addresses[j])
         }
         let batch = fetch_logs_checked(url, from_block, to_block, chunk)?
-        for j in 0u64..batch.len() {
-            out.push(batch[j].clone())
+        for log in move batch {
+            out.push(log)
         }
         start = end
     }
@@ -233,9 +234,9 @@ pub fn read_evm_range(
             }
         }
         let more = fetch_logs_for_addresses(url, fresh_from, to_block, fresh)?
-        for i in 0u64..more.len() {
-            logs.push(more[i].clone())
+        for log in move more {
+            logs.push(log)
         }
     }
-    group_logs_by_block(logs, processors, discovered)?
+    group_logs_by_block(move logs, processors, discovered)?
 }
