@@ -27,7 +27,7 @@ priv fn sn_validate_range_blocks(
 priv fn sn_refresh_finality(
     mut state: pkg_db_stream.BlockStreamState,
     adapter: pkg_starknet.StarknetAdapter,
-) -> Option<pkg_types.IndexerCursor> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.IndexerCursor> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let .Some(seen) = adapter.fetch_finalized()? else { return .None }
     let confirmed = adapter.fetch_block(seen.number)?
     let cursor_after = adapter.fetch_block(state.cursor_block)?
@@ -43,7 +43,7 @@ priv fn sn_common_stored_cursor(
     starting_cursor_block: i64,
     max_reorg_depth: Option<i64>,
     finalized: Option<pkg_types.IndexerCursor>,
-) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let before = before_in
     let finalized_block: Option<i64> = match finalized {
         .Some(f) => .Some(f.order_key),
@@ -177,7 +177,7 @@ priv fn run_starknet_locked_loop(
     max_log_range_blocks: i64,
     watchdog: NoBlocksWatchdog,
     cancel: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let wtag = runner_worker_tag(env, chain_id)
     let rpc = pkg_starknet.StarknetRpc.new(rpc_url)
     rpc.verify_chain_id(chain_id)?
@@ -194,66 +194,16 @@ priv fn run_starknet_locked_loop(
         env,
     )
 
-    // Launchy startup preparation
     let launchy_enabled = (chain_id == pkg_starknet.LAUNCHY_CHAIN)
         && (proc_cfg.core_address == pkg_starknet.LAUNCHY_CORE)
-    let launchy_ready = false
-    let capture_boundary: Option<i64> = .None
-    let capture_healthy = false
-    if launchy_enabled {
-        // Propagate DB errors (`?`) so transient Postgres failures never silently disable Launchy!
-        launchy_ready = pkg_db_stream.dao_has_ready_launchy_coverage(
-            mut conn,
-            chain_id,
-            pkg_starknet.LAUNCHY_CORE,
-        )?
-        if !launchy_ready {
-            if (env.get_non_empty("LAUNCHY_STARTUP_PLAN") is .Some(plan_path))
-                && (env.get_non_empty("LAUNCHY_STARTUP_SHA256") is .Some(plan_sha))
-            {
-                let seed_res: Result<(), pkg_types.IndexerError> = try {
-                    let buf = try { std.sys.Fs.read_regular_bounded(plan_path, 8_000_000u64)? } catch {
-                        _e => fail pkg_types.IndexerError.Validation("Missing or oversized Launchy startup plan"),
-                    }
-                    let meta = pkg_starknet.verify_launchy_startup_plan_bytes(buf.view_of(), plan_sha)?
-                    let cutoff_hash = pkg_starknet.parse_felt_str(meta.cutoff.hash)?
-                    let plan_str = try { std.text.from_utf8_slice(buf.view_of())? } catch {
-                        _e => fail pkg_types.IndexerError.Validation("Invalid UTF-8 in Launchy startup plan"),
-                    }
-                    pkg_db_stream.dao_seed_launchy_startup(
-                        mut conn,
-                        chain_id,
-                        pkg_starknet.LAUNCHY_CORE,
-                        pkg_starknet.LAUNCHY_START,
-                        meta.cutoff.number,
-                        cutoff_hash,
-                        meta.cutoff.time,
-                        meta.staged_through,
-                        meta.fork,
-                        plan_str,
-                        current_cursor,
-                    )?
-                }
-                match seed_res {
-                    .Ok(()) => launchy_ready = true,
-                    .Err(_) => {
-                        std.sys.Stdio.eprintln(
-                            "warn: Launchy startup handoff declined; continuing ordinary Starknet indexing"
-                        )
-                    }
-                }
-            }
-        }
-        if !launchy_ready {
-            let cap_opt: Option<i64> = pkg_db_stream.dao_open_launchy_capture(
-                mut conn,
-                chain_id,
-                pkg_starknet.LAUNCHY_START,
-                current_cursor,
-            ) ?? .None
-            capture_boundary = cap_opt
-            capture_healthy = cap_opt is .Some(_)
-        }
+    if launchy_enabled && current_cursor.order_key >= pkg_starknet.LAUNCHY_START
+        && !pkg_db_stream.dao_has_launchy_coverage(mut conn, chain_id, pkg_starknet.LAUNCHY_CORE)?
+    {
+        log_worker_warn(
+            wtag,
+            "Launchy history is not proven complete, so its pools stay hidden; reset the cursor below block ${pkg_starknet.LAUNCHY_START} to index it again",
+            env,
+        )
     }
 
     let stream_opts = pkg_db_stream.BlockStreamOptions {
@@ -268,509 +218,391 @@ priv fn run_starknet_locked_loop(
     let proc_state = pkg_starknet.StarknetEventProcessorState.new(proc_cfg)
     let last_block_received_ms = pkg_price_monitor.now_epoch_ms()
     watchdog.touch(last_block_received_ms)
-    let rebuild_filters = false
+    let filters = pkg_starknet.build_starknet_stream_filters(
+        proc_cfg,
+        launchy_enabled,
+    )
+    let adapter = pkg_starknet.StarknetAdapter.new(
+        rpc.clone(),
+        filters,
+        pkg_starknet.DEFAULT_CHUNK_SIZE,
+        pkg_starknet.DEFAULT_MAX_PAGES,
+    )?
 
+    let state = pkg_db_stream.init_stream_state(
+        current_cursor,
+        pkg_db_stream.dao_load_finalized_cursor(mut conn, chain_id)?,
+        stream_opts,
+    )?
+
+    // `verifiedStart` (`checkStartingCursor`)
     while !cancel.is_cancelled() {
-            rebuild_filters = false
-            let filters = pkg_starknet.build_starknet_stream_filters(
-                proc_cfg,
-                launchy_ready,
-                capture_boundary,
-            )
-            let adapter = pkg_starknet.StarknetAdapter.new(
-                rpc.clone(),
-                filters,
-                pkg_starknet.DEFAULT_CHUNK_SIZE,
-                pkg_starknet.DEFAULT_MAX_PAGES,
-            )?
-
-            let iter_res: Result<(), pkg_types.IndexerError> = try {
-                let state = pkg_db_stream.init_stream_state(
+        if state.cursor_block <= 0i64 {
+            pkg_db_stream.clear_read_failures(mut state)
+            break
+        }
+        let start_chk: Result<Option<Option<pkg_types.ChainHead>>, pkg_types.IndexerError> = try {
+            let blk_opt = adapter.fetch_block(state.cursor_block)?
+            let .Some(blk) = blk_opt else {
+                fail pkg_types.IndexerError.Rpc("Could not verify the stored cursor at block ${state.cursor_block}")
+            }
+            if blk.number != state.cursor_block {
+                fail pkg_types.IndexerError.Rpc("Could not verify the stored cursor at block ${state.cursor_block}")
+            }
+            if current_cursor.unique_key == .Some(blk.hash) {
+                .None
+            } else {
+                let rec = sn_common_stored_cursor(
+                    mut conn,
+                    adapter,
+                    chain_id,
                     current_cursor,
-                    pkg_db_stream.dao_load_finalized_cursor(mut conn, chain_id)?,
-                    stream_opts,
+                    state.cursor_block + 1i64,
+                    starting_cursor_block,
+                    max_reorg_depth,
+                    state.finalized,
                 )?
-
-                // `verifiedStart` (`checkStartingCursor`)
-                while !cancel.is_cancelled() {
-                    if state.cursor_block <= 0i64 {
-                        pkg_db_stream.clear_read_failures(mut state)
-                        break
-                    }
-                    let start_chk: Result<Option<Option<pkg_types.ChainHead>>, pkg_types.IndexerError> = try {
-                        let blk_opt = adapter.fetch_block(state.cursor_block)?
-                        let .Some(blk) = blk_opt else {
-                            fail pkg_types.IndexerError.Rpc("Could not verify the stored cursor at block ${state.cursor_block}")
-                        }
-                        if blk.number != state.cursor_block {
-                            fail pkg_types.IndexerError.Rpc("Could not verify the stored cursor at block ${state.cursor_block}")
-                        }
-                        if current_cursor.unique_key == .Some(blk.hash) {
-                            .None
-                        } else {
-                            let rec = sn_common_stored_cursor(
-                                mut conn,
-                                adapter,
-                                chain_id,
-                                current_cursor,
-                                state.cursor_block + 1i64,
-                                starting_cursor_block,
-                                max_reorg_depth,
-                                state.finalized,
-                            )?
-                            .Some(rec)
-                        }
-                    }
-                    match start_chk {
-                        .Ok(inv_opt) => {
-                            pkg_db_stream.clear_read_failures(mut state)
-                            if inv_opt is .Some(landing) {
-                                let (inv_cur, _head) = pkg_db_stream.landing_cursor(landing)
-                                let prev_blk = current_cursor.order_key
-                                log_worker_warn(
-                                    wtag,
-                                    "Startup cursor verification rolling back from block ${prev_blk} to canonical block ${inv_cur.order_key}",
-                                    env,
-                                )
-                                pkg_db_stream.rollback_to(mut state, inv_cur)
-                                current_cursor = pkg_db_stream.runtime_apply_invalidate(
-                                    mut conn,
-                                    chain_id,
-                                    current_cursor,
-                                    landing,
-                                    max_reorg_depth,
-                                )?
-                                if launchy_enabled {
-                                    let prev_ready = launchy_ready
-                                    let prev_cap = capture_boundary
-                                    launchy_ready = pkg_db_stream.dao_has_ready_launchy_coverage(
-                                        mut conn,
-                                        chain_id,
-                                        pkg_starknet.LAUNCHY_CORE,
-                                    )?
-                                    if !launchy_ready {
-                                        let cap_opt: Option<i64> = pkg_db_stream.dao_open_launchy_capture(
-                                            mut conn,
-                                            chain_id,
-                                            pkg_starknet.LAUNCHY_START,
-                                            current_cursor,
-                                        ) ?? .None
-                                        capture_boundary = cap_opt
-                                        capture_healthy = cap_opt is .Some(_)
-                                    } else {
-                                        capture_boundary = .None
-                                        capture_healthy = false
-                                    }
-                                    if (launchy_ready != prev_ready) || (capture_boundary != prev_cap) {
-                                        rebuild_filters = true
-                                        break
-                                    }
-                                }
-                            }
-                            break
-                        }
-                        .Err(e) => {
-                            if e is .RollbackRefused(ref_msg) {
-                                log_worker_warn(wtag, "Rollback refused during startup verification: ${ref_msg}", env)
-                                fail e
-                            }
-                            if (e is .Db(_)) || conn.is_closed() {
-                                fail e
-                            }
-                            let delay = pkg_db_stream.backoff_after_read_failure(
-                                mut state,
-                                stream_opts,
-                                pkg_price_monitor.now_epoch_ms(),
-                                pkg_types.redact_secrets("${e}", env),
-                            )?
-                            log_worker_warn(
-                                wtag,
-                                "Startup cursor verification RPC read failed at block ${state.cursor_block} (retrying in ${delay}ms): ${e}",
-                                env,
-                            )
-                            if pkg_price_monitor.wait_cancel_or_ms(cancel, delay) { return }
-                        }
-                    }
+                .Some(rec)
+            }
+        }
+        match start_chk {
+            .Ok(inv_opt) => {
+                pkg_db_stream.clear_read_failures(mut state)
+                if inv_opt is .Some(landing) {
+                    let (inv_cur, _head) = pkg_db_stream.landing_cursor(landing)
+                    let prev_blk = current_cursor.order_key
+                    log_worker_warn(
+                        wtag,
+                        "Startup cursor verification rolling back from block ${prev_blk} to canonical block ${inv_cur.order_key}",
+                        env,
+                    )
+                    pkg_db_stream.rollback_to(mut state, inv_cur)
+                    current_cursor = pkg_db_stream.runtime_apply_invalidate(
+                        mut conn,
+                        chain_id,
+                        current_cursor,
+                        landing,
+                        max_reorg_depth,
+                    )?
                 }
+                break
+            }
+            .Err(e) => {
+                if e is .RollbackRefused(ref_msg) {
+                    log_worker_warn(wtag, "Rollback refused during startup verification: ${ref_msg}", env)
+                    fail e
+                }
+                if (e is .Db(_)) || conn.is_closed() {
+                    fail e
+                }
+                let delay = pkg_db_stream.backoff_after_read_failure(
+                    mut state,
+                    stream_opts,
+                    pkg_price_monitor.now_epoch_ms(),
+                    pkg_types.redact_secrets("${e}", env),
+                )?
+                log_worker_warn(
+                    wtag,
+                    "Startup cursor verification RPC read failed at block ${state.cursor_block} (retrying in ${delay}ms): ${e}",
+                    env,
+                )
+                if pkg_price_monitor.wait_cancel_or_ms(cancel, delay) { return }
+            }
+        }
+    }
 
-                // Main Starknet stream polling loop
-                while !cancel.is_cancelled() {
-                    let head_res: Result<Option<pkg_types.ChainHead>, pkg_types.IndexerError> = try {
-                        adapter.fetch_head()?
-                    }
-                    let head_opt = match head_res {
-                        .Ok(h) => h,
-                        .Err(e) => {
-                            if (e is .Db(_)) || conn.is_closed() {
-                                fail e
-                            }
-                            let delay = pkg_db_stream.backoff_after_read_failure(
-                                mut state,
-                                stream_opts,
-                                pkg_price_monitor.now_epoch_ms(),
-                                pkg_types.redact_secrets("${e}", env),
-                            )?
-                            log_worker_warn(
-                                wtag,
-                                "Head RPC read failed at cursor ${state.cursor_block} (retrying in ${delay}ms): ${e}",
-                                env,
-                            )
-                            if pkg_price_monitor.wait_cancel_or_ms(cancel, delay) { return }
-                            continue
-                        }
-                    }
-                    let .Some(head) = head_opt else {
-                        let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
-                        if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
-                        continue
-                    }
-                    state.last_head = .Some(head.clone_val())
+    // Main Starknet stream polling loop
+    while !cancel.is_cancelled() {
+        let head_res: Result<Option<pkg_types.ChainHead>, pkg_types.IndexerError> = try {
+            adapter.fetch_head()?
+        }
+        let head_opt = match head_res {
+            .Ok(h) => h,
+            .Err(e) => {
+                if (e is .Db(_)) || conn.is_closed() {
+                    fail e
+                }
+                let delay = pkg_db_stream.backoff_after_read_failure(
+                    mut state,
+                    stream_opts,
+                    pkg_price_monitor.now_epoch_ms(),
+                    pkg_types.redact_secrets("${e}", env),
+                )?
+                log_worker_warn(
+                    wtag,
+                    "Head RPC read failed at cursor ${state.cursor_block} (retrying in ${delay}ms): ${e}",
+                    env,
+                )
+                if pkg_price_monitor.wait_cancel_or_ms(cancel, delay) { return }
+                continue
+            }
+        }
+        let .Some(head) = head_opt else {
+            let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
+            if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
+            continue
+        }
+        state.last_head = .Some(head.clone_val())
 
-                    let .Some(plan_win) = pkg_db_stream.plan_read(state, head.number, stream_opts) else {
-                        let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
-                        if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
-                        continue
-                    }
+        let .Some(plan_win) = pkg_db_stream.plan_read(state, head.number, stream_opts) else {
+            let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
+            if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
+            continue
+        }
 
-                    if pkg_db_stream.at_head(state, head) {
-                        pkg_db_stream.clear_read_failures(mut state)
-                        if pkg_db_stream.finality_refresh_due(mut state, stream_opts, pkg_price_monitor.now_epoch_ms()) {
-                            // Finality only shortens later recoveries, so a failed read can wait.
-                            let fin_opt: Option<pkg_types.IndexerCursor> = sn_refresh_finality(mut state, adapter) ?? .None
-                            if fin_opt is .Some(fin_cur) {
-                                pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
-                                log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
-                            }
-                        }
-                        state.quiet_polls += 1i64
-                        let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
-                        if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
-                        continue
-                    }
+        if pkg_db_stream.at_head(state, head) {
+            pkg_db_stream.clear_read_failures(mut state)
+            if pkg_db_stream.finality_refresh_due(mut state, stream_opts, pkg_price_monitor.now_epoch_ms()) {
+                // Finality only shortens later recoveries, so a failed read can wait.
+                let fin_opt: Option<pkg_types.IndexerCursor> = sn_refresh_finality(mut state, adapter) ?? .None
+                if fin_opt is .Some(fin_cur) {
+                    pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
+                    log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
+                }
+            }
+            state.quiet_polls += 1i64
+            let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
+            if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
+            continue
+        }
 
-                    let snap_res: Result<(Vec<pkg_types.StreamStarknetBlock>, pkg_types.ChainHead, bool), pkg_types.IndexerError> = try {
-                        let anchor = if plan_win.to == head.number {
-                            head.clone_val()
-                        } else {
-                            pkg_db_stream.require_valid_header(
-                                adapter.fetch_block(plan_win.to)?,
-                                plan_win.to,
-                                true,
-                            )?
-                        }
-                        // At the cursor's own height there is nothing to read, only its hash to check.
-                        let blocks: Vec<pkg_types.StreamStarknetBlock> = []
-                        if plan_win.from <= plan_win.to {
-                            blocks = adapter.read_range(
-                                plan_win.from,
-                                plan_win.to,
-                                .Some(anchor.hash_hex.clone()),
-                            )?
-                        }
-                        sn_validate_range_blocks(blocks.view_of(), plan_win.from, anchor)?
-                        adapter.complete_blocks(mut blocks, anchor)?
-                        let cursor_changed: bool = match state.cursor_hash {
-                            .None => false,
-                            .Some(ch) => match pkg_db_stream.cursor_hash_named_by(state, anchor) {
-                                .Some(parent) => parent != ch,
-                                .None => {
-                                    let cb = pkg_db_stream.require_valid_header(
-                                        adapter.fetch_block(state.cursor_block)?,
-                                        state.cursor_block,
-                                        true,
-                                    )?
-                                    cb.hash != ch
-                                }
-                            }
-                        }
-                        let end_chk = pkg_db_stream.require_valid_header(
-                            adapter.fetch_block(anchor.number)?,
-                            anchor.number,
+        let snap_res: Result<(Vec<pkg_types.StreamStarknetBlock>, pkg_types.ChainHead, bool), pkg_types.IndexerError> = try {
+            let anchor = if plan_win.to == head.number {
+                head.clone_val()
+            } else {
+                pkg_db_stream.require_valid_header(
+                    adapter.fetch_block(plan_win.to)?,
+                    plan_win.to,
+                    true,
+                )?
+            }
+            // At the cursor's own height there is nothing to read, only its hash to check.
+            let blocks: Vec<pkg_types.StreamStarknetBlock> = []
+            if plan_win.from <= plan_win.to {
+                blocks = adapter.read_range(
+                    plan_win.from,
+                    plan_win.to,
+                    .Some(anchor.hash_hex.clone()),
+                )?
+            }
+            sn_validate_range_blocks(blocks.view_of(), plan_win.from, anchor)?
+            adapter.complete_blocks(mut blocks, anchor)?
+            let cursor_changed: bool = match state.cursor_hash {
+                .None => false,
+                .Some(ch) => match pkg_db_stream.cursor_hash_named_by(state, anchor) {
+                    .Some(parent) => parent != ch,
+                    .None => {
+                        let cb = pkg_db_stream.require_valid_header(
+                            adapter.fetch_block(state.cursor_block)?,
+                            state.cursor_block,
                             true,
                         )?
-                        if end_chk.hash != anchor.hash {
-                            fail pkg_types.IndexerError.StaleSnapshot(
-                                "Block ${anchor.number} changed hash during the range read; retry the snapshot"
-                            )
-                        }
-                        (move blocks, move anchor, cursor_changed)
+                        cb.hash != ch
                     }
+                }
+            }
+            let end_chk = pkg_db_stream.require_valid_header(
+                adapter.fetch_block(anchor.number)?,
+                anchor.number,
+                true,
+            )?
+            if end_chk.hash != anchor.hash {
+                fail pkg_types.IndexerError.StaleSnapshot(
+                    "Block ${anchor.number} changed hash during the range read; retry the snapshot"
+                )
+            }
+            (move blocks, move anchor, cursor_changed)
+        }
 
-                    let (event_blocks, anchor, cursor_changed) = match snap_res {
-                        .Ok(t) => {
-                            pkg_db_stream.clear_stale_snapshots(mut state)
-                            pkg_db_stream.clear_read_failures(mut state)
-                            move t
-                        }
-                        .Err(e) => {
-                            if (e is .Db(_)) || conn.is_closed() || (e is .RollbackRefused(_)) {
-                                fail e
-                            }
-                            if is_stale_snapshot_err(e) {
-                                if !pkg_db_stream.record_stale_snapshot(mut state) {
-                                    fail e
-                                }
-                                log_worker_warn(
-                                    wtag,
-                                    "Stale snapshot reading blocks ${plan_win.from}..${plan_win.to}; retrying: ${e}",
-                                    env,
-                                )
-                                if pkg_price_monitor.wait_cancel_or_ms(cancel, stream_opts.poll_interval_ms) { return }
-                                continue
-                            }
-                            // CRITICAL: Starknet v0.10 missing transaction_index / event_index protocol floor
-                            // MUST fail closed immediately rather than backing off for 10 minutes!
-                            if e is .Rpc(ref_msg) {
-                                if ref_msg.contains("no transaction_index or event_index") {
-                                    log_worker_warn(
-                                        wtag,
-                                        "Refusing Starknet RPC downgrade below v0.10 floor: ${ref_msg}",
-                                        env,
-                                    )
-                                    fail e
-                                }
-                            }
-                            let delay = pkg_db_stream.backoff_after_read_failure(
-                                mut state,
-                                stream_opts,
-                                pkg_price_monitor.now_epoch_ms(),
-                                pkg_types.redact_secrets("${e}", env),
-                            )?
-                            log_worker_warn(
-                                wtag,
-                                "Range RPC read failed for blocks ${plan_win.from}..${plan_win.to} (retrying in ${delay}ms): ${e}",
-                                env,
-                            )
-                            pkg_db_stream.record_range_failure(mut state, plan_win)
-                            if pkg_price_monitor.wait_cancel_or_ms(cancel, delay) { return }
-                            continue
-                        }
+        let (event_blocks, anchor, cursor_changed) = match snap_res {
+            .Ok(t) => {
+                pkg_db_stream.clear_stale_snapshots(mut state)
+                pkg_db_stream.clear_read_failures(mut state)
+                move t
+            }
+            .Err(e) => {
+                if (e is .Db(_)) || conn.is_closed() || (e is .RollbackRefused(_)) || (e is .Config(_)) {
+                    fail e
+                }
+                if is_stale_snapshot_err(e) {
+                    if !pkg_db_stream.record_stale_snapshot(mut state) {
+                        fail e
                     }
+                    log_worker_warn(
+                        wtag,
+                        "Stale snapshot reading blocks ${plan_win.from}..${plan_win.to}; retrying: ${e}",
+                        env,
+                    )
+                    if pkg_price_monitor.wait_cancel_or_ms(cancel, stream_opts.poll_interval_ms) { return }
+                    continue
+                }
+                let delay = pkg_db_stream.backoff_after_read_failure(
+                    mut state,
+                    stream_opts,
+                    pkg_price_monitor.now_epoch_ms(),
+                    pkg_types.redact_secrets("${e}", env),
+                )?
+                log_worker_warn(
+                    wtag,
+                    "Range RPC read failed for blocks ${plan_win.from}..${plan_win.to} (retrying in ${delay}ms): ${e}",
+                    env,
+                )
+                pkg_db_stream.record_range_failure(mut state, plan_win)
+                if pkg_price_monitor.wait_cancel_or_ms(cancel, delay) { return }
+                continue
+            }
+        }
 
-                    if cursor_changed {
-                        let landing = sn_common_stored_cursor(
+        if cursor_changed {
+            let landing = sn_common_stored_cursor(
+                mut conn,
+                adapter,
+                chain_id,
+                current_cursor,
+                state.cursor_block + 1i64,
+                starting_cursor_block,
+                max_reorg_depth,
+                state.finalized,
+            )?
+            let (inv_cur, _head) = pkg_db_stream.landing_cursor(landing)
+            pkg_db_stream.rollback_to(mut state, inv_cur)
+            let prev_blk = current_cursor.order_key
+            log_worker_warn(
+                wtag,
+                "Reorg detected; rolling back cursor from block ${prev_blk} to block ${inv_cur.order_key}",
+                env,
+            )
+            current_cursor = pkg_db_stream.runtime_apply_invalidate(
+                mut conn,
+                chain_id,
+                current_cursor,
+                landing,
+                max_reorg_depth,
+            )?
+            state.quiet_polls = 0i64
+            if pkg_price_monitor.wait_cancel_or_ms(cancel, stream_opts.poll_interval_ms) { return }
+            continue
+        }
+
+        // Commit every block with events, then the end of the range, so the cursor covers it all.
+        let had_events = !event_blocks.is_empty()
+        let last_event_num: Option<i64> = .None
+        if had_events {
+            state.quiet_polls = 0i64
+            last_event_num = .Some(event_blocks[event_blocks.len() - 1u64].header.number)
+        }
+        if pkg_db_stream.tail_empty_head(state, last_event_num, anchor) is .Some(tail) {
+            event_blocks.push(pkg_types.StreamStarknetBlock { header: tail, logs: [] })
+        }
+
+        for fi in 0u64..event_blocks.len() {
+            let blk = event_blocks[fi].clone()
+            let planned = pkg_starknet.get_planned_events(blk).to_i32()
+            last_block_received_ms = pkg_price_monitor.now_epoch_ms()
+            watchdog.touch(last_block_received_ms)
+            let end_cur = pkg_types.IndexerCursor {
+                order_key: blk.header.number,
+                unique_key: .Some(blk.header.hash),
+            }
+            let head_rec = blk.header.to_block_head()
+            let prev_cursor = current_cursor
+            pkg_db_stream.runtime_begin_block_tx(
+                mut conn,
+                chain_id,
+                prev_cursor,
+                head_rec,
+                planned,
+                max_reorg_depth,
+            )?
+            let blk_tx_res: Result<(pkg_types.IndexerCursor, u64), pkg_types.IndexerError> = try {
+                let (ops, ev_cnt) = pkg_starknet.process_block_events(mut proc_state, blk)?
+                for oi in 0u64..ops.len() {
+                    pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[oi].clone())?
+                }
+
+                let launchy_cnt: u64 = 0u64
+                if launchy_enabled && blk.header.number >= pkg_starknet.LAUNCHY_START {
+                    if pkg_starknet.block_has_launchy_events(blk) {
+                        let l_ops = pkg_starknet.decode_launchy_block(
                             mut conn,
-                            adapter,
                             chain_id,
-                            current_cursor,
-                            state.cursor_block + 1i64,
-                            starting_cursor_block,
-                            max_reorg_depth,
-                            state.finalized,
+                            blk,
+                            blk.header.number,
+                            rpc,
                         )?
-                        let (inv_cur, _head) = pkg_db_stream.landing_cursor(landing)
-                        pkg_db_stream.rollback_to(mut state, inv_cur)
-                        let prev_blk = current_cursor.order_key
-                        log_worker_warn(
-                            wtag,
-                            "Reorg detected; rolling back cursor from block ${prev_blk} to block ${inv_cur.order_key}",
-                            env,
-                        )
-                        current_cursor = pkg_db_stream.runtime_apply_invalidate(
+                        launchy_cnt = l_ops.len()
+                        for li in 0u64..l_ops.len() {
+                            pkg_db_stream.dao_apply_op(mut conn, chain_id, l_ops[li].clone())?
+                        }
+                    }
+                    if prev_cursor.order_key < pkg_starknet.LAUNCHY_START {
+                        pkg_db_stream.dao_start_launchy_coverage(
                             mut conn,
                             chain_id,
-                            current_cursor,
-                            landing,
-                            max_reorg_depth,
+                            pkg_starknet.LAUNCHY_CORE,
+                            pkg_starknet.LAUNCHY_START,
+                            head_rec,
                         )?
-                        if launchy_enabled {
-                            let prev_ready = launchy_ready
-                            let prev_cap = capture_boundary
-                            launchy_ready = pkg_db_stream.dao_has_ready_launchy_coverage(
-                                mut conn,
-                                chain_id,
-                                pkg_starknet.LAUNCHY_CORE,
-                            )?
-                            if !launchy_ready {
-                                let cap_opt: Option<i64> = pkg_db_stream.dao_open_launchy_capture(
-                                    mut conn,
-                                    chain_id,
-                                    pkg_starknet.LAUNCHY_START,
-                                    current_cursor,
-                                ) ?? .None
-                                capture_boundary = cap_opt
-                                capture_healthy = cap_opt is .Some(_)
-                            } else {
-                                capture_boundary = .None
-                                capture_healthy = false
-                            }
-                            if (launchy_ready != prev_ready) || (capture_boundary != prev_cap) {
-                                rebuild_filters = true
-                                break
-                            }
-                        }
-                        state.quiet_polls = 0i64
-                        if pkg_price_monitor.wait_cancel_or_ms(cancel, stream_opts.poll_interval_ms) { return }
-                        continue
-                    }
-
-                    // Commit every block with events, then the end of the range, so the cursor covers it all.
-                    let had_events = !event_blocks.is_empty()
-                    let last_event_num: Option<i64> = .None
-                    if had_events {
-                        state.quiet_polls = 0i64
-                        last_event_num = .Some(event_blocks[event_blocks.len() - 1u64].header.number)
-                    }
-                    if pkg_db_stream.tail_empty_head(state, last_event_num, anchor) is .Some(tail) {
-                        event_blocks.push(pkg_types.StreamStarknetBlock { header: tail, logs: [] })
-                    }
-
-                    for fi in 0u64..event_blocks.len() {
-                        let blk = event_blocks[fi].clone()
-                        let planned = pkg_starknet.get_planned_events(blk).to_i32()
-                        last_block_received_ms = pkg_price_monitor.now_epoch_ms()
-                        watchdog.touch(last_block_received_ms)
-                        let end_cur = pkg_types.IndexerCursor {
-                            order_key: blk.header.number,
-                            unique_key: .Some(blk.header.hash),
-                        }
-                        let head_rec = blk.header.to_block_head()
-                        let prev_cursor = current_cursor
-                        pkg_db_stream.runtime_begin_block_tx(
+                    } else {
+                        pkg_db_stream.dao_advance_launchy_coverage(
                             mut conn,
                             chain_id,
                             prev_cursor,
-                            head_rec,
-                            planned,
-                            max_reorg_depth,
+                            blk.header.number,
+                            blk.header.hash,
                         )?
-                        let next_launchy_ready = launchy_ready
-                        let next_capture_healthy = capture_healthy
-                        let blk_tx_res: Result<(pkg_types.IndexerCursor, u64), pkg_types.IndexerError> = try {
-                            let (ops, ev_cnt) = pkg_starknet.process_block_events(mut proc_state, blk)?
-                            for oi in 0u64..ops.len() {
-                                pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[oi].clone())?
-                            }
-
-                            // Capture before decoding.
-                            if (capture_boundary is .Some(_)) && !next_launchy_ready {
-                                let ok_cap = if next_capture_healthy {
-                                    pkg_db_stream.dao_capture_launchy_block(
-                                        mut conn,
-                                        chain_id,
-                                        prev_cursor,
-                                        blk,
-                                        pkg_starknet.ORDINARY_PROCESSOR_COUNT,
-                                    ) ?? false
-                                } else {
-                                    false
-                                }
-                                next_capture_healthy = ok_cap
-                                if !next_capture_healthy {
-                                    next_launchy_ready = pkg_db_stream.dao_has_ready_launchy_coverage_at_commit(
-                                        mut conn,
-                                        chain_id,
-                                        pkg_starknet.LAUNCHY_CORE,
-                                    )?
-                                }
-                            }
-
-                            let launchy_cnt: u64 = 0u64
-                            if next_launchy_ready && blk.header.number >= pkg_starknet.LAUNCHY_START {
-                                if pkg_starknet.block_has_launchy_events(blk) {
-                                    let l_ops = pkg_starknet.decode_launchy_block(
-                                        mut conn,
-                                        chain_id,
-                                        blk,
-                                        blk.header.number,
-                                        rpc,
-                                    )?
-                                    launchy_cnt = l_ops.len()
-                                    for li in 0u64..l_ops.len() {
-                                        pkg_db_stream.dao_apply_op(mut conn, chain_id, l_ops[li].clone())?
-                                    }
-                                }
-                                pkg_db_stream.dao_advance_launchy_coverage(
-                                    mut conn,
-                                    chain_id,
-                                    prev_cursor,
-                                    blk.header.number,
-                                    blk.header.hash,
-                                )?
-                            }
-
-                            let written = pkg_db_stream.runtime_commit_block_tx(
-                                mut conn,
-                                chain_id,
-                                prev_cursor,
-                                end_cur,
-                                head_rec,
-                            )?
-                            (written, ev_cnt + launchy_cnt)
-                        }
-                        match blk_tx_res {
-                            .Ok((written, total_evts)) => {
-                                current_cursor = written
-                                if capture_healthy && !next_capture_healthy {
-                                    log_worker_warn(
-                                        wtag,
-                                        "Launchy capture stopped at block ${blk.header.number} (ready_coverage=${next_launchy_ready})",
-                                        env,
-                                    )
-                                }
-                                if next_launchy_ready != launchy_ready {
-                                    rebuild_filters = true
-                                }
-                                launchy_ready = next_launchy_ready
-                                capture_healthy = next_capture_healthy
-                                if total_evts > 0u64 || pkg_types.should_log_debug(env) {
-                                    let now_after = pkg_price_monitor.now_epoch_ms()
-                                    let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
-                                    let lag_ms = std.num.max<i64>(0i64, now_after - blk.header.timestamp_ms)
-                                    log_worker_info(
-                                        wtag,
-                                        "Indexed block ${blk.header.number} (evts=${total_evts}, lag=${lag_ms}ms, took=${took_ms}ms)",
-                                        env,
-                                    )
-                                }
-                            }
-                            .Err(e) => {
-                                pkg_types.pg_rollback_quiet(mut conn)
-                                fail e
-                            }
-                        }
-                    }
-
-                    pkg_db_stream.finish_tick(mut state, anchor)
-
-                    if plan_win.to >= head.number {
-                        if pkg_db_stream.finality_refresh_due(mut state, stream_opts, pkg_price_monitor.now_epoch_ms()) {
-                            // Finality only shortens later recoveries, so a failed read can wait.
-                            let fin_opt: Option<pkg_types.IndexerCursor> = sn_refresh_finality(mut state, adapter) ?? .None
-                            if fin_opt is .Some(fin_cur) {
-                                pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
-                                log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
-                            }
-                        }
-                    }
-
-                    if rebuild_filters {
-                        break
-                    }
-
-                    if plan_win.to >= head.number {
-                        if !had_events {
-                            state.quiet_polls += 1i64
-                        }
-                        let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
-                        if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
                     }
                 }
+
+                let written = pkg_db_stream.runtime_commit_block_tx(
+                    mut conn,
+                    chain_id,
+                    prev_cursor,
+                    end_cur,
+                    head_rec,
+                )?
+                (written, ev_cnt + launchy_cnt)
             }
-            match iter_res {
-                .Ok(()) => {
-                    if rebuild_filters && !cancel.is_cancelled() {
-                        continue
+            match blk_tx_res {
+                .Ok((written, total_evts)) => {
+                    current_cursor = written
+                    if total_evts > 0u64 || pkg_types.should_log_debug(env) {
+                        let now_after = pkg_price_monitor.now_epoch_ms()
+                        let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
+                        let lag_ms = std.num.max<i64>(0i64, now_after - blk.header.timestamp_ms)
+                        log_worker_info(
+                            wtag,
+                            "Indexed block ${blk.header.number} (evts=${total_evts}, lag=${lag_ms}ms, took=${took_ms}ms)",
+                            env,
+                        )
                     }
-                    break
                 }
-                .Err(err) => {
-                    if err is .RollbackRefused(ref_msg) {
-                        log_worker_warn(wtag, "Rollback refused: ${ref_msg}", env)
-                        fail err
-                    }
-                    fail err
+                .Err(e) => {
+                    pkg_types.pg_rollback_quiet(mut conn)
+                    fail e
                 }
             }
         }
+
+        pkg_db_stream.finish_tick(mut state, anchor)
+
+        if plan_win.to >= head.number {
+            if pkg_db_stream.finality_refresh_due(mut state, stream_opts, pkg_price_monitor.now_epoch_ms()) {
+                // Finality only shortens later recoveries, so a failed read can wait.
+                let fin_opt: Option<pkg_types.IndexerCursor> = sn_refresh_finality(mut state, adapter) ?? .None
+                if fin_opt is .Some(fin_cur) {
+                    pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
+                    log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
+                }
+            }
+        }
+
+        if plan_win.to >= head.number {
+            if !had_events {
+                state.quiet_polls += 1i64
+            }
+            let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
+            if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
+        }
+    }
 }

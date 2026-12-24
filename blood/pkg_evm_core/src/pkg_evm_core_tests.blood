@@ -568,14 +568,6 @@ test "evm rpc envelope and url validation" {
     assert is_alchemy_rpc_url("https://eth.llamarpc.com") == false
     let alc_err = try { assert_alchemy_log_range(["https://eth-mainnet.g.alchemy.com/v2/abc"], 10_001i64, "GET_LOGS_RANGE_SIZE")? }
     assert alc_err is .Err(_)
-
-    let bad_id = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x1\"}")? }
-    assert bad_id is .Err(_)
-    let both = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\",\"error\":{\"code\":-32000,\"message\":\"oops\"}}")? }
-    assert both is .Err(_)
-    let rpc_err = try { parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32005,\"message\":\"limit\"}}")? }
-    assert rpc_err is .Err(_)
-    assert parse_chain_id_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")? == 4663i64
 }
 
 test "sticky rpc refuses wrong chain id and fails over on read error" {
@@ -684,17 +676,17 @@ test "v2 core pool initialized emits mev capture pool key when extension matches
 }
 
 test "parse block and log responses" {
-    let block_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0xa\",\"hash\":\"0xABCDEF0000000000000000000000000000000000000000000000000000000001\",\"timestamp\":\"0x65f00000\",\"baseFeePerGas\":\"0x3b9aca00\"}}"
-    let .Some(head) = parse_block_response(block_json)? else { assert false; return }
+    let block_json = "{\"number\":\"0xa\",\"hash\":\"0xABCDEF0000000000000000000000000000000000000000000000000000000001\",\"timestamp\":\"0x65f00000\",\"baseFeePerGas\":\"0x3b9aca00\"}"
+    let .Some(head) = parse_block_result(block_json)? else { assert false; return }
     assert head.number == 10i64
     assert head.hash_hex == "0xabcdef0000000000000000000000000000000000000000000000000000000001"
     assert head.timestamp_ms == 0x65f00000i64 * 1000i64
     assert head.base_fee_per_gas == .Some(uint.U256.from_u64(1_000_000_000u64))
 
-    assert parse_block_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}")? is .None
+    assert parse_block_result("null")? is .None
 
-    let logs_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"topics\":[\"0x00000000000000000000000000000000000000000000000000000000000000bb\"],\"data\":\"0x1234\",\"blockHash\":\"0x000000000000000000000000000000000000000000000000000000000000000a\",\"blockNumber\":\"0xa\",\"blockTimestamp\":\"0x10\",\"transactionHash\":\"0x00000000000000000000000000000000000000000000000000000000000000cc\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]}"
-    let logs = parse_get_logs_response(logs_json)?
+    let logs_json = "[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"topics\":[\"0x00000000000000000000000000000000000000000000000000000000000000bb\"],\"data\":\"0x1234\",\"blockHash\":\"0x000000000000000000000000000000000000000000000000000000000000000a\",\"blockNumber\":\"0xa\",\"blockTimestamp\":\"0x10\",\"transactionHash\":\"0x00000000000000000000000000000000000000000000000000000000000000cc\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]"
+    let logs = parse_logs_result(logs_json)?
     assert logs.len() == 1u64
     assert logs[0u64].block_number == 10i64
     assert logs[0u64].block_timestamp_sec == .Some(16i64)
@@ -960,14 +952,14 @@ test "tls 1.2 curl fallback config escaping trailer parsing and error helpers" {
     assert trunc_utf8.ends_with("...")
     assert pkg_types.log_level_rank(pkg_types.EnvMap.empty()) == 2u8
 
-    // `format_evm_http_status_err` MUST redact URL, JSON-escaped `\/` URL, bare key-shaped tokens,
+    // `pkg_types.http_status_error` MUST redact URL, JSON-escaped `\/` URL, bare key-shaped tokens,
     // and query values BEFORE the 200-byte preview cut so a key straddling byte 200 never leaks!
     let secret_key = "SuperSecretApiKey9876543210ABCDEF"
     let q_secret = "QuerySecretToken1234567890XYZ"
     let rpc_url = "https://arb.provider.test/custom/${secret_key}?customParam=${q_secret}"
     let pad_185 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     let err_with_boundary_key = "${pad_185} url=https:\\/\\/arb.provider.test\\/custom\\/${secret_key}?customParam=${q_secret} bare=${secret_key} q=${q_secret}"
-    let formatted = format_evm_http_status_err(429u16, rpc_url, err_with_boundary_key)
+    let formatted = pkg_types.http_status_error(429u16, rpc_url, err_with_boundary_key)
     let f_str = "${formatted}"
     assert !f_str.contains(secret_key)
     assert !f_str.contains("SuperSecret")
@@ -980,7 +972,7 @@ test "non-array RPC records cannot advance an empty range" {
     for i in 0u64..invalid.len() {
         let value = invalid[i]
         let rejected = try {
-            let _ = parse_get_logs_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${value}}")?
+            let _ = parse_logs_result("${value}")?
             false
         } catch {
             pkg_types.IndexerError.Rpc(_) => true,
@@ -993,9 +985,9 @@ test "non-array RPC records cannot advance an empty range" {
 test "a log without topics is refused, not taken for a log that matches nothing" {
     let hash = "0x1111111111111111111111111111111111111111111111111111111111111111"
     let rest = "\"address\":\"0x0000000000000000000000000000000000000001\",\"data\":\"0x\",\"blockHash\":\"${hash}\",\"blockNumber\":\"0x1\",\"transactionHash\":\"${hash}\",\"transactionIndex\":\"0x0\",\"logIndex\":\"0x0\""
-    let with_topics = parse_get_logs_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"topics\":[],${rest}}]}")?
+    let with_topics = parse_logs_result("[{\"topics\":[],${rest}}]")?
     assert with_topics.len() == 1u64
-    let without = try { parse_get_logs_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{${rest}}]}")? }
+    let without = try { parse_logs_result("[{${rest}}]")? }
     assert without is .Err(_)
 }
 

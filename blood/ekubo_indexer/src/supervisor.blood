@@ -246,7 +246,7 @@ pub fn build_chain_worker_env(
     entry: pkg_types.ChainSupervisorEntry,
 ) -> pkg_types.EnvMap {
     let cenv = pkg_types.EnvMap.empty()
-    let system_and_shared_keys: [str; 26] = [
+    let system_and_shared_keys: [str; 24] = [
         "PATH",
         "HOME",
         "TMPDIR",
@@ -271,8 +271,6 @@ pub fn build_chain_worker_env(
         "UI_MULTIPLIER_ABSENT_REPROBE_SECONDS",
         "MULTICALL3_ADDRESS",
         "INDEXER_BASE_DIR",
-        "LAUNCHY_STARTUP_PLAN",
-        "LAUNCHY_STARTUP_SHA256",
     ]
     for i in 0u64..system_and_shared_keys.len() {
         let k = system_and_shared_keys[i]

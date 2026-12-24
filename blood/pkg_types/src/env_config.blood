@@ -128,7 +128,7 @@ priv fn known_host_env_keys_a() -> [str; 66] {
     ]
 }
 
-priv fn known_host_env_keys_b() -> [str; 34] {
+priv fn known_host_env_keys_b() -> [str; 32] {
     [
         "TOKEN_PRICE_SYNC_INTERVAL_MS",
         "MAX_QUOTER_REQUESTS_PER_MINUTE",
@@ -147,8 +147,6 @@ priv fn known_host_env_keys_b() -> [str; 34] {
         "MULTICALL3_ADDRESS",
         "INDEXER_BASE_DIR",
         "RESTART_DELAY_SECONDS",
-        "LAUNCHY_STARTUP_PLAN",
-        "LAUNCHY_STARTUP_SHA256",
         "LOG_LEVEL",
         "BLOOD_THREADS",
         "MALLOC_ARENA_MAX",

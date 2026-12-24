@@ -71,13 +71,13 @@ pub fn run_pgo_self_train() -> u8 {
         }
 
         // Exercise JSON-RPC block & log parsing
-        let blk_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0x1406f40\",\"hash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"parentHash\":\"0x2222222222222222222222222222222222222222222222222222222222222222\",\"timestamp\":\"0x67000000\",\"baseFeePerGas\":\"0x3b9aca00\"}}"
-        if (try { pkg_evm_core.parse_block_response(blk_json)? }) is .Ok(.Some(h)) {
+        let blk_json = "{\"number\":\"0x1406f40\",\"hash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"parentHash\":\"0x2222222222222222222222222222222222222222222222222222222222222222\",\"timestamp\":\"0x67000000\",\"baseFeePerGas\":\"0x3b9aca00\"}"
+        if (try { pkg_evm_core.parse_block_result(blk_json)? }) is .Ok(.Some(h)) {
             acc = acc ^ h.number
         }
 
-        let logs_json = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"address\":\"0x00000000000014aA86C5d3c41765bb24e11bd701\",\"topics\":[\"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef\",\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"0x0000000000000000000000000000000000000000000000000000000000000002\",\"0x000000000000000000000000000000000000000000000000000000000000002a\"],\"data\":\"0x\",\"blockNumber\":\"0x1406f40\",\"blockHash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"transactionHash\":\"0x3333333333333333333333333333333333333333333333333333333333333333\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]}"
-        if (try { pkg_evm_core.parse_get_logs_response(logs_json)? }) is .Ok(logs) {
+        let logs_json = "[{\"address\":\"0x00000000000014aA86C5d3c41765bb24e11bd701\",\"topics\":[\"0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef\",\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"0x0000000000000000000000000000000000000000000000000000000000000002\",\"0x000000000000000000000000000000000000000000000000000000000000002a\"],\"data\":\"0x\",\"blockNumber\":\"0x1406f40\",\"blockHash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"transactionHash\":\"0x3333333333333333333333333333333333333333333333333333333333333333\",\"transactionIndex\":\"0x1\",\"logIndex\":\"0x2\",\"removed\":false}]"
+        if (try { pkg_evm_core.parse_logs_result(logs_json)? }) is .Ok(logs) {
             acc = acc ^ logs.len().to_i64()
         }
 

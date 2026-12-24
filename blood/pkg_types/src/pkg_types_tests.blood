@@ -67,3 +67,20 @@ test "supervisor json parsing" {
     assert cfg[0u64].extra_envs.len() == 1u64
     assert cfg[1u64].network_type == .Starknet
 }
+
+test "a JSON-RPC reply holds one result or one error for this request" {
+    assert parse_json_rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[1, 2]}")? == JsonRpcReply.Result("[1, 2]")
+    assert parse_json_rpc_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":24,\"message\":\"Block not found\"}}")?
+        == JsonRpcReply.Error { code: 24i64, message: "Block not found" }
+    let refused: Vec<str> = [
+        "null",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":1}",
+        "{\"id\":1,\"result\":1}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{\"code\":1,\"message\":\"x\"}}",
+    ]
+    for i in 0u64..refused.len() {
+        assert (try { parse_json_rpc_reply(refused[i])? }) is .Err(_)
+    }
+}

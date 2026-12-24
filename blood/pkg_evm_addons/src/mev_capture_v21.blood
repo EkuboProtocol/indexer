@@ -243,7 +243,7 @@ pub fn rpc_fetch_mev_capture_v21_config(
     rpc_url: str,
     extension: abi.Address20,
     block_hash_hex: str,
-) -> pkg_types.MevCaptureV21ConfigData needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> pkg_types.MevCaptureV21ConfigData needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let calldata = encode_get_config_call()
     let raw = rpc_eth_call_at_block_hash(rpc_url, extension, calldata.view_of(), block_hash_hex)?
     decode_mev_capture_v21_config(raw.view_of())?
@@ -255,7 +255,7 @@ pub fn rpc_fetch_mev_capture_v21_anchor(
     extension: abi.Address20,
     pool_id: uint.U256,
     block_hash_hex: str,
-) -> pkg_types.MevCaptureV21AnchorData needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> pkg_types.MevCaptureV21AnchorData needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let calldata = encode_get_anchor_call(pool_id)
     let raw = rpc_eth_call_at_block_hash(rpc_url, extension, calldata.view_of(), block_hash_hex)?
     decode_mev_capture_v21_anchor(raw.view_of())?

@@ -602,7 +602,7 @@ pub struct LimitOrdersFetchedChunk {
 pub fn fetch_and_decode_limit_orders_chunk(
     mut conn: pg.Conn,
     chain_id: i64,
-    endpoint: pkg_evm_core.EvmRpcEndpoint,
+    endpoint: pkg_evm_core.StickyEndpoint,
     cfg: LimitOrdersProcessorConfig,
     plan: LimitOrdersChunkPlan,
     suspect_log_count: u64,
@@ -630,10 +630,7 @@ pub fn fetch_and_decode_limit_orders_chunk(
         suspect_log_count,
         mut known,
     )?
-    let tip = pkg_evm_core.evm_eth_get_block_by_number(endpoint, .Number(cursor.order_key))?
-    let .Some(head) = tip else {
-        fail pkg_types.IndexerError.Rpc("Could not read cursor block ${cursor.order_key} after the LimitOrders logs")
-    }
+    let head = pkg_evm_core.evm_eth_get_block_by_number(endpoint, .Number(cursor.order_key))?
     if head.number != cursor.order_key || cursor.unique_key != Option.Some(head.hash) {
         fail pkg_types.IndexerError.StaleSnapshot(
             "Cursor block ${cursor.order_key} was replaced during the LimitOrders catch-up"

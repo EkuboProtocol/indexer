@@ -357,7 +357,7 @@ priv fn test_core_filter() -> StarknetStreamFilter {
     )
 }
 
-priv fn emitted_sample(bn: Option<i64>, bh: Option<str>, tx_idx: Option<i64>, ev_idx: Option<i64>) -> EmittedEvent {
+priv fn emitted_sample(bn: i64, bh: str, tx_idx: i64, ev_idx: i64) -> EmittedEvent {
     EmittedEvent {
         from_address: LAUNCHY_CORE,
         keys: [SEL_SWAPPED],
@@ -388,7 +388,7 @@ test "event filters and the selector prefilter agree" {
 
     let disabled = selector_prefilter([
         cf,
-        StarknetStreamFilter { id: 2u32, from_block: .None, from_address: .Some(LAUNCHY_CORE), keys: [] },
+        StarknetStreamFilter { id: 2u32, from_address: .Some(LAUNCHY_CORE), keys: [] },
     ])
     assert(disabled is .None)
 }
@@ -396,36 +396,10 @@ test "event filters and the selector prefilter agree" {
 test "groupEventsByBlock enforces v0.10 floor, canonicalizes hashes, and sorts" {
     let cf = test_core_filter()
 
-    // Missing transaction_index MUST fail closed with v0.10 message
-    let missing_tx = try {
-        let _ = group_events_by_block(
-            [emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .None, .Some(3i64))],
-            [cf.clone()],
-        )?
-        false
-    } catch {
-        pkg_types.IndexerError.Rpc(msg) => msg.contains("v0.10"),
-        _ => false,
-    }
-    assert(missing_tx)
-
-    // Missing event_index MUST fail closed with v0.10 message
-    let missing_ev = try {
-        let _ = group_events_by_block(
-            [emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .None)],
-            [cf.clone()],
-        )?
-        false
-    } catch {
-        pkg_types.IndexerError.Rpc(msg) => msg.contains("v0.10"),
-        _ => false,
-    }
-    assert(missing_ev)
-
     // Out-of-bounds event_index (65536) refused with compute_event_id message
     let bad_idx = try {
         let _ = group_events_by_block(
-            [emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(65_536i64))],
+            [emitted_sample(test_block_num(), test_block_hash(), 0i64, 65_536i64)],
             [cf.clone()],
         )?
         false
@@ -435,19 +409,12 @@ test "groupEventsByBlock enforces v0.10 floor, canonicalizes hashes, and sorts" 
     }
     assert(bad_idx)
 
-    // Pre-confirmed event without block_hash/block_number skipped
-    let preconf = group_events_by_block(
-        [emitted_sample(.None, .None, .Some(0i64), .Some(0i64))],
-        [cf.clone()],
-    )?
-    assert(preconf.is_empty())
-
     // Duplicate positions rejected
     let dup = try {
         let _ = group_events_by_block(
             [
-                emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64)),
-                emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64)),
+                emitted_sample(test_block_num(), test_block_hash(), 0i64, 3i64),
+                emitted_sample(test_block_num(), test_block_hash(), 0i64, 3i64),
             ],
             [cf.clone()],
         )?
@@ -462,8 +429,8 @@ test "groupEventsByBlock enforces v0.10 floor, canonicalizes hashes, and sorts" 
     let mixed = try {
         let _ = group_events_by_block(
             [
-                emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64)),
-                emitted_sample(.Some(test_block_num()), .Some("0x123"), .Some(0i64), .Some(19i64)),
+                emitted_sample(test_block_num(), test_block_hash(), 0i64, 3i64),
+                emitted_sample(test_block_num(), "0x123", 0i64, 19i64),
             ],
             [cf.clone()],
         )?
@@ -477,10 +444,10 @@ test "groupEventsByBlock enforces v0.10 floor, canonicalizes hashes, and sorts" 
     // Sorts blocks ascending and events ascending by (tx_index, ev_index), canonicalizes hash to 66 chars
     let blocks = group_events_by_block(
         [
-            emitted_sample(.Some(test_block_num() + 1i64), .Some(test_block_hash()), .Some(0i64), .Some(0i64)),
-            emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(1i64), .Some(0i64)),
-            emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(19i64)),
-            emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64)),
+            emitted_sample(test_block_num() + 1i64, test_block_hash(), 0i64, 0i64),
+            emitted_sample(test_block_num(), test_block_hash(), 1i64, 0i64),
+            emitted_sample(test_block_num(), test_block_hash(), 0i64, 19i64),
+            emitted_sample(test_block_num(), test_block_hash(), 0i64, 3i64),
         ],
         [cf.clone()],
     )?
@@ -492,188 +459,126 @@ test "groupEventsByBlock enforces v0.10 floor, canonicalizes hashes, and sorts" 
     assert(blocks[0u64].logs[0u64].transaction_index == 0i32 && blocks[0u64].logs[0u64].event_index == 3i32)
     assert(blocks[0u64].logs[1u64].transaction_index == 0i32 && blocks[0u64].logs[1u64].event_index == 19i32)
     assert(blocks[0u64].logs[2u64].transaction_index == 1i32 && blocks[0u64].logs[2u64].event_index == 0i32)
-
-    // from_block filter boundary check
-    let extra = StarknetStreamFilter {
-        id: 2u32,
-        from_block: .Some(test_block_num() + 1i64),
-        from_address: .Some(u("0x1234")),
-        keys: [SEL_SWAPPED],
-    }
-    let extra_ev_before = EmittedEvent {
-        from_address: u("0x1234"),
-        keys: [SEL_SWAPPED],
-        data: [],
-        block_hash: .Some(test_block_hash()),
-        block_number: .Some(test_block_num()),
-        transaction_hash: u("0x1"),
-        transaction_index: .Some(0i64),
-        event_index: .Some(0i64),
-    }
-    let extra_ev_after = EmittedEvent {
-        from_address: u("0x1234"),
-        keys: [SEL_SWAPPED],
-        data: [],
-        block_hash: .Some(test_block_hash()),
-        block_number: .Some(test_block_num() + 1i64),
-        transaction_hash: u("0x2"),
-        transaction_index: .Some(0i64),
-        event_index: .Some(0i64),
-    }
-    let fb_blocks = group_events_by_block([extra_ev_before, extra_ev_after], [cf, extra])?
-    assert(fb_blocks.len() == 1u64)
-    assert(fb_blocks[0u64].header.number == test_block_num() + 1i64)
-    assert(fb_blocks[0u64].logs[0u64].filter_ids.len() == 1u64)
-    assert(fb_blocks[0u64].logs[0u64].filter_ids[0u64] == 2u32)
-}
-
-test "parseRpcEnvelope validates strict JSON-RPC 2.0 contract" {
-    match parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x534e5f4d41494e\"}")? {
-        .Ok(raw) => assert(raw == "\"0x534e5f4d41494e\""),
-        .Err(_) => assert(false),
-    }
-    match parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":24,\"message\":\"Block not found\"}}")? {
-        .Err(re) => {
-            assert(re.code == 24i64)
-            assert(re.message == "Block not found")
-        }
-        .Ok(_) => assert(false),
-    }
-    let bad_id = try {
-        let _ = parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":1}")?
-        false
-    } catch {
-        pkg_types.IndexerError.Rpc(_) => true,
-        _ => false,
-    }
-    assert(bad_id)
-
-    let both = try {
-        let _ = parse_rpc_envelope("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{\"code\":1,\"message\":\"x\"}}")?
-        false
-    } catch {
-        pkg_types.IndexerError.Rpc(_) => true,
-        _ => false,
-    }
-    assert(both)
 }
 
 test "StarknetRpc and StarknetAdapter over stubbed HTTP client" {
     let stub_cfg = http.ClientStubConfig.empty()
-    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
-        let rpc = StarknetRpc { url: "https://rpc.example/v0_10", retries: 2u64, retry_delay_ms: 0u64, timeout_ms: 5_000u64 }
-        let adapter = StarknetAdapter.new(rpc, [test_core_filter()], 1000u64, 5u64)?
+    provide { std.sys.Host } {
+        provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+            let rpc = StarknetRpc.new("https://rpc.example/v0_10")
+            let adapter = StarknetAdapter.new(rpc, [test_core_filter()], 1000u64, 5u64)?
 
-        // 1. chain_id verification
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x534e5f4d41494e\"}")
-        assert(rpc.chain_id()? == LAUNCHY_CHAIN)
-        rpc.verify_chain_id(LAUNCHY_CHAIN)?
+            // 1. chain_id verification
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x534e5f4d41494e\"}")
+            assert(rpc.chain_id()? == LAUNCHY_CHAIN)
+            rpc.verify_chain_id(LAUNCHY_CHAIN)?
 
-        // 2. fetch_head parses l2_gas_price.price_in_fri & canonicalizes hash
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"block_hash\":\"0xe2e6b27298293e43981bc78a466ed6c4435cda64fceb1b849a151581e942a7\",\"block_number\":14555766,\"timestamp\":1788870514,\"l2_gas_price\":{\"price_in_fri\":\"0x6b33dd7f1\"}}}")
-        let head = adapter.fetch_head()?
-        match head {
-            .Some(h) => {
-                assert(h.number == 14_555_766i64)
-                assert(h.hash_hex.len() == 66u64)
-                assert(h.timestamp_ms == 1_788_870_514_000i64)
-                assert(h.base_fee_per_gas == .Some(uint.U256.from_u64(28_776_978_417u64)))
+            // 2. fetch_head parses l2_gas_price.price_in_fri & canonicalizes hash
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"block_hash\":\"0xe2e6b27298293e43981bc78a466ed6c4435cda64fceb1b849a151581e942a7\",\"block_number\":14555766,\"timestamp\":1788870514,\"l2_gas_price\":{\"price_in_fri\":\"0x6b33dd7f1\"}}}")
+            let head = adapter.fetch_head()?
+            match head {
+                .Some(h) => {
+                    assert(h.number == 14_555_766i64)
+                    assert(h.hash_hex.len() == 66u64)
+                    assert(h.timestamp_ms == 1_788_870_514_000i64)
+                    assert(h.base_fee_per_gas == .Some(uint.U256.from_u64(28_776_978_417u64)))
+                }
+                .None => assert(false),
             }
-            .None => assert(false),
-        }
 
-        // 3. BLOCK_NOT_FOUND (code 24) on fetch_block returns None
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":24,\"message\":\"Block not found\"}}")
-        assert(adapter.fetch_block(14_555_766i64)? is .None)
+            // 3. BLOCK_NOT_FOUND (code 24) on fetch_block returns None
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":24,\"message\":\"Block not found\"}}")
+            assert(adapter.fetch_block(14_555_766i64)? is .None)
 
-        // 4. code 24 on read_range with end_hash returns StaleSnapshot; without end_hash returns Rpc
-        let stale = try {
-            let _ = adapter.read_range(10i64, 20i64, .Some(test_block_hash()))?
-            false
-        } catch {
-            pkg_types.IndexerError.StaleSnapshot(_) => true,
-            _ => false,
-        }
-        assert(stale)
-        let hard_err = try {
-            let _ = adapter.read_range(10i64, 20i64, .None)?
-            false
-        } catch {
-            pkg_types.IndexerError.Rpc(m) => m.contains("code 24"),
-            _ => false,
-        }
-        assert(hard_err)
+            // 4. code 24 on read_range with end_hash returns StaleSnapshot; without end_hash returns Rpc
+            let stale = try {
+                let _ = adapter.read_range(10i64, 20i64, .Some(test_block_hash()))?
+                false
+            } catch {
+                pkg_types.IndexerError.StaleSnapshot(_) => true,
+                _ => false,
+            }
+            assert(stale)
+            let hard_err = try {
+                let _ = adapter.read_range(10i64, 20i64, .None)?
+                false
+            } catch {
+                pkg_types.IndexerError.Rpc(m) => m.contains("code 24"),
+                _ => false,
+            }
+            assert(hard_err)
 
-        // 5. Non-retryable RPC error (-32602) stops after 1 attempt
-        http.ClientStubCtrl.clear_requests()
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
-        let non_retry = try {
-            let _ = rpc.chain_id()?
-            false
-        } catch {
-            pkg_types.IndexerError.Rpc(m) => m.contains("Invalid params"),
-            _ => false,
-        }
-        assert(non_retry)
-        assert(http.ClientStubCtrl.request_count() == 1u64)
+            // 5. Non-retryable RPC error (-32602) stops after 1 attempt
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}")
+            let non_retry = try {
+                let _ = rpc.chain_id()?
+                false
+            } catch {
+                pkg_types.IndexerError.Rpc(m) => m.contains("Invalid params"),
+                _ => false,
+            }
+            assert(non_retry)
+            assert(http.ClientStubCtrl.request_count() == 1u64)
 
-        // 6. Retryable HTTP 503 retries up to retries + 1 (3 attempts with retries=2)
-        http.ClientStubCtrl.clear_requests()
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v0_10", 503u16, "{}")
-        let exhausted = try {
-            let _ = rpc.chain_id()?
-            false
-        } catch {
-            pkg_types.IndexerError.Rpc(m) => m.contains("after 3 attempts"),
-            _ => false,
-        }
-        assert(exhausted)
-        assert(http.ClientStubCtrl.request_count() == 3u64)
+            // 6. Retryable HTTP 503 retries up to retries + 1 (3 attempts with retries=2)
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v0_10", 503u16, "{}")
+            let exhausted = try {
+                let _ = rpc.chain_id()?
+                false
+            } catch {
+                pkg_types.IndexerError.Rpc(m) => m.contains("HTTP 503"),
+                _ => false,
+            }
+            assert(exhausted)
+            assert(http.ClientStubCtrl.request_count() == 3u64)
 
-        // 7. Repeated continuation token refused
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"continuation_token\":\"forever\"}}")
-        let rep_tok = try {
-            let _ = adapter.read_range(1i64, 10i64, .None)?
-            false
-        } catch {
-            pkg_types.IndexerError.Rpc(m) => m.contains("invalid or repeated continuation token"),
-            _ => false,
-        }
-        assert(rep_tok)
+            // 7. Repeated continuation token refused
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"continuation_token\":\"forever\"}}")
+            let rep_tok = try {
+                let _ = adapter.read_range(1i64, 10i64, .None)?
+                false
+            } catch {
+                pkg_types.IndexerError.Rpc(m) => m.contains("invalid or repeated continuation token"),
+                _ => false,
+            }
+            assert(rep_tok)
 
-        // 8. Null continuation token terminates cleanly
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"continuation_token\":null}}")
-        let empty = adapter.read_range(1i64, 10i64, .None)?
-        assert(empty.is_empty())
+            // 8. Null continuation token terminates cleanly
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"continuation_token\":null}}")
+            let empty = adapter.read_range(1i64, 10i64, .None)?
+            assert(empty.is_empty())
 
-        // 9. complete_blocks rejects changed block hash with StaleSnapshot
-        let blocks = group_events_by_block(
-            [emitted_sample(.Some(test_block_num()), .Some(test_block_hash()), .Some(0i64), .Some(3i64))],
-            [test_core_filter()],
-        )?
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"block_hash\":\"0xdead\",\"block_number\":14555766,\"timestamp\":1788870514}}")
-        let changed = try {
-            adapter.complete_blocks(mut blocks, pkg_types.ChainHead {
-                number: test_block_num() + 1i64,
-                hash_hex: canonical_felt(u(test_block_hash())),
-                hash: u(test_block_hash()),
-                timestamp_ms: 0i64,
-                base_fee_per_gas: .None,
-            })?
-            false
-        } catch {
-            pkg_types.IndexerError.StaleSnapshot(m) => m.contains("changed hash"),
-            _ => false,
+            // 9. complete_blocks rejects changed block hash with StaleSnapshot
+            let blocks = group_events_by_block(
+                [emitted_sample(test_block_num(), test_block_hash(), 0i64, 3i64)],
+                [test_core_filter()],
+            )?
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"block_hash\":\"0xdead\",\"block_number\":14555766,\"timestamp\":1788870514}}")
+            let changed = try {
+                adapter.complete_blocks(mut blocks, pkg_types.ChainHead {
+                    number: test_block_num() + 1i64,
+                    hash_hex: canonical_felt(u(test_block_hash())),
+                    hash: u(test_block_hash()),
+                    timestamp_ms: 0i64,
+                    base_fee_per_gas: .None,
+                })?
+                false
+            } catch {
+                pkg_types.IndexerError.StaleSnapshot(m) => m.contains("changed hash"),
+                _ => false,
+            }
+            assert(changed)
         }
-        assert(changed)
     }
 }
 
@@ -705,12 +610,6 @@ test "snKeccak Launchy selectors match deployed Starknet mainnet hashes" {
     assert(filters[0u64].id == 30u32)
     assert(filters[0u64].from_address is .None)
     assert(filters[0u64].keys[0u64] == sels.payout)
-
-    let active_none = active_launchy_filters(30u32, false, .None)
-    assert(active_none.is_empty())
-    let active_bound = active_launchy_filters(30u32, false, .Some(1000i64))
-    assert(active_bound.len() == 37u64)
-    assert(active_bound[0u64].from_block == .Some(1001i64))
 }
 
 test "Launchy mainnet block 19173103, claim 19173914, and other-markets 19188831 decode identically" {
@@ -998,27 +897,6 @@ test "Launchy mainnet block 19173103, claim 19173914, and other-markets 19188831
     }
 }
 
-test "Launchy startup plan checksum and boundary validation" {
-    let payload = "{\"version\":1,\"chain\":\"23448594291968334\",\"start\":{\"number\":15224896},\"fork\":\"0\",\"stagedThrough\":15224896,\"cutoff\":{\"number\":15224897,\"hash\":\"0x66\",\"time\":1796756615}}"
-    let digest = std.crypto.sha256(payload)
-    let sha_hex: str = ""
-    std.enc.push_hex(mut sha_hex, digest, 32u64)
-
-    let meta = verify_launchy_startup_plan_bytes(payload, sha_hex)?
-    assert(meta.version == 1i64)
-    assert(meta.staged_through == LAUNCHY_START)
-    assert(meta.cutoff.number == 15_224_897i64)
-
-    let bad_sha = try {
-        let _ = verify_launchy_startup_plan_bytes(payload, "0000")?
-        false
-    } catch {
-        pkg_types.IndexerError.Validation(m) => m.contains("checksum mismatch"),
-        _ => false,
-    }
-    assert(bad_sha)
-}
-
 test "process_block_events resets PendingPositionFeesCollected across tx and block boundaries" {
     let cfg = StarknetEventProcessorConfig {
         core_address: LAUNCHY_CORE,
@@ -1039,8 +917,8 @@ test "process_block_events resets PendingPositionFeesCollected across tx and blo
     // Block 100 ends with PositionFeesCollected (filter 4) at tx_index = 0
     let pfc_data = u_vec([
         "0x100", "0x200", "0x3e8", "0x3c", "0x0",
-        "0x2e0af29598b407c8716b17f6d2795eca1b471413fa03fb145a5e33722184067",
         "0x77",
+        "0x2e0af29598b407c8716b17f6d2795eca1b471413fa03fb145a5e33722184067",
         "0x3c", "0x0", "0x78", "0x0",
         "0x50", "0x0", "0x60", "0x0",
     ])
@@ -1071,7 +949,7 @@ test "process_block_events resets PendingPositionFeesCollected across tx and blo
     let sb_data = u_vec([
         "0x2e0af29598b407c8716b17f6d2795eca1b471413fa03fb145a5e33722184067",
         "0x100",
-        "0x947c5d22026f73e9e4a1f62a5fb1d34be6ffdcbe6a2fd5b27cfdf8a14fbb00",
+        "0x50524f544f434f4c5f46454553",
         "0x5",
     ])
     let blk1_reorg = pkg_types.StreamStarknetBlock {
@@ -1108,5 +986,55 @@ test "non-array RPC records cannot advance an empty range" {
             _ => false,
         }
         assert rejected
+    }
+}
+
+test "only the fee Positions withholds counts as withheld" {
+    let state = StarknetEventProcessorState.new(test_processor_config())
+    let key = test_event_key(0i32, 0i32)
+    // 0x50 of token 0x300 and 0x60 of token 0x400 were collected.
+    let collected = u_vec([
+        "0x300", "0x400", "0x3e8", "0x3c", "0x0",
+        "0x77", "0x200", "0x3c", "0x0", "0x78", "0x0",
+        "0x50", "0x1", "0x60", "0x1",
+    ])
+    let _ = process_starknet_event(mut state, key, 4u32, collected)?
+    // Token, amount and whether the save is the withheld fee. Anyone may save to this key, and a
+    // zero amount would break the table's check and stop the chain.
+    let saves: [(str, str, bool); 6] = [
+        ("0x300", "0x0", false),
+        ("0x300", "0x51", false),
+        ("0x300", "0x10", true),
+        ("0x300", "0x1", false),
+        ("0x400", "0x13", true),
+        ("0x400", "0x13", false),
+    ]
+    for i in 0u64..saves.len() {
+        let (token, amount, withheld) = saves[i]
+        let ops = process_starknet_event(
+            mut state,
+            key,
+            9u32,
+            u_vec(["0x200", token.clone(), "0x50524f544f434f4c5f46454553", amount.clone()]),
+        )?
+        assert((ops.len() == 1u64) == withheld)
+    }
+}
+
+test "an event without its block or its position is refused, never dropped or guessed" {
+    let block = "\"block_hash\":\"0x1\",\"block_number\":5"
+    let position = "\"transaction_index\":0,\"event_index\":3"
+    let pages: [(str, bool); 5] = [
+        (",${block},${position}", true),
+        (",${position}", false),
+        (",\"block_number\":5,${position}", false),
+        (",${block},\"event_index\":3", false),
+        (",${block},\"transaction_index\":0,\"event_index\":null", false),
+    ]
+    for i in 0u64..pages.len() {
+        let (fields, accepted) = pages[i]
+        let page = "{\"events\":[{\"from_address\":\"0x1\",\"transaction_hash\":\"0x2\",\"keys\":[],\"data\":[]${fields}}]}"
+        let read = try { parse_get_events_page_json(page)? }
+        assert((read is .Ok(_)) == accepted)
     }
 }

@@ -13,14 +13,6 @@ pub struct StickyEndpoint {
     }
 }
 
-pub fn StickyEndpoint.to_rpc_endpoint(ep: StickyEndpoint) -> EvmRpcEndpoint {
-    EvmRpcEndpoint {
-        url: ep.url.clone(),
-        label: ep.label.clone(),
-        null_block_retry: ep.null_block_retry,
-    }
-}
-
 @derive(Copy, Eq, Show)
 pub struct StickyRpcOptions {
     pub expected_chain_id: i64
@@ -72,8 +64,8 @@ pub fn StickyRpc.new(
 
 pub fn StickyRpc.current_url(s: StickyRpc) -> str { s.endpoints[s.index].url.clone() }
 pub fn StickyRpc.current_suspect_log_count(s: StickyRpc) -> u64 { s.endpoints[s.index].suspect_log_count }
-pub fn StickyRpc.current_endpoint(s: StickyRpc) -> EvmRpcEndpoint {
-    s.endpoints[s.index].to_rpc_endpoint()
+pub fn StickyRpc.current_endpoint(s: StickyRpc) -> StickyEndpoint {
+    s.endpoints[s.index].clone()
 }
 
 priv fn sticky_select(mut s: StickyRpc, i: u64, now_ms: i64) -> bool {
@@ -118,9 +110,9 @@ priv fn sticky_probe(
     if now_ms < s.next_probe_ms[i] {
         return false
     }
-    let verify_res = try {
+    let head = try {
         sticky_verify(mut s, i)?
-        evm_eth_get_block_by_number(s.endpoints[i].to_rpc_endpoint(), .Latest)?
+        evm_eth_get_block_by_number(s.endpoints[i].clone(), .Latest)?
     } catch {
         err => {
             if is_wrong_chain_id_error(err) {
@@ -129,10 +121,6 @@ priv fn sticky_probe(
             let _ = std.Vec.replace(mut s.next_probe_ms, i, now_ms + s.opts.probe_interval_ms) ?? 0i64
             return false
         }
-    }
-    let .Some(head) = verify_res else {
-        let _ = std.Vec.replace(mut s.next_probe_ms, i, now_ms + s.opts.probe_interval_ms) ?? 0i64
-        return false
     }
     if head.number < signal.cursor_block {
         let _ = std.Vec.replace(mut s.next_probe_ms, i, now_ms + s.opts.probe_interval_ms) ?? 0i64
@@ -244,5 +232,5 @@ pub fn StickyRpc.eth_get_block_by_number(
     s: StickyRpc,
     tag: EvmBlockTag,
 ) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    evm_eth_get_block_by_number(s.current_endpoint(), tag)?
+    .Some(evm_eth_get_block_by_number(s.current_endpoint(), tag)?)
 }

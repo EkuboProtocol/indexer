@@ -165,22 +165,6 @@ pub fn launchy_filters(first_id: u32) -> Vec<StarknetStreamFilter> {
     filters
 }
 
-pub fn active_launchy_filters(
-    first_id: u32,
-    ready: bool,
-    boundary: Option<i64>,
-) -> Vec<StarknetStreamFilter> {
-    if ready {
-        return launchy_filters(first_id)
-    }
-    let .Some(b) = boundary else { return [] }
-    let base = launchy_filters(first_id)
-    for i in 0u64..base.len() {
-        base[i].from_block = .Some(b + 1i64)
-    }
-    base
-}
-
 priv fn launchy_u256(low: uint.U256, high: uint.U256) -> uint.U256 fails { pkg_types.IndexerError } {
     if low.ge(U128_MOD) || high.ge(U128_MOD) {
         fail pkg_types.IndexerError.Decode("Invalid Launchy u256 limbs")
@@ -550,7 +534,7 @@ pub fn decode_launchy_block(
     block: pkg_types.StreamStarknetBlock,
     block_number: i64,
     rpc: StarknetRpc,
-) -> Vec<pkg_types.DaoOp> needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Vec<pkg_types.DaoOp> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let sels = launchy_selectors()
     let classes = Map.new<str, uint.U256>()
     // Tracks tokens created earlier in this same block whose `deployed_class == LAUNCHY_TOKEN_CLASS`,
@@ -670,99 +654,3 @@ pub fn decode_launchy_block(
     }
     ops
 }
-
-// ---------------------------------------------------------------------------
-// Startup plan validation & forward capture
-// ---------------------------------------------------------------------------
-
-@derive(Eq, Show)
-pub struct LaunchyStartupCutoff {
-    pub number: i64
-    pub hash: str
-    pub time: i64
-}
-
-@derive(Eq, Show)
-pub struct LaunchyStartupPlanMeta {
-    pub version: i64
-    pub chain: str
-    pub start_number: i64
-    pub fork: str
-    pub staged_through: i64
-    pub cutoff: LaunchyStartupCutoff
-}
-
-priv fn is_all_digits(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { return false }
-    }
-    true
-}
-
-pub fn validate_startup_boundary(meta: LaunchyStartupPlanMeta) fails { pkg_types.IndexerError } {
-    if meta.version != 1i64 || meta.chain != std.text.show(LAUNCHY_CHAIN) || meta.start_number != LAUNCHY_START {
-        fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan identity")
-    }
-    if !is_all_digits(meta.fork) || meta.staged_through < LAUNCHY_START || meta.staged_through > meta.cutoff.number {
-        fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan boundary")
-    }
-}
-
-/// Checks the plan's size, checksum and envelope.
-pub fn verify_launchy_startup_plan_bytes(bytes: [u8], expected_sha256_hex: str) -> LaunchyStartupPlanMeta fails { pkg_types.IndexerError } {
-    if bytes.is_empty() || bytes.len() > 8_000_000u64 {
-        fail pkg_types.IndexerError.Validation("Missing or oversized Launchy startup plan")
-    }
-    let digest: [u8; 32] = std.crypto.sha256(bytes)
-    let actual_hex: str = ""
-    std.enc.push_hex(mut actual_hex, digest, 32u64)
-    if !std.text.eq_ignore_ascii_case(actual_hex, expected_sha256_hex) {
-        fail pkg_types.IndexerError.Validation("Launchy startup plan checksum mismatch")
-    }
-    let text = try { std.text.from_utf8_slice(bytes)? } catch {
-        _e => fail pkg_types.IndexerError.Validation("Invalid UTF-8 in Launchy startup plan"),
-    }
-    let cur = std.json.Cursor.new(text)
-    let version = try { cur.field("version")?.as_i64()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan version: ${e}"),
-    }
-    let chain = try { cur.field("chain")?.as_str()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan chain: ${e}"),
-    }
-    let start_number = try { cur.field("start")?.field("number")?.as_i64()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan start: ${e}"),
-    }
-    let fork = try { cur.field("fork")?.as_str()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan fork: ${e}"),
-    }
-    let staged_through = try { cur.field("stagedThrough")?.as_i64()? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan stagedThrough: ${e}"),
-    }
-    let c_cur = try { cur.field("cutoff")? } catch {
-        e => fail pkg_types.IndexerError.Validation("Invalid Launchy startup plan cutoff: ${e}"),
-    }
-    let cutoff = LaunchyStartupCutoff {
-        number: try { c_cur.field("number")?.as_i64()? } catch {
-            e => fail pkg_types.IndexerError.Validation("Invalid cutoff.number: ${e}"),
-        },
-        hash: try { c_cur.field("hash")?.as_str()? } catch {
-            e => fail pkg_types.IndexerError.Validation("Invalid cutoff.hash: ${e}"),
-        },
-        time: try { c_cur.field("time")?.as_i64()? } catch {
-            e => fail pkg_types.IndexerError.Validation("Invalid cutoff.time: ${e}"),
-        },
-    }
-    let meta = LaunchyStartupPlanMeta {
-        version,
-        chain,
-        start_number,
-        fork,
-        staged_through,
-        cutoff,
-    }
-    validate_startup_boundary(meta)?
-    meta
-}
-

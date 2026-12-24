@@ -431,7 +431,7 @@ async function starknetEventsForked(scene: Scene) {
   const url = scene.server.rpc("/d", (request) => {
     const answer = answerStarknet(current, request);
     // Finality would rightly stop the fork, so it stays at the first block.
-    const [id] = (request.params ?? []) as unknown[];
+    const [id] = request.params ?? [];
     return request.method === "starknet_getBlockWithTxHashes" &&
       typeof id === "string" &&
       id !== "latest"
@@ -461,6 +461,40 @@ async function starknetEventsForked(scene: Scene) {
   );
   const [original, emptied, restored] = indexed;
   return { emptied, changedByReturn: differences(original, restored) };
+}
+
+/** Passing Launchy's first block, even with nothing in it, starts its coverage. */
+async function starknetLaunchyFromStart(scene: Scene) {
+  const launchyStart = 15224896;
+  const head = launchyStart + 2;
+  const [recorded] = d.blocks.values();
+  const blocks = new Map(
+    Array.from({ length: 6 }, (_, i) => head - i).map((number) => [
+      number,
+      {
+        ...recorded,
+        block_number: number,
+        block_hash: numberToHex(number),
+        parent_hash: numberToHex(number - 1),
+      },
+    ]),
+  );
+  const view = starknetView({ ...d, blocks, finalizedBlock: head });
+  view.events = [];
+  await scene.index(
+    "starknet",
+    {
+      ...d.env,
+      STARTING_CURSOR_BLOCK_NUMBER: String(launchyStart - 2),
+      STARKNET_RPC_URL: scene.starknet("/d", view),
+    },
+    { chainId: d.chainId, head },
+  );
+  return [
+    ...(await scene.sql`
+      SELECT from_block, anchor_block, through_block, ready
+      FROM starknet_launchy_coverage_v1`),
+  ];
 }
 
 /** RPC v0.9 leaves out event positions, so nothing may be indexed. */
@@ -840,6 +874,7 @@ export const SCENARIOS: Record<string, (scene: Scene) => Promise<unknown>> = {
   "evm-finality-on-another-fork": finalityOnAnotherFork,
   "starknet-events": starknetEvents,
   "starknet-events-forked": starknetEventsForked,
+  "starknet-launchy-from-start": starknetLaunchyFromStart,
   "starknet-without-positions": starknetWithoutPositions,
   "live-eth": liveEvm("eth"),
   "live-arb": liveEvm("arb"),

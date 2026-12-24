@@ -14,13 +14,14 @@ pub fn get_planned_events(block: pkg_types.StreamStarknetBlock) -> u64 {
 /// Builds the full active filter list (29 ordinary filters + optional Launchy filters).
 pub fn build_starknet_stream_filters(
     cfg: StarknetEventProcessorConfig,
-    launchy_ready: bool,
-    capture_boundary: Option<i64>,
+    launchy_enabled: bool,
 ) -> Vec<StarknetStreamFilter> {
     let filters = build_ordinary_filters(cfg)
-    let launchy = active_launchy_filters(ORDINARY_PROCESSOR_COUNT + 1u32, launchy_ready, capture_boundary)
-    for i in 0u64..launchy.len() {
-        filters.push(launchy[i].clone())
+    if launchy_enabled {
+        let launchy = launchy_filters(ORDINARY_PROCESSOR_COUNT + 1u32)
+        for i in 0u64..launchy.len() {
+            filters.push(launchy[i].clone())
+        }
     }
     filters
 }

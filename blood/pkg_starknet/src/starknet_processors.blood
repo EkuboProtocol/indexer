@@ -36,7 +36,6 @@ pub const SEL_SPLINE_LIQUIDITY_UPDATED: uint.U256 = uint.U256.from_limbs([0x5080
 @derive(Eq, Show)
 pub struct StarknetStreamFilter {
     pub id: u32
-    pub from_block: Option<i64> = .None
     pub from_address: Option<uint.U256> = .None
     pub keys: Vec<uint.U256>
 }
@@ -44,7 +43,6 @@ pub struct StarknetStreamFilter {
 pub fn StarknetStreamFilter.with_address_and_key(id: u32, addr: uint.U256, key: uint.U256) -> StarknetStreamFilter {
     StarknetStreamFilter {
         id,
-        from_block: .None,
         from_address: .Some(addr),
         keys: [key],
     }
@@ -53,7 +51,6 @@ pub fn StarknetStreamFilter.with_address_and_key(id: u32, addr: uint.U256, key: 
 pub fn StarknetStreamFilter.with_key_only(id: u32, key: uint.U256) -> StarknetStreamFilter {
     StarknetStreamFilter {
         id,
-        from_block: .None,
         from_address: .None,
         keys: [key],
     }
@@ -173,6 +170,11 @@ priv fn is_protocol_fee_withholding(
     } else {
         .None
     }
+}
+
+/// True for a non-zero amount no greater than what was collected.
+priv fn is_part_of(amount: uint.U256, collected: abi.I256) -> bool {
+    !amount.is_zero() && !abi.I256.unsigned_abs(collected).lt(amount)
 }
 
 priv fn bounds_to_descriptor(b: Bounds) -> pkg_types.BoundsDescriptor fails { pkg_types.IndexerError } {
@@ -340,11 +342,21 @@ pub fn process_starknet_event(
                 key,
                 state.config.positions_address,
             ) is .Some(pending) {
-                let is_token0 = parsed.key.token == pending.event.pool_key.token0
-                let is_token1 = parsed.key.token == pending.event.pool_key.token1
-                if is_token0 || is_token1 {
-                    let amt0 = if is_token0 { abi.I256.from_twos(parsed.amount) } else { abi.I256.ZERO }
-                    let amt1 = if is_token1 { abi.I256.from_twos(parsed.amount) } else { abi.I256.ZERO }
+                // Positions saves each token's fee at most once per collection, and never zero.
+                // Anyone else may save to the same key later in the transaction, so what was
+                // collected is used up by the first save.
+                let amount = abi.I256.from_twos(parsed.amount)
+                let rest = pending
+                let withheld: Option<(abi.I256, abi.I256)> = .None
+                if parsed.key.token == pending.event.pool_key.token0 && is_part_of(parsed.amount, pending.event.delta.amount0) {
+                    withheld = .Some((amount, abi.I256.ZERO))
+                    rest.event.delta.amount0 = abi.I256.ZERO
+                } else if parsed.key.token == pending.event.pool_key.token1 && is_part_of(parsed.amount, pending.event.delta.amount1) {
+                    withheld = .Some((abi.I256.ZERO, amount))
+                    rest.event.delta.amount1 = abi.I256.ZERO
+                }
+                if withheld is .Some((amount0, amount1)) {
+                    state.pending_position_fees_collected = .Some(rest)
                     ops.push(pkg_types.DaoOp.PositionFeesWithheld {
                         key,
                         data: pkg_types.PositionFeesWithheldInsert {
@@ -352,8 +364,8 @@ pub fn process_starknet_event(
                             locker: pending.event.position_key.owner,
                             salt: pending.event.position_key.salt,
                             bounds: bounds_to_descriptor(pending.event.position_key.bounds)?,
-                            amount0: amt0,
-                            amount1: amt1,
+                            amount0,
+                            amount1,
                         },
                     })
                 }

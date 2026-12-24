@@ -1,0 +1,183 @@
+/// The JSON-RPC 2.0 client every chain is read through: one request per call, retried a few
+/// times, with a strictly checked reply.
+namespace pkg_types
+
+pub const JSON_RPC_MAX_ATTEMPTS: u64 = 3u64
+pub const JSON_RPC_MAX_RESPONSE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const JSON_RPC_TIMEOUT_MS: u64 = 60_000u64
+
+@derive(Eq, Show)
+pub enum JsonRpcReply {
+    /// The raw JSON of `result`.
+    Result(str)
+    Error { code: i64, message: str }
+}
+
+/// Reads a reply to request 1. It must hold exactly one of `result` and a well-formed `error`.
+pub fn parse_json_rpc_reply(body: str) -> JsonRpcReply fails { IndexerError } {
+    let result: Option<str> = .None
+    let error: Option<(i64, str)> = .None
+    let version_ok = false
+    let id_ok = false
+    try {
+        let root = std.json.Cursor.new(body)
+        while true {
+            let .Some(f) = root.next_field()? else { break }
+            if f.key_eq("jsonrpc") {
+                version_ok = f.value.as_str()? == "2.0"
+            } else if f.key_eq("id") {
+                id_ok = f.value.as_i64()? == 1i64
+            } else if f.key_eq("result") {
+                // `body` is valid UTF-8, so any value in it is too.
+                result = .Some(std.text.from_utf8_slice(f.value.raw()?) ?? "")
+            } else if f.key_eq("error") {
+                error = .Some((f.value.field("code")?.as_i64()?, f.value.field("message")?.as_str()?))
+            }
+        }
+    } catch {
+        e => fail IndexerError.Rpc("Invalid JSON-RPC reply: ${e}"),
+    }
+    if !version_ok || !id_ok {
+        fail IndexerError.Rpc("JSON-RPC reply has another version or ID than the request")
+    }
+    match (result, error) {
+        (.Some(raw), .None) => .Result(raw),
+        (.None, .Some((code, message))) => .Error { code, message },
+        _ => fail IndexerError.Rpc("JSON-RPC reply must hold exactly one of result and error"),
+    }
+}
+
+/// Requests rejected for load, size or an upstream failure, which can succeed on another try.
+priv fn is_transient_http_status(status: u16) -> bool {
+    status == 403u16 || status == 408u16 || status == 413u16 || status == 429u16 || status >= 500u16
+}
+
+priv fn is_transient_rpc_code(code: i64) -> bool {
+    code == -1i64 || code == -32005i64 || code == -32603i64 || code == 429i64
+}
+
+pub fn rpc_origin_label(url: str) -> str {
+    match url_origin(url) {
+        .Some(orig) => orig,
+        .None => "<rpc url>",
+    }
+}
+
+/// Describes a refused request. The URL and its key-shaped parts are removed before the text is
+/// cut short, so that no part of a key can remain at the cut.
+pub fn http_status_error(status: u16, url: str, body: str) -> IndexerError {
+    let preview = sanitize_http_error_preview(redact_single_url_and_parts(body, url), 200u64)
+    let label = rpc_origin_label(url)
+    if preview.is_empty() {
+        IndexerError.Rpc("HTTP ${status} from ${label}")
+    } else {
+        IndexerError.Rpc("HTTP ${status} from ${label}: ${preview}")
+    }
+}
+
+/// Status, `Retry-After` seconds and body of one POST. An endpoint that only speaks TLS 1.2 is
+/// asked again through curl.
+priv fn post_json_once(
+    url: str,
+    body: str,
+) -> (u16, u64, str) needs { http.Client, std.sys.Fs, std.sys.Process } fails { IndexerError } {
+    let label = rpc_origin_label(url)
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_header("Accept", "application/json")?
+            .with_json_body(body)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 10_000u64,
+                headers_ms: 30_000u64,
+                total_ms: JSON_RPC_TIMEOUT_MS,
+                idle_ms: 30_000u64,
+            })
+            .with_max_response_bytes(JSON_RPC_MAX_RESPONSE_BYTES)
+    } catch {
+        e => fail IndexerError.Rpc("Invalid request to ${label}: ${e}"),
+    }
+    match (try http.Client.execute(req)) {
+        .Err(e) => {
+            if !is_tls12_server_hello_err("${e}") {
+                fail IndexerError.Rpc("Request to ${label} failed: ${e}")
+            }
+            let (status, text) = curl_tls12_json_post(url, body, label, JSON_RPC_TIMEOUT_MS)?
+            (status, 0u64, text)
+        }
+        .Ok(resp) => {
+            let retry_after = resp.retry_after_secs() ?? 0u64
+            let text = try { std.text.from_utf8(resp.body)? } catch {
+                _e => fail IndexerError.Rpc("Reply from ${label} is not UTF-8"),
+            }
+            (resp.status, retry_after, text)
+        }
+    }
+}
+
+/// Calls `method` and returns the node's answer, an error included. Only transport failures,
+/// refusals and malformed replies fail, after the last attempt.
+pub fn json_rpc_request(
+    url: str,
+    method: str,
+    params_json: str,
+) -> JsonRpcReply needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { IndexerError } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params_json}}"
+    let attempt: u64 = 1u64
+    while true {
+        let retry_after: u64 = 0u64
+        let last = attempt >= JSON_RPC_MAX_ATTEMPTS
+        let reply: Result<JsonRpcReply, IndexerError> = try {
+            let (status, wait_secs, text) = post_json_once(url, body)?
+            retry_after = wait_secs
+            if status < 200u16 || status >= 300u16 {
+                if !is_transient_http_status(status) {
+                    last = true
+                }
+                fail http_status_error(status, url, text)
+            }
+            parse_json_rpc_reply(text)?
+        }
+        match reply {
+            .Ok(.Error { code, message }) => {
+                if last || !is_transient_rpc_code(code) {
+                    return .Error { code, message }
+                }
+            }
+            .Ok(ok) => return ok,
+            .Err(e) => {
+                if last {
+                    fail e
+                }
+            }
+        }
+        let backoff_ms = 250u64 << (attempt - 1u64)
+        let asked_ms = std.num.min<u64>(5u64, retry_after) * 1_000u64
+        std.sys.Clock.sleep(std.time.nanos(std.num.max<u64>(backoff_ms, asked_ms) * 1_000_000u64))
+        attempt += 1u64
+    }
+    fail IndexerError.Rpc("unreachable")
+}
+
+pub fn json_rpc_error(method: str, code: i64, message: str) -> IndexerError {
+    IndexerError.Rpc("${method} failed: ${message} (code ${code})")
+}
+
+/// Calls `method` and returns the raw JSON of its result.
+pub fn json_rpc_result(
+    url: str,
+    method: str,
+    params_json: str,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { IndexerError } {
+    match json_rpc_request(url, method, params_json)? {
+        .Result(raw) => raw,
+        .Error { code, message } => fail json_rpc_error(method, code, message),
+    }
+}
+
+/// Reads a result that is a single string, such as a hash or hex data.
+pub fn json_rpc_str(raw: str, method: str) -> str fails { IndexerError } {
+    let cur = std.json.Cursor.new(raw)
+    try { cur.as_str()? } catch {
+        e => fail IndexerError.Rpc("${method} result must be a string: ${e}"),
+    }
+}

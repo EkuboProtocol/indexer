@@ -1047,8 +1047,7 @@ test "a rate-limited contract read is retried" {
             let http_cfg = pkg_types.default_http_fetch_config()
             let client_chk = provide { http.DnsLookup, http.ClientFetch(http_cfg) } {
                 try {
-                    let retried_val = json_rpc_post(rpc_url, "eth_call", "[]")?
-                    assert(json_as_str(retried_val) == .Some("0xabcd"))
+                    assert(pkg_types.json_rpc_result(rpc_url, "eth_call", "[]")? == "\"0xabcd\"")
                 }
             }
 

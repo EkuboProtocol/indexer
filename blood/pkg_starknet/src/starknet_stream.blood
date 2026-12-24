@@ -8,135 +8,6 @@ pub const BLOCK_NOT_FOUND_CODE: i64 = 24i64
 pub const DEFAULT_CHUNK_SIZE: u64 = 1_000u64
 pub const DEFAULT_MAX_PAGES: u64 = 200u64
 
-/// JSON-RPC error returned by a Starknet node (`error: { code, message }`).
-@derive(Eq, Show)
-pub struct StarknetRpcError {
-    pub code: i64
-    pub message: str
-}
-
-/// Union error returned by `StarknetRpc.request_raw` / typed RPC methods so callers
-/// (e.g. `fetch_header`, `read_range`) can inspect `code == 24` (`BLOCK_NOT_FOUND`).
-@derive(Eq, Show)
-pub enum StarknetRpcCallError {
-    RpcError(StarknetRpcError)
-    Indexer(pkg_types.IndexerError)
-}
-
-pub fn StarknetRpcCallError.to_indexer_error(e: StarknetRpcCallError) -> pkg_types.IndexerError {
-    match e {
-        .RpcError(re) => pkg_types.IndexerError.Rpc(re.message.clone()),
-        .Indexer(ie) => ie.clone(),
-    }
-}
-
-pub fn is_retryable_rpc_code(code: i64) -> bool {
-    code == -1i64 || code == -32005i64 || code == -32603i64 || code == 429i64
-}
-
-pub fn is_retryable_http_status(status: u16) -> bool {
-    status == 403u16 || status == 408u16 || status == 413u16 || status == 429u16 || status >= 500u16
-}
-
-/// Parsed JSON-RPC 2.0 response envelope.
-@derive(Eq, Show)
-pub enum RpcEnvelopeResult {
-    Ok(str)
-    Err(StarknetRpcError)
-}
-
-/// Validates a JSON-RPC 2.0 envelope strictly:
-/// - Must be a JSON object
-/// - `jsonrpc === "2.0"` and `id === 1`
-/// - Must contain exactly one of `result` or `error`
-/// - `error` must be an object with integer `code` and string `message`
-pub fn parse_rpc_envelope(body_json: str) -> RpcEnvelopeResult fails { pkg_types.IndexerError } {
-    let cur = std.json.Cursor.new(body_json)
-    let kind = try { cur.kind()? } catch {
-        e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC envelope: ${e}"),
-    }
-    if kind != .Object {
-        fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC envelope")
-    }
-    let saw_jsonrpc_ok: bool = false
-    let saw_id_ok: bool = false
-    let has_result: bool = false
-    let has_error: bool = false
-    let result_raw: str = ""
-    let error_code: i64 = 0i64
-    let error_msg: str = ""
-
-    while true {
-        let f_opt = try { cur.next_field()? } catch {
-            e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC envelope: ${e}"),
-        }
-        let .Some(f) = f_opt else { break }
-        if f.key_eq("jsonrpc") {
-            let v = try { f.value.as_str()? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request"),
-            }
-            if v != "2.0" {
-                fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request")
-            }
-            saw_jsonrpc_ok = true
-        } else if f.key_eq("id") {
-            let id_kind = try { f.value.kind()? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request"),
-            }
-            if id_kind != .Number {
-                fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request")
-            }
-            let id_val = try { f.value.as_i64()? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request"),
-            }
-            if id_val != 1i64 {
-                fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request")
-            }
-            saw_id_ok = true
-        } else if f.key_eq("result") {
-            has_result = true
-            let raw_bytes = try { f.value.raw()? } catch {
-                e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC result: ${e}"),
-            }
-            result_raw = try { std.text.from_utf8_slice(raw_bytes)? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("Invalid UTF-8 in JSON-RPC result"),
-            }
-        } else if f.key_eq("error") {
-            has_error = true
-            let e_kind = try { f.value.kind()? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error"),
-            }
-            if e_kind != .Object {
-                fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error")
-            }
-            let code_cur = try { f.value.field("code")? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error code or message"),
-            }
-            error_code = try { code_cur.as_i64()? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error code or message"),
-            }
-            let msg_cur = try { f.value.field("message")? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error code or message"),
-            }
-            error_msg = try { msg_cur.as_str()? } catch {
-                _e => fail pkg_types.IndexerError.Rpc("Invalid JSON-RPC error code or message"),
-            }
-        }
-    }
-
-    if !saw_jsonrpc_ok || !saw_id_ok {
-        fail pkg_types.IndexerError.Rpc("JSON-RPC response version or ID does not match the request")
-    }
-    if has_result == has_error {
-        fail pkg_types.IndexerError.Rpc("JSON-RPC response must contain exactly one result or error")
-    }
-    if has_error {
-        RpcEnvelopeResult.Err(StarknetRpcError { code: error_code, message: error_msg })
-    } else {
-        RpcEnvelopeResult.Ok(result_raw)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Event filtering & v0.10 grouping
 // ---------------------------------------------------------------------------
@@ -146,11 +17,11 @@ pub struct EmittedEvent {
     pub from_address: uint.U256
     pub keys: Vec<uint.U256>
     pub data: Vec<uint.U256>
-    pub block_hash: Option<str> = .None
-    pub block_number: Option<i64> = .None
+    pub block_hash: str
+    pub block_number: i64
     pub transaction_hash: uint.U256
-    pub transaction_index: Option<i64> = .None
-    pub event_index: Option<i64> = .None
+    pub transaction_index: i64
+    pub event_index: i64
 }
 
 pub fn event_matches_filter(address: uint.U256, keys: [uint.U256], filter: StarknetStreamFilter) -> bool {
@@ -174,19 +45,10 @@ pub fn matching_filter_ids(
     address: uint.U256,
     keys: [uint.U256],
     filters: [StarknetStreamFilter],
-    block_number: Option<i64>,
 ) -> Vec<u32> {
     let ids: Vec<u32> = []
     for i in 0u64..filters.len() {
         let f = filters[i].clone()
-        if f.from_block is .Some(fb) {
-            match block_number {
-                .None => continue,
-                .Some(bn) => {
-                    if bn < fb { continue }
-                }
-            }
-        }
         if event_matches_filter(address, keys, f) {
             ids.push(f.id)
         }
@@ -216,53 +78,8 @@ pub fn selector_prefilter(filters: [StarknetStreamFilter]) -> Option<Vec<uint.U2
     if out.is_empty() { .None } else { .Some(move out) }
 }
 
-priv fn sort_blocks_by_number(mut blocks: Vec<pkg_types.StreamStarknetBlock>) {
-    let n = blocks.len()
-    if n <= 1u64 { return }
-    let i: u64 = 1u64
-    while i < n {
-        let j = i
-        while j > 0u64 && blocks[j - 1u64].header.number > blocks[j].header.number {
-            let a = blocks[j - 1u64].clone()
-            let b = blocks[j].clone()
-            let _ = try std.Vec.replace(mut blocks, j - 1u64, move b)
-            let _ = try std.Vec.replace(mut blocks, j, move a)
-            j -= 1u64
-        }
-        i += 1u64
-    }
-}
-
-priv fn event_comes_after(a: pkg_types.StreamStarknetEvent, b: pkg_types.StreamStarknetEvent) -> bool {
-    if a.transaction_index != b.transaction_index {
-        a.transaction_index > b.transaction_index
-    } else {
-        a.event_index > b.event_index
-    }
-}
-
-priv fn sort_block_logs(mut logs: Vec<pkg_types.StreamStarknetEvent>) {
-    let n = logs.len()
-    if n <= 1u64 { return }
-    let i: u64 = 1u64
-    while i < n {
-        let j = i
-        while j > 0u64 && event_comes_after(logs[j - 1u64], logs[j]) {
-            let a = logs[j - 1u64].clone()
-            let b = logs[j].clone()
-            let _ = try std.Vec.replace(mut logs, j - 1u64, move b)
-            let _ = try std.Vec.replace(mut logs, j, move a)
-            j -= 1u64
-        }
-        i += 1u64
-    }
-}
-
 /// Groups raw Starknet `EMITTED_EVENT` records into canonical `StreamStarknetBlock`s.
 ///
-/// Enforces the non-negotiable JSON-RPC v0.10 floor:
-/// - Pre-confirmed events lacking `block_number` or `block_hash` are skipped.
-/// - Any matched event missing `transaction_index` OR `event_index` fails closed.
 /// - Canonicalizes every block hash to `0x` + 64 lowercase hex characters.
 /// - Validates indices in `0..65536` and checks duplicate/conflicting event identities.
 /// - Sorts blocks ascending by number and events ascending by `(transaction_index, event_index)`.
@@ -276,32 +93,15 @@ pub fn group_events_by_block(
 
     for i in 0u64..events.len() {
         let ev = events[i].clone()
-        let .Some(bn) = ev.block_number else { continue }
-        let .Some(bh_str) = ev.block_hash else { continue }
-
-        let filter_ids = matching_filter_ids(ev.from_address, ev.keys, filters, .Some(bn))
+        let filter_ids = matching_filter_ids(ev.from_address, ev.keys, filters)
         if filter_ids.is_empty() {
             continue
         }
-
-        let bh_u256 = parse_felt_str(bh_str)?
-        let bh_canon = canonical_felt(bh_u256)
-
-        // NON-NEGOTIABLE v0.10 floor: never default missing indices to 0!
-        let .Some(tx_idx_raw) = ev.transaction_index else {
-            fail pkg_types.IndexerError.Rpc(
-                "starknet_getEvents returned an event in block ${bn} with no transaction_index or event_index. The RPC URL must name JSON-RPC v0.10 or later, which is where EMITTED_EVENT carries them."
-            )
-        }
-        let .Some(ev_idx_raw) = ev.event_index else {
-            fail pkg_types.IndexerError.Rpc(
-                "starknet_getEvents returned an event in block ${bn} with no transaction_index or event_index. The RPC URL must name JSON-RPC v0.10 or later, which is where EMITTED_EVENT carries them."
-            )
-        }
-
-        pkg_types.record_event_identity(mut seen_events, bn, bh_u256, "${tx_idx_raw}:${ev_idx_raw}")?
-        let tx_index = pkg_types.require_representable_index(tx_idx_raw, bn, "the transaction index")?
-        let ev_index = pkg_types.require_representable_index(ev_idx_raw, bn, "the index within its transaction")?
+        let bn = ev.block_number
+        let bh_u256 = parse_felt_str(ev.block_hash)?
+        pkg_types.record_event_identity(mut seen_events, bn, bh_u256, "${ev.transaction_index}:${ev.event_index}")?
+        let tx_index = pkg_types.require_representable_index(ev.transaction_index, bn, "the transaction index")?
+        let ev_index = pkg_types.require_representable_index(ev.event_index, bn, "the index within its transaction")?
 
         let b_idx: u64 = match block_index_by_num.get_view(bn) {
             .Some(existing) => existing + 0u64,
@@ -310,7 +110,7 @@ pub fn group_events_by_block(
                 blocks.push(pkg_types.StreamStarknetBlock {
                     header: pkg_types.ChainHead {
                         number: bn,
-                        hash_hex: bh_canon,
+                        hash_hex: canonical_felt(bh_u256),
                         hash: bh_u256,
                         timestamp_ms: 0i64,
                         base_fee_per_gas: .None,
@@ -333,9 +133,13 @@ pub fn group_events_by_block(
         })
     }
 
-    sort_blocks_by_number(mut blocks)
+    blocks.sort_by(|a, b| a.header.number.cmp(b.header.number))
     for i in 0u64..blocks.len() {
-        sort_block_logs(mut blocks[i].logs)
+        // Both indexes are below 65536.
+        blocks[i].logs.sort_by(|a, b| {
+            (a.transaction_index.to_i64() * 65_536i64 + a.event_index.to_i64())
+                .cmp(b.transaction_index.to_i64() * 65_536i64 + b.event_index.to_i64())
+        })
     }
     blocks
 }
@@ -459,43 +263,38 @@ pub fn parse_get_events_page_json(result_json: str) -> (Vec<EmittedEvent>, Optio
             e => fail pkg_types.IndexerError.Rpc("Invalid event data: ${e}"),
         }
         let data_vec = parse_felt_array(mut data_cur, "data")?
-        let block_hash_opt = try { elem.opt_str("block_hash")? } catch {
-            e => fail pkg_types.IndexerError.Rpc("Invalid event block_hash: ${e}"),
+        // Every event of an accepted block names its block. An event that did not could belong to
+        // anything, so the whole read is refused rather than the event dropped.
+        let (.Some(block_hash), .Some(block_number)) = (
+            elem.opt_str("block_hash") ?? .None,
+            elem.opt_i64("block_number") ?? .None,
+        ) else {
+            fail pkg_types.IndexerError.Rpc("starknet_getEvents returned an event without its block number and hash")
         }
-        let block_num_opt = try { elem.opt_i64("block_number")? } catch {
-            e => fail pkg_types.IndexerError.Rpc("Invalid event block_number: ${e}"),
-        }
-        let tx_idx_opt = try { elem.opt_i64("transaction_index")? } catch {
-            e => fail pkg_types.IndexerError.Rpc("Invalid event transaction_index: ${e}"),
-        }
-        let ev_idx_opt = try { elem.opt_i64("event_index")? } catch {
-            e => fail pkg_types.IndexerError.Rpc("Invalid event event_index: ${e}"),
+        // Positions are never made up: a wrong one would store the event under another's identity.
+        let (.Some(transaction_index), .Some(event_index)) = (
+            elem.opt_i64("transaction_index") ?? .None,
+            elem.opt_i64("event_index") ?? .None,
+        ) else {
+            fail pkg_types.IndexerError.Config(
+                "starknet_getEvents returned an event in block ${block_number} with no transaction_index or event_index. The RPC URL must name JSON-RPC v0.10 or later, which is where EMITTED_EVENT carries them."
+            )
         }
         events.push(EmittedEvent {
             from_address: parse_felt_str(from_str)?,
             keys: keys_vec,
             data: data_vec,
-            block_hash: block_hash_opt,
-            block_number: block_num_opt,
+            block_hash,
+            block_number,
             transaction_hash: parse_felt_str(tx_hash_str)?,
-            transaction_index: tx_idx_opt,
-            event_index: ev_idx_opt,
+            transaction_index,
+            event_index,
         })
     }
     let token_opt: Option<str> = try { cur.opt_str("continuation_token")? } catch {
         e => fail pkg_types.IndexerError.Rpc("Invalid continuation_token: ${e}"),
     }
     (events, token_opt)
-}
-
-priv fn build_rpc_request_body(method: str, params_json: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(64u64 + method.len() + params_json.len())
-    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":")
-    std.json.push_str(mut out, method)
-    out.push_str(",\"params\":")
-    out.push_str(params_json)
-    out.push_byte('}')
-    out.into_str_lossy()
 }
 
 priv fn build_get_events_params_json(
@@ -541,142 +340,26 @@ priv fn build_get_events_params_json(
 }
 
 // ---------------------------------------------------------------------------
-// Starknet JSON-RPC client over `http.Client`
+// Starknet JSON-RPC methods
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
 pub struct StarknetRpc {
     pub url: str
-    pub retries: u64 = 3u64
-    pub retry_delay_ms: u64 = 250u64
-    pub timeout_ms: u64 = 20_000u64
 }
 
 pub fn StarknetRpc.new(url: str) -> StarknetRpc {
-    StarknetRpc {
-        url: url.clone(),
-        retries: 3u64,
-        retry_delay_ms: 250u64,
-        timeout_ms: 20_000u64,
-    }
-}
-
-priv enum RpcAttempt {
-    Ok(str)
-    Retry(StarknetRpcCallError)
-    Fail(StarknetRpcCallError)
-}
-
-priv fn attempt_rpc(rpc: StarknetRpc, method: str, params_json: str) -> RpcAttempt needs { http.Client } {
-    let body = build_rpc_request_body(method, params_json)
-    let timeout = http.ClientTimeout {
-        connect_ms: rpc.timeout_ms,
-        headers_ms: rpc.timeout_ms,
-        total_ms: rpc.timeout_ms,
-        idle_ms: rpc.timeout_ms,
-    }
-    let req = try {
-        http.ClientRequest.post(rpc.url)
-            .with_header("Accept", "application/json")?
-            .with_json_body(body)
-            .with_timeout(timeout)
-            .with_max_response_bytes(64u64 * 1024u64 * 1024u64)
-    } catch {
-        err => return .Fail(.Indexer(pkg_types.IndexerError.Rpc("${method} invalid request header: ${err}"))),
-    }
-    let resp_opt: Option<http.ClientResponse> = try { .Some(http.Client.execute(req)?) } catch {
-        err => return .Retry(.Indexer(pkg_types.IndexerError.Rpc("${method} transport failed: ${err.describe()}"))),
-    }
-    let .Some(resp) = resp_opt else {
-        return .Retry(.Indexer(pkg_types.IndexerError.Rpc("${method} failed with no response")))
-    }
-    let status = resp.status
-    if is_retryable_http_status(status) {
-        return .Retry(.Indexer(pkg_types.IndexerError.Rpc("${method} failed with HTTP ${status}")))
-    }
-    if !resp.is_ok() {
-        return .Fail(.Indexer(pkg_types.IndexerError.Rpc("${method} failed with HTTP ${status}")))
-    }
-    let resp_text = try { resp.text()? } catch {
-        err => return .Retry(.Indexer(pkg_types.IndexerError.Rpc("${method} returned invalid UTF-8: ${err.describe()}"))),
-    }
-    let env_opt: Option<RpcEnvelopeResult> = try { .Some(parse_rpc_envelope(resp_text)?) } catch {
-        e => {
-            let msg = "${e}"
-            let short_end = pkg_types.floor_utf8_char_boundary(msg, std.num.min<u64>(120u64, msg.len()))
-            let short: view str = msg[0u64..short_end]
-            return .Retry(.Indexer(pkg_types.IndexerError.Rpc("${method} returned an invalid JSON-RPC response: ${short}")))
-        }
-    }
-    let .Some(env) = env_opt else {
-        return .Retry(.Indexer(pkg_types.IndexerError.Rpc("${method} returned an invalid JSON-RPC response")))
-    }
-    match env {
-        .Ok(raw_result) => .Ok(raw_result),
-        .Err(rpc_err) => {
-            let formatted = "${method} failed: ${rpc_err.message} (code ${rpc_err.code})"
-            let wrapped = StarknetRpcCallError.RpcError(StarknetRpcError {
-                code: rpc_err.code,
-                message: formatted,
-            })
-            if is_retryable_rpc_code(rpc_err.code) {
-                .Retry(wrapped)
-            } else {
-                .Fail(wrapped)
-            }
-        }
-    }
-}
-
-/// Sends a JSON-RPC 2.0 POST request with retry + exponential backoff + per-request timeout.
-pub fn StarknetRpc.request_raw(
-    rpc: StarknetRpc,
-    method: str,
-    params_json: str,
-) -> str needs { http.Client, std.sys.Clock } fails { StarknetRpcCallError } {
-    let last_err_msg: str = "unknown error"
-    let attempt: u64 = 0u64
-    let max_attempts: u64 = rpc.retries + 1u64
-    while attempt < max_attempts {
-        if attempt > 0u64 {
-            let shift_amt = std.num.min<u64>(attempt - 1u64, 16u64)
-            let delay_ms = rpc.retry_delay_ms * (1u64 << shift_amt)
-            std.time.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
-        }
-        match attempt_rpc(rpc, method, params_json) {
-            .Ok(raw) => return raw,
-            .Fail(err) => fail err,
-            .Retry(err) => {
-                last_err_msg = match err {
-                    .RpcError(re) => re.message.clone(),
-                    .Indexer(ie) => match ie {
-                        .Rpc(m) => m.clone(),
-                        _ => "${ie}",
-                    },
-                }
-            }
-        }
-        attempt += 1u64
-    }
-    fail StarknetRpcCallError.Indexer(
-        pkg_types.IndexerError.Rpc("${method} failed after ${max_attempts} attempts. Cause: ${last_err_msg}")
-    )
+    StarknetRpc { url: url.clone() }
 }
 
 /// Queries `starknet_chainId` and returns the positive `i64` chain ID.
-pub fn StarknetRpc.chain_id(rpc: StarknetRpc) -> i64 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    let raw = try { rpc.request_raw("starknet_chainId", "[]")? } catch {
-        e => fail e.to_indexer_error(),
-    }
-    let cur = std.json.Cursor.new(raw)
-    let id_str = try { cur.as_str()? } catch {
-        e => fail pkg_types.IndexerError.Rpc("Invalid starknet_chainId response: ${e}"),
-    }
-    pkg_types.parse_chain_id(id_str)?
+pub fn StarknetRpc.chain_id(rpc: StarknetRpc) -> i64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+    let raw = pkg_types.json_rpc_result(rpc.url, "starknet_chainId", "[]")?
+    pkg_types.parse_chain_id(pkg_types.json_rpc_str(raw, "starknet_chainId")?)?
 }
 
 /// Queries `starknet_chainId` and verifies it matches `expected_chain_id`.
-pub fn StarknetRpc.verify_chain_id(rpc: StarknetRpc, expected_chain_id: i64) needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+pub fn StarknetRpc.verify_chain_id(rpc: StarknetRpc, expected_chain_id: i64) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let reported = rpc.chain_id()?
     if reported != expected_chain_id {
         fail pkg_types.IndexerError.Config("Starknet RPC chain ID ${reported} conflicts with ${expected_chain_id}")
@@ -687,17 +370,17 @@ pub fn StarknetRpc.verify_chain_id(rpc: StarknetRpc, expected_chain_id: i64) nee
 pub fn StarknetRpc.get_block_with_tx_hashes(
     rpc: StarknetRpc,
     block_id: StarknetBlockId,
-) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    let raw = try { rpc.request_raw("starknet_getBlockWithTxHashes", block_id.to_params_json())? } catch {
-        StarknetRpcCallError.RpcError(re) => {
-            if re.code == BLOCK_NOT_FOUND_CODE {
-                return .None
+) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+    let method = "starknet_getBlockWithTxHashes"
+    match pkg_types.json_rpc_request(rpc.url, method, block_id.to_params_json())? {
+        .Result(raw) => parse_block_header_json(raw)?,
+        .Error { code, message } => {
+            if code != BLOCK_NOT_FOUND_CODE {
+                fail pkg_types.json_rpc_error(method, code, message)
             }
-            fail pkg_types.IndexerError.Rpc(re.message)
+            .None
         }
-        StarknetRpcCallError.Indexer(ie) => fail ie,
     }
-    parse_block_header_json(raw)?
 }
 
 /// Queries `starknet_getClassHashAt` pinned to `block_hash_hex`.
@@ -705,22 +388,11 @@ pub fn StarknetRpc.get_class_hash_at(
     rpc: StarknetRpc,
     block_hash_hex: str,
     contract_address: uint.U256,
-) -> uint.U256 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
-    let out = std.bytes.Bytes.with_capacity(160u64)
-    out.push_str("[{\"block_hash\":")
-    std.json.push_str(mut out, block_hash_hex)
-    out.push_str("},")
-    std.json.push_str(mut out, abi.format_hex_u256(contract_address))
-    out.push_byte(']')
-    let params_json = out.into_str_lossy()
-    let raw = try { rpc.request_raw("starknet_getClassHashAt", params_json)? } catch {
-        e => fail e.to_indexer_error(),
-    }
-    let cur = std.json.Cursor.new(raw)
-    let hash_str = try { cur.as_str()? } catch {
-        e => fail pkg_types.IndexerError.Rpc("Invalid starknet_getClassHashAt response: ${e}"),
-    }
-    parse_felt_str(hash_str)?
+) -> uint.U256 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+    let method = "starknet_getClassHashAt"
+    let params = "[{\"block_hash\":\"${block_hash_hex}\"},\"${abi.format_hex_u256(contract_address)}\"]"
+    let raw = pkg_types.json_rpc_result(rpc.url, method, params)?
+    parse_felt_str(pkg_types.json_rpc_str(raw, method)?)?
 }
 
 /// Paginates `starknet_getEvents` over `[from_block, to_block]` (or pinned to `end_hash_hex`).
@@ -732,7 +404,7 @@ pub fn StarknetRpc.get_events(
     keys_prefilter: Option<Vec<uint.U256>>,
     chunk_size: u64,
     max_pages: u64,
-) -> Vec<EmittedEvent> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<EmittedEvent> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let events: Vec<EmittedEvent> = []
     let continuation_token: Option<str> = .None
     let pages: u64 = 0u64
@@ -753,30 +425,21 @@ pub fn StarknetRpc.get_events(
             chunk_size,
             continuation_token.clone(),
         )
-        let raw = try { rpc.request_raw("starknet_getEvents", params_json)? } catch {
-            StarknetRpcCallError.RpcError(re) => {
-                if end_hash_hex is .Some(eh) {
-                    if re.code == BLOCK_NOT_FOUND_CODE {
-                        fail pkg_types.IndexerError.StaleSnapshot(
-                            "starknet_getEvents could not find end block ${to_block} (${eh}); retry the snapshot"
-                        )
-                    }
+        let raw = match pkg_types.json_rpc_request(rpc.url, "starknet_getEvents", params_json)? {
+            .Result(raw) => raw,
+            .Error { code, message } => {
+                if code == BLOCK_NOT_FOUND_CODE && (end_hash_hex is .Some(eh)) {
+                    fail pkg_types.IndexerError.StaleSnapshot(
+                        "starknet_getEvents could not find end block ${to_block} (${eh}); retry the snapshot"
+                    )
                 }
-                fail pkg_types.IndexerError.Rpc(re.message)
+                fail pkg_types.json_rpc_error("starknet_getEvents", code, message)
             }
-            StarknetRpcCallError.Indexer(ie) => fail ie,
         }
         let (page_events, next_token) = parse_get_events_page_json(raw)?
         for i in 0u64..page_events.len() {
-            let ev = page_events[i].clone()
-            let .Some(bn) = ev.block_number else {
-                fail pkg_types.IndexerError.Rpc("Numbered event range returned an event without a block number")
-            }
-            pkg_types.require_block_in_range(bn, from_block, to_block)?
-            if ev.block_hash is .None {
-                fail pkg_types.IndexerError.Rpc("Numbered event range returned an event without a block hash")
-            }
-            events.push(move ev)
+            pkg_types.require_block_in_range(page_events[i].block_number, from_block, to_block)?
+            events.push(page_events[i].clone())
         }
         pkg_types.check_continuation_token(next_token.clone(), mut tokens)?
         match next_token {
@@ -819,15 +482,15 @@ pub fn StarknetAdapter.new(
     }
 }
 
-pub fn StarknetAdapter.fetch_head(adapter: StarknetAdapter) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+pub fn StarknetAdapter.fetch_head(adapter: StarknetAdapter) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     adapter.rpc.get_block_with_tx_hashes(.Latest)?
 }
 
-pub fn StarknetAdapter.fetch_finalized(adapter: StarknetAdapter) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+pub fn StarknetAdapter.fetch_finalized(adapter: StarknetAdapter) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     adapter.rpc.get_block_with_tx_hashes(.L1Accepted)?
 }
 
-pub fn StarknetAdapter.fetch_block(adapter: StarknetAdapter, block_number: i64) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+pub fn StarknetAdapter.fetch_block(adapter: StarknetAdapter, block_number: i64) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     adapter.rpc.get_block_with_tx_hashes(.Number(block_number))?
 }
 
@@ -836,7 +499,7 @@ pub fn StarknetAdapter.read_range(
     from_block: i64,
     to_block: i64,
     end_hash_hex: Option<str>,
-) -> Vec<pkg_types.StreamStarknetBlock> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<pkg_types.StreamStarknetBlock> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let events = adapter.rpc.get_events(
         from_block,
         to_block,
@@ -855,7 +518,7 @@ pub fn StarknetAdapter.complete_blocks(
     adapter: StarknetAdapter,
     mut blocks: Vec<pkg_types.StreamStarknetBlock>,
     head: pkg_types.ChainHead,
-) needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     for i in 0u64..blocks.len() {
         let bn = blocks[i].header.number
         let expected_hash = blocks[i].header.hash

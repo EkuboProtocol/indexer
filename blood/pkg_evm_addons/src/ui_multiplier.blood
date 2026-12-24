@@ -311,29 +311,21 @@ priv fn aggregate3_via_rpc(
     rpc_url: str,
     multicall_address: abi.Address20,
     tokens: [uint.U256],
-) -> Vec<(uint.U256, UiMultiplierRead)> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<(uint.U256, UiMultiplierRead)> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let calldata = encode_multicall3_aggregate3(tokens)?
     let to_hex = multicall_address.to_hex_lower()
     let data_hex = abi.encode_hex_prefixed(calldata.view_of())
     let params = "[{\"to\":\"${to_hex}\",\"data\":\"${data_hex}\"},\"latest\"]"
-    let outcome = json_rpc_post_outcome(rpc_url, "eth_call", params)
-    let raw_bytes = match outcome {
-        .OkResult(val) => {
-            match json_as_str(val) {
-                .Some(hex_str) => parse_hex_bytes_strict(hex_str, "Multicall3 eth_call result")?,
-                .None => fail pkg_types.IndexerError.Rpc("Multicall3 eth_call returned non-string"),
-            }
-        }
-        .RpcError { code, message } => {
+    let raw = match pkg_types.json_rpc_request(rpc_url, "eth_call", params)? {
+        .Result(raw) => raw,
+        .Error { code, message } => {
             if is_execution_failure_code(code) {
                 fail pkg_types.IndexerError.Decode("EXEC_FAIL:[${code}] ${message}")
             }
-            fail pkg_types.IndexerError.Rpc("[${code}] ${message}")
-        }
-        .TransportError(msg) => {
-            fail pkg_types.IndexerError.Rpc(msg)
+            fail pkg_types.json_rpc_error("eth_call", code, message)
         }
     }
+    let raw_bytes = parse_hex_bytes_strict(pkg_types.json_rpc_str(raw, "eth_call")?, "Multicall3 eth_call result")?
     let call_results = decode_multicall3_aggregate3_result(raw_bytes.view_of())?
     let expected = tokens.len() * 3u64
     if call_results.len() != expected {
@@ -363,7 +355,7 @@ priv fn read_splitting_via_rpc(
     multicall_address: abi.Address20,
     tokens: [uint.U256],
     cancel: Option<std.tasks.CancelToken>,
-) -> Vec<(uint.U256, UiMultiplierRead)> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) -> Vec<(uint.U256, UiMultiplierRead)> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     if cancel is .Some(ct) {
         if ct.is_cancelled() {
             fail pkg_types.IndexerError.Timeout("UI multiplier refresh cancelled")
@@ -404,7 +396,7 @@ pub fn read_ui_multipliers_cancellable(
     tokens: [uint.U256],
     tokens_per_call: u64,
     cancel: Option<std.tasks.CancelToken>,
-) -> Vec<UiMultiplierRead> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) -> Vec<UiMultiplierRead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let chunk_size = if tokens_per_call == 0u64 { DEFAULT_UI_MULTIPLIER_TOKENS_PER_CALL } else { tokens_per_call }
     let out: Vec<UiMultiplierRead> = Vec.with_capacity(tokens.len())
     let start: u64 = 0u64
@@ -438,7 +430,7 @@ pub fn run_ui_multiplier_refresh_cycle_cancellable(
     mut absent_probed_at: Map<str, i64>,
     now_ms: i64,
     cancel: Option<std.tasks.CancelToken>,
-) needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let token_res = try {
         conn.query(
             "SELECT token_address::TEXT AS token_address FROM erc20_tokens WHERE chain_id = $1",

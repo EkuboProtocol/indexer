@@ -31,6 +31,7 @@ test("all migrations apply successfully", async () => {
   // 00148 adds the forward capture checkpoint and candidate block journal;
   // 00149 adds the Launchy symbol candidates view; 00151 adds the Launchy
   // pool state table; 00152 adds the list_tags column to erc20_tokens; 00153
-  // adds seven EVM limit order book and sync state tables.
-  expect(result).toBe(131);
+  // adds seven EVM limit order book and sync state tables; 00157 drops the two
+  // capture tables of 00148.
+  expect(result).toBe(129);
 });
