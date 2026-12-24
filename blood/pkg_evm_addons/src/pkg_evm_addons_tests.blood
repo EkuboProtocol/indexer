@@ -425,7 +425,7 @@ test "limit orders manager transfer collision and catch up planning" {
         limit_orders_address: .Some(lo),
         limit_orders_manager_address: .Some(mgr),
     }
-    let filters = limit_orders_filters(good_cfg)?
+    let filters = limit_orders_processors(good_cfg)?
     assert filters.len() == 2u64
     assert filters[0u64].strict
     assert filters[0u64].topics.is_empty()
@@ -459,8 +459,6 @@ test "limit orders manager transfer collision and catch up planning" {
     assert resolve_limit_orders_deploy_block(11155111i64, .None, 0i64)? == 12_317_255i64
     assert resolve_limit_orders_deploy_block(1i64, .Some(500i64), 0i64)? == 500i64
     assert resolve_limit_orders_deploy_block(999999i64, .None, 1234i64)? == 1234i64
-    assert resolve_limit_orders_catch_up_chunk_size(50_000i64)? == 10_000i64
-    assert resolve_limit_orders_catch_up_chunk_size(2_500i64)? == 2_500i64
 
     // Staggered sync: lo at 99, mgr at 105 -> chunk 1 covers [100, 105] for lo only
     let entries: [LimitOrdersSyncEntry] = [
@@ -740,7 +738,7 @@ test "zero seed launch pins and resolver guards" {
         pins: .Some([local_pin.clone()]),
     })).is_err()
 
-    let filters = zero_seed_launch_filters(ZERO_SEED_LAUNCH_CORE_ADDRESS, [local_pin])?
+    let filters = zero_seed_launch_processors(ZERO_SEED_LAUNCH_CORE_ADDRESS, local_pin)?
     assert filters.len() == 7u64
     assert filters[5u64].discovered_by is .Some(_)
     assert filters[6u64].discovered_by is .Some(_)

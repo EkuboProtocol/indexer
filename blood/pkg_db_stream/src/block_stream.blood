@@ -25,8 +25,9 @@ pub struct StreamWindow {
 
 @derive(Eq, Show)
 pub struct BlockStreamState {
-    pub cursor_block: i64
-    pub cursor_hash: Option<uint.U256>
+    /// The last block whose events are all committed. It has no hash until the first recovery
+    /// ties a new or reset cursor to the chain.
+    pub cursor: pkg_types.IndexerCursor
     /// The highest block known to be both final and an ancestor of the cursor.
     pub finalized: Option<pkg_types.IndexerCursor>
     pub last_finalized_refresh_ms: i64
@@ -36,6 +37,8 @@ pub struct BlockStreamState {
     pub failing_since_ms: Option<i64>
     pub last_read_failed: bool
     pub last_head: Option<pkg_types.ChainHead>
+    /// The range being read, so that a failure can shorten the next one.
+    pub reading: Option<StreamWindow>
     pub range_cap: Option<i64>
 }
 
@@ -62,8 +65,7 @@ pub fn init_stream_state(
         fail pkg_types.IndexerError.Config("Starting cursor must be a non-negative safe integer")
     }
     BlockStreamState {
-        cursor_block: starting_cursor.order_key,
-        cursor_hash: starting_cursor.unique_key,
+        cursor: starting_cursor,
         finalized,
         last_finalized_refresh_ms: 0i64,
         quiet_polls: 0i64,
@@ -72,26 +74,26 @@ pub fn init_stream_state(
         failing_since_ms: .None,
         last_read_failed: false,
         last_head: .None,
+        reading: .None,
         range_cap: .None,
     }
 }
 
-/// Plans the next unread range, or `None` when the head is behind the cursor.
+/// Plans the next unread range, or `None` when the head is not above the cursor.
 ///
 /// Nothing below the cursor is read again. The cursor's hash commits to its whole
 /// ancestry, so finding it canonical proves the prefix beneath it, and finding it replaced
-/// is what triggers recovery. `from` is above `to` when the head sits at the cursor, which
-/// leaves only that check to make.
+/// is what triggers recovery.
 pub fn plan_read(
     state: BlockStreamState,
     head_number: i64,
     opts: BlockStreamOptions,
 ) -> Option<StreamWindow> {
-    if head_number < state.cursor_block {
+    let from = state.cursor.order_key + 1i64
+    if head_number < from {
         return .None
     }
-    let from = state.cursor_block + 1i64
-    let to = std.num.min<i64>(head_number, state.cursor_block + opts.max_log_range_blocks)
+    let to = std.num.min<i64>(head_number, state.cursor.order_key + opts.max_log_range_blocks)
     if state.range_cap is .Some(cap) {
         if cap >= from && cap < to {
             to = cap
@@ -102,13 +104,13 @@ pub fn plan_read(
 
 /// Provably nothing new: a head hash commits to its whole ancestry.
 pub fn at_head(state: BlockStreamState, head: pkg_types.ChainHead) -> bool {
-    head.number == state.cursor_block && state.cursor_hash == .Some(head.hash)
+    head.number == state.cursor.order_key && state.cursor.unique_key == .Some(head.hash)
 }
 
 /// The hash `anchor` implies for the cursor's height, when it is the very next block. Saves
 /// reading the cursor again.
 pub fn cursor_hash_named_by(state: BlockStreamState, anchor: pkg_types.ChainHead) -> Option<uint.U256> {
-    if anchor.number == state.cursor_block + 1i64 { anchor.parent_hash } else { .None }
+    if anchor.number == state.cursor.order_key + 1i64 { anchor.parent_hash } else { .None }
 }
 
 priv fn saturating_pow2_mul(base: i64, exp: i64, ceiling: i64) -> i64 {
@@ -140,9 +142,9 @@ pub fn poll_interval_for(state: BlockStreamState, opts: BlockStreamOptions) -> i
 
 /// Restarts the stream from a verified ancestor of the chain being read.
 pub fn rollback_to(mut state: BlockStreamState, cursor: pkg_types.IndexerCursor) {
-    state.cursor_block = cursor.order_key
-    state.cursor_hash = cursor.unique_key
+    state.cursor = cursor
     state.range_cap = .None
+    state.quiet_polls = 0i64
     state.last_finalized_refresh_ms = 0i64
     if state.finalized is .Some(fin) {
         if fin.order_key > cursor.order_key {
@@ -151,16 +153,10 @@ pub fn rollback_to(mut state: BlockStreamState, cursor: pkg_types.IndexerCursor)
     }
 }
 
-/// Moves the cursor to the end of a range whose blocks have all been committed.
-pub fn finish_tick(mut state: BlockStreamState, anchor: pkg_types.ChainHead) {
-    state.cursor_block = anchor.number
-    state.cursor_hash = .Some(anchor.hash)
-}
-
 /// True at most once per interval. Ask only when caught up, so a backfill spends nothing
 /// on finality.
 pub fn finality_refresh_due(mut state: BlockStreamState, opts: BlockStreamOptions, now_ms: i64) -> bool {
-    if state.cursor_hash.is_none()
+    if state.cursor.unique_key.is_none()
         || now_ms - state.last_finalized_refresh_ms < opts.finalized_refresh_interval_ms {
         return false
     }
@@ -180,18 +176,16 @@ pub fn finality_refresh_due(mut state: BlockStreamState, opts: BlockStreamOption
 pub fn accept_finalized(
     mut state: BlockStreamState,
     seen: pkg_types.ChainHead,
-    confirmed: Option<pkg_types.ChainHead>,
-    cursor_after: Option<pkg_types.ChainHead>,
+    confirmed: pkg_types.ChainHead,
+    cursor_after: pkg_types.ChainHead,
 ) -> Option<pkg_types.IndexerCursor> {
-    let .Some(block) = confirmed else { return .None }
-    let .Some(tip) = cursor_after else { return .None }
-    if block.number != seen.number || block.hash != seen.hash || !at_head(state, tip) {
+    if confirmed.number != seen.number || confirmed.hash != seen.hash || !at_head(state, cursor_after) {
         return .None
     }
-    let finalized = if seen.number < state.cursor_block {
+    let finalized = if seen.number < state.cursor.order_key {
         pkg_types.IndexerCursor { order_key: seen.number, unique_key: .Some(seen.hash) }
     } else {
-        pkg_types.IndexerCursor { order_key: state.cursor_block, unique_key: state.cursor_hash }
+        state.cursor
     }
     if state.finalized is .Some(held) {
         if finalized.order_key <= held.order_key {
@@ -228,8 +222,8 @@ pub fn backoff_after_read_failure(
 
 /// Halves the next range, down to one block, so a range the provider keeps refusing (too many
 /// logs, too slow) still gets read in parts. A successful read restores the full range.
-pub fn record_range_failure(mut state: BlockStreamState, failed: StreamWindow) {
-    if failed.to >= failed.from {
+pub fn shorten_failed_range(mut state: BlockStreamState) {
+    if state.reading is .Some(failed) {
         state.range_cap = .Some(failed.from + (failed.to - failed.from) / 2i64)
     }
 }
@@ -240,120 +234,61 @@ pub fn record_stale_snapshot(mut state: BlockStreamState) -> bool {
     state.stale_snapshots <= MAX_STALE_SNAPSHOTS
 }
 
-pub fn clear_stale_snapshots(mut state: BlockStreamState) {
+/// Call only once the provider has shown a consistent view of the cursor.
+pub fn record_good_read(mut state: BlockStreamState) {
     state.stale_snapshots = 0u64
-}
-
-pub fn clear_read_failures(mut state: BlockStreamState) {
     state.failed_reads = 0u64
     state.failing_since_ms = .None
     state.last_read_failed = false
     state.range_cap = .None
 }
 
-/// Clears endpoint-specific observations when `StickyRpc` switches endpoints, keeping failure streak.
+/// Clears endpoint-specific observations when the worker switches endpoints, keeping failure streak.
 pub fn on_endpoint_switched(mut state: BlockStreamState) {
     state.last_head = .None
     state.last_read_failed = false
     state.range_cap = .None
 }
 
-/// Returns `Some(anchor)` when `anchor.number > cursor_block` and `last_event_block != anchor.number`.
-pub fn tail_empty_head(
-    state: BlockStreamState,
-    last_event_block: Option<i64>,
-    anchor: pkg_types.ChainHead,
-) -> Option<pkg_types.ChainHead> {
-    if anchor.number <= state.cursor_block {
-        return .None
-    }
-    if last_event_block is .Some(last_bn) {
-        if last_bn == anchor.number {
-            return .None
-        }
-    }
-    .Some(anchor.clone_val())
-}
-
 // ---------------------------------------------------------------------------
 // Snapshot & recovery pure helpers
 // ---------------------------------------------------------------------------
 
-pub fn require_valid_header(
-    block_opt: Option<pkg_types.ChainHead>,
-    number: i64,
-    as_stale: bool,
-) -> pkg_types.ChainHead fails { pkg_types.IndexerError } {
-    let .Some(block) = block_opt else {
-        let msg = "Could not read valid block ${number}; refusing to advance the cursor"
-        if as_stale { fail pkg_types.IndexerError.StaleSnapshot(msg) } else { fail pkg_types.IndexerError.Rpc(msg) }
-    }
-    if block.number != number {
-        let msg = "Could not read valid block ${number}; refusing to advance the cursor"
-        if as_stale { fail pkg_types.IndexerError.StaleSnapshot(msg) } else { fail pkg_types.IndexerError.Rpc(msg) }
-    }
-    block.clone_val()
-}
-
-pub fn validate_range_block_order(
-    block_numbers: [i64],
-    event_counts: [u64],
-    block_hashes: [uint.U256],
+/// Blocks come in order, once each, inside the range that was asked for.
+pub fn validate_range_headers(
+    headers: [pkg_types.ChainHead],
     from: i64,
-    anchor: pkg_types.ChainHead,
+    end: pkg_types.ChainHead,
 ) fails { pkg_types.IndexerError } {
-    let previous = from - 1i64
-    for i in 0u64..block_numbers.len() {
-        let bn = block_numbers[i]
-        pkg_types.require_block_in_range(bn, from, anchor.number)?
-        if bn <= previous || event_counts[i] == 0u64 {
-            fail pkg_types.IndexerError.Rpc("RPC range must contain ordered, distinct event-bearing blocks")
-        }
-        if bn == anchor.number && block_hashes[i] != anchor.hash {
-            fail pkg_types.IndexerError.Rpc("Range events disagree with end block ${anchor.number}")
-        }
-        previous = bn
+    let next = from
+    for i in 0u64..headers.len() {
+        pkg_types.require_block_in_range(headers[i].number, next, end.number)?
+        next = headers[i].number + 1i64
     }
 }
 
-/// Verifies a single recovery cursor candidate against its fetched RPC block header.
-pub fn verify_recovery_candidate(
-    candidate: pkg_types.IndexerCursor,
-    fetched_opt: Option<pkg_types.ChainHead>,
-    before: i64,
-) -> Option<pkg_types.ChainHead> fails { pkg_types.IndexerError } {
-    let number = candidate.order_key
-    if number < 0i64 || number >= before {
-        fail pkg_types.IndexerError.Rpc("Recovery cursors must descend strictly")
-    }
-    let .Some(block) = fetched_opt else {
-        fail pkg_types.IndexerError.Rpc("Could not verify recovery block ${number}")
-    }
-    if block.number != number {
-        fail pkg_types.IndexerError.Rpc("Could not verify recovery block ${number}")
-    }
-    match candidate.unique_key {
-        .Some(expected) => if expected == block.hash { .Some(block.clone_val()) } else { .None },
-        .None => .Some(block.clone_val()),
-    }
-}
-
-/// The next recovery candidate under `before`: the stored block or the finalized one,
-/// whichever is higher. The finalized one matters on a chain whose last event is weeks old,
-/// where the newest stored block is weeks back (EKU-1622).
-pub fn higher_recovery_candidate(
+/// The next block under `before` from which indexing could continue: the stored block or the
+/// finalized one, whichever is higher. The finalized one matters on a chain whose last event is
+/// weeks old, where the newest stored block is weeks back (EKU-1622). With neither, indexing can
+/// only start over, so the starting block is taken whatever its hash.
+pub fn recovery_candidate(
     before: i64,
     stored: Option<pkg_types.IndexerCursor>,
     finalized: Option<pkg_types.IndexerCursor>,
-) -> Option<pkg_types.IndexerCursor> {
-    let .Some(fin) = finalized else { return stored }
-    if fin.order_key >= before {
-        return stored
-    }
-    if stored is .Some(s) {
-        if s.order_key >= fin.order_key {
-            return stored
+    starting_block: i64,
+) -> pkg_types.IndexerCursor {
+    let best = stored
+    if finalized is .Some(fin) {
+        let above_stored = match stored {
+            .Some(s) => fin.order_key > s.order_key,
+            .None => true,
+        }
+        if fin.order_key < before && above_stored {
+            best = finalized
         }
     }
-    finalized
+    best ?? pkg_types.IndexerCursor {
+        order_key: std.num.max<i64>(0i64, std.num.min<i64>(starting_block, before - 1i64)),
+        unique_key: .None,
+    }
 }

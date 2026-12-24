@@ -329,7 +329,7 @@ pub fn build_supervised_worker_specs(
 pub fn preflight_validate_supervisor_specs(
     specs: [SupervisedWorkerSpec],
     base_dir: str,
-) needs { std.sys.Fs, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { pkg_types.IndexerError } {
     let seen_names = Map.new<str, bool>()
     for i in 0u64..specs.len() {
         let spec = specs[i]
@@ -351,34 +351,8 @@ pub fn preflight_validate_supervisor_specs(
             }
         }
 
-        let check_env = spec.env_map.clone_map()
-        pkg_types.require_deployed_rpc_url(spec.network_type, check_env)?
-        pkg_types.load_config(mut check_env, base_dir, .Some(spec.network_type))
-        if check_env.get_non_empty("NETWORK") is .None {
-            fail pkg_types.IndexerError.Config("[${spec.name}] Missing NETWORK")
-        }
-        let chain_id = pkg_types.parse_chain_id(check_env.get("CHAIN_ID") ?? "")?
-        if check_env.get_non_empty("PG_CONNECTION_STRING") is .None {
-            fail pkg_types.IndexerError.Config("[${spec.name}] Missing PG_CONNECTION_STRING")
-        }
-        let .Some(start_raw) = check_env.get_non_empty("STARTING_CURSOR_BLOCK_NUMBER") else {
-            fail pkg_types.IndexerError.Config("[${spec.name}] Missing STARTING_CURSOR_BLOCK_NUMBER")
-        }
-        let _start_blk = try { std.num.parse_i64(start_raw)? } catch {
-            _e => fail pkg_types.IndexerError.Config("[${spec.name}] Invalid STARTING_CURSOR_BLOCK_NUMBER: ${start_raw}"),
-        }
-        let _ = pkg_types.load_postgres_tls_pem(check_env)?
-        match spec.network_type {
-            .Evm => {
-                let urls = pkg_evm_core.require_evm_rpc_urls(check_env.get("EVM_RPC_URL"))?
-                let max_range = pkg_types.env_positive_i64(check_env, "GET_LOGS_RANGE_SIZE", 1_000i64)?
-                pkg_evm_core.assert_alchemy_log_range(urls.view_of(), max_range, "GET_LOGS_RANGE_SIZE")?
-                let _bundle = build_evm_indexing(check_env, .Some(chain_id))?
-            }
-            .Starknet => {
-                let _url = pkg_db_stream.require_starknet_rpc_url(check_env.get("STARKNET_RPC_URL"))?
-                let _cfg = pkg_starknet.load_starknet_processor_config(check_env)?
-            }
+        let _ = try { load_worker_config(spec.env_map, base_dir, spec.network_type)? } catch {
+            e => fail pkg_types.IndexerError.Config("[${spec.name}] ${e}"),
         }
     }
 }

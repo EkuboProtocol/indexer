@@ -532,9 +532,9 @@ pub fn decode_launchy_block(
     mut conn: pg.Conn,
     chain_id: i64,
     block: pkg_types.StreamStarknetBlock,
-    block_number: i64,
-    rpc: StarknetRpc,
+    rpc_url: str,
 ) -> Vec<pkg_types.DaoOp> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let block_number = block.header.number
     let sels = launchy_selectors()
     let classes = Map.new<str, uint.U256>()
     // Tracks tokens created earlier in this same block whose `deployed_class == LAUNCHY_TOKEN_CLASS`,
@@ -569,7 +569,7 @@ pub fn decode_launchy_block(
                         let cls: uint.U256 = match classes.get_view_str(addr_k) {
                             .Some(c) => c.wrapping_add(uint.U256.ZERO),
                             .None => {
-                                let fetched = rpc.get_class_hash_at(block.header.hash_hex, ev.address)?
+                                let fetched = starknet_get_class_hash_at(rpc_url, block.header.hash_hex, ev.address)?
                                 classes.insert(move addr_k, fetched)
                                 fetched
                             }
@@ -591,7 +591,7 @@ pub fn decode_launchy_block(
                 let dep_cls: uint.U256 = match classes.get_view_str(dep_k) {
                     .Some(c) => c.wrapping_add(uint.U256.ZERO),
                     .None => {
-                        let fetched = rpc.get_class_hash_at(block.header.hash_hex, dep.address)?
+                        let fetched = starknet_get_class_hash_at(rpc_url, block.header.hash_hex, dep.address)?
                         classes.insert(move dep_k, fetched)
                         fetched
                     }
@@ -606,7 +606,7 @@ pub fn decode_launchy_block(
                                 let tok_cls: uint.U256 = match classes.get_view_str(tok_k) {
                                     .Some(c) => c.wrapping_add(uint.U256.ZERO),
                                     .None => {
-                                        let fetched = rpc.get_class_hash_at(block.header.hash_hex, tok)?
+                                        let fetched = starknet_get_class_hash_at(rpc_url, block.header.hash_hex, tok)?
                                         classes.insert(move tok_k, fetched)
                                         fetched
                                     }
@@ -621,7 +621,7 @@ pub fn decode_launchy_block(
                             let guard_cls: uint.U256 = match classes.get_view_str(guard_k) {
                                 .Some(c) => c.wrapping_add(uint.U256.ZERO),
                                 .None => {
-                                    let fetched = rpc.get_class_hash_at(block.header.hash_hex, dep.guard)?
+                                    let fetched = starknet_get_class_hash_at(rpc_url, block.header.hash_hex, dep.guard)?
                                     classes.insert(move guard_k, fetched)
                                     fetched
                                 }

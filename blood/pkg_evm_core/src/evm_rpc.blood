@@ -3,7 +3,6 @@
 namespace pkg_evm_core
 
 pub const ALCHEMY_PAYG_MAX_LOG_RANGE: i64 = 10_000i64
-pub const WRONG_CHAIN_ID_PREFIX: str = "WRONG_CHAIN_ID: "
 
 @derive(Eq, Show)
 pub struct RawEvmLog {
@@ -20,117 +19,9 @@ pub struct RawEvmLog {
     pub removed: bool
 }
 
-pub fn RawEvmLog.clone_val(l: RawEvmLog) -> RawEvmLog {
-    let topics_out: Vec<uint.U256> = Vec.with_capacity(l.topics.len())
-    for i in 0u64..l.topics.len() {
-        topics_out.push(l.topics[i])
-    }
-    let data_out: Vec<u8> = Vec.with_capacity(l.data.len())
-    for i in 0u64..l.data.len() {
-        data_out.push(l.data[i])
-    }
-    RawEvmLog {
-        address: l.address,
-        topics: move topics_out,
-        data: move data_out,
-        block_hash_hex: l.block_hash_hex.clone(),
-        block_hash: l.block_hash,
-        block_number: l.block_number,
-        block_timestamp_sec: l.block_timestamp_sec,
-        transaction_hash: l.transaction_hash,
-        transaction_index: l.transaction_index,
-        log_index: l.log_index,
-        removed: l.removed,
-    }
-}
-
-@derive(Eq, Show)
-pub enum EvmBlockTag {
-    Latest
-    Finalized
-    Number(i64)
-}
-
-@derive(Copy, Eq, Show)
-pub struct NullBlockRetryConfig {
-    pub retry_count: u64 = 5u64
-    pub retry_delay_ms: u64 = 600u64
-}
-
-pub fn is_wrong_chain_id_error(err: pkg_types.IndexerError) -> bool {
-    match err {
-        .Config(msg) => msg.starts_with(WRONG_CHAIN_ID_PREFIX),
-        _ => false,
-    }
-}
-
-pub fn wrong_chain_id_error(label: str, got: i64, expected: i64) -> pkg_types.IndexerError {
-    pkg_types.IndexerError.Config(
-        "${WRONG_CHAIN_ID_PREFIX}RPC endpoint ${label} returned chain ID ${got}, expected ${expected}"
-    )
-}
-
 // ---------------------------------------------------------------------------
 // URL validation
 // ---------------------------------------------------------------------------
-
-priv fn has_whitespace(s: str) -> bool {
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-            return true
-        }
-    }
-    false
-}
-
-pub fn require_single_rpc_url(value_opt: Option<str>, name: str) -> str fails { pkg_types.IndexerError } {
-    let .Some(raw) = value_opt else {
-        fail pkg_types.IndexerError.Config("Missing ${name}")
-    }
-    let url = pkg_types.trim_ws(raw)
-    if url.is_empty() {
-        fail pkg_types.IndexerError.Config("Missing ${name}")
-    }
-    if url.contains(",") || has_whitespace(url) {
-        fail pkg_types.IndexerError.Config(
-            "${name} must contain a single HTTP(S) RPC URL, not an endpoint list"
-        )
-    }
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        fail pkg_types.IndexerError.Config("${name} must contain an HTTP(S) RPC URL")
-    }
-    let .Some(_orig) = pkg_types.url_origin(url) else {
-        fail pkg_types.IndexerError.Config("${name} must contain a valid HTTP(S) RPC URL")
-    }
-    url
-}
-
-pub fn require_evm_rpc_urls(value_opt: Option<str>) -> Vec<str> fails { pkg_types.IndexerError } {
-    let raw = match value_opt {
-        .Some(s) => s,
-        .None => "",
-    }
-    let parts = raw.split(",")
-    if parts.len() == 1u64 && pkg_types.trim_ws(parts[0u64]).is_empty() {
-        fail pkg_types.IndexerError.Config("Missing EVM_RPC_URL")
-    }
-    let urls: Vec<str> = []
-    let seen: Map<str, bool> = Map.new<str, bool>()
-    for i in 0u64..parts.len() {
-        let trimmed = pkg_types.trim_ws(parts[i])
-        if trimmed.is_empty() {
-            fail pkg_types.IndexerError.Config("EVM_RPC_URL must not contain an empty entry")
-        }
-        let validated = require_single_rpc_url(.Some(trimmed), "EVM_RPC_URL")?
-        if seen.contains(validated) {
-            fail pkg_types.IndexerError.Config("EVM_RPC_URL lists an endpoint twice")
-        }
-        seen.insert(validated.clone(), true)
-        urls.push(move validated)
-    }
-    urls
-}
 
 priv fn ascii_lower_str(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
@@ -429,31 +320,17 @@ pub fn evm_eth_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock, std
     parse_rpc_i64_hex(pkg_types.json_rpc_str(raw, "eth_chainId")?)?
 }
 
-/// Fetches a block by tag or number and
-/// retries when a lagging replica momentarily responds with `result: null`.
-pub fn evm_eth_get_block_by_number(
-    endpoint: StickyEndpoint,
-    tag: EvmBlockTag,
-) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+/// Absent when the provider answers `null`, as a replica that lags behind does.
+pub fn evm_get_block(
+    url: str,
+    tag: pkg_types.BlockTag,
+) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let tag_text: str = match tag {
         .Latest => "latest",
         .Finalized => "finalized",
         .Number(n) => format_rpc_block_hex(n)?,
     }
-    let params = "[\"${tag_text}\",false]"
-    let retries = endpoint.null_block_retry.retry_count
-    for attempt in 0u64..(retries + 1u64) {
-        if attempt > 0u64 {
-            std.sys.Clock.sleep(std.time.nanos(endpoint.null_block_retry.retry_delay_ms * 1_000_000u64))
-        }
-        let raw = pkg_types.json_rpc_result(endpoint.url, "eth_getBlockByNumber", params)?
-        if parse_block_result(raw)? is .Some(head) {
-            return head
-        }
-    }
-    fail pkg_types.IndexerError.Rpc(
-        "eth_getBlockByNumber returned a null block after ${retries} retries on ${endpoint.label}"
-    )
+    parse_block_result(pkg_types.json_rpc_result(url, "eth_getBlockByNumber", "[\"${tag_text}\",false]")?)?
 }
 
 pub fn evm_eth_get_logs(

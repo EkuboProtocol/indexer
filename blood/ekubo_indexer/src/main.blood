@@ -217,23 +217,12 @@ priv fn run_worker_subcommand(
     prefix: str,
     cancel: std.tasks.CancelToken,
 ) -> u8 needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
-    if cmd == "evm" {
-        let res = try { run_evm_indexer(env, base_dir, cancel)? }
+    if pkg_types.NetworkType.parse(cmd) is .Some(network_type) {
+        let res = try { run_chain_worker(env, base_dir, network_type, cancel)? }
         if res is .Err(e) {
             if !cancel.is_cancelled() {
                 let red = pkg_types.redact_secrets("${e}", env)
-                std.sys.Stdio.eprintln("${prefix}error: EVM indexer failed: ${red}")
-                return 1u8
-            }
-        }
-        return 0u8
-    }
-    if cmd == "starknet" {
-        let res = try { run_starknet_indexer(env, base_dir, cancel)? }
-        if res is .Err(e) {
-            if !cancel.is_cancelled() {
-                let red = pkg_types.redact_secrets("${e}", env)
-                std.sys.Stdio.eprintln("${prefix}error: Starknet indexer failed: ${red}")
+                std.sys.Stdio.eprintln("${prefix}error: ${cmd} indexer failed: ${red}")
                 return 1u8
             }
         }

@@ -358,25 +358,14 @@ pub fn validate_limit_orders_config(cfg: LimitOrdersProcessorConfig) fails { pkg
     }
 }
 
-pub fn limit_orders_filters(cfg: LimitOrdersProcessorConfig) -> Vec<EvmFilterDescriptor> fails { pkg_types.IndexerError } {
+pub fn limit_orders_processors(cfg: LimitOrdersProcessorConfig) -> Vec<pkg_evm_core.EvmProcessor> fails { pkg_types.IndexerError } {
     validate_limit_orders_config(cfg)?
-    let out: Vec<EvmFilterDescriptor> = []
-    if cfg.limit_orders_address is .Some(lo) {
-        out.push(EvmFilterDescriptor {
-            address: lo,
-            topics: [],
-            strict: true,
-            discovered_by: .None,
-        })
+    let out: Vec<pkg_evm_core.EvmProcessor> = []
+    if cfg.limit_orders_address is .Some(orders) {
+        out.push(pkg_evm_core.make_topicless_proc(orders, .LimitOrders))
     }
-    if cfg.limit_orders_manager_address is .Some(mgr) {
-        let t0: Vec<Option<uint.U256>> = [.Some(limit_orders_manager_transfer_topic())]
-        out.push(EvmFilterDescriptor {
-            address: mgr,
-            topics: move t0,
-            strict: false,
-            discovered_by: .None,
-        })
+    if cfg.limit_orders_manager_address is .Some(manager) {
+        out.push(pkg_evm_core.make_topic0_proc(manager, limit_orders_manager_transfer_topic(), .LimitOrders))
     }
     out
 }
@@ -452,19 +441,6 @@ pub fn resolve_limit_orders_deploy_block(
         )
     }
     starting_cursor_block_number
-}
-
-pub fn resolve_limit_orders_catch_up_chunk_size(get_logs_range_size: i64) -> i64 fails { pkg_types.IndexerError } {
-    if get_logs_range_size <= 0i64 {
-        fail pkg_types.IndexerError.Config(
-            "getLogsRangeSize must be a positive integer, got ${get_logs_range_size}"
-        )
-    }
-    if get_logs_range_size < pkg_evm_core.ALCHEMY_PAYG_MAX_LOG_RANGE {
-        get_logs_range_size
-    } else {
-        pkg_evm_core.ALCHEMY_PAYG_MAX_LOG_RANGE
-    }
 }
 
 pub fn next_limit_orders_chunk_plan(
@@ -571,96 +547,4 @@ pub fn write_limit_orders_sync_state(
     let _ = try { conn.exec(sql, params, 0u64, .Auto)? } catch {
         e => fail pkg_types.IndexerError.Db("write_limit_orders_sync_state failed: ${e}"),
     }
-}
-
-priv fn load_stored_block_hash_db(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    block_number: i64,
-) -> Option<uint.U256> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let sql = "SELECT block_hash FROM blocks WHERE chain_id = $1 AND block_number = $2"
-    let params = [pkg_types.param_i64(chain_id), pkg_types.param_i64(block_number)]
-    let res = try { conn.query(sql, params, 0u64, .Auto)? } catch {
-        e => fail pkg_types.IndexerError.Db("load_stored_block_hash_db failed: ${e}"),
-    }
-    if res.rows.is_empty() {
-        return .None
-    }
-    .Some(pkg_types.cell_req_u256(res.rows[0u64].view_of(), 0u64, "block_hash")?)
-}
-
-@derive(Eq, Show)
-pub struct LimitOrdersFetchedChunk {
-    pub blocks: Vec<pkg_types.StreamEvmBlock>
-    pub ops: Vec<pkg_types.DaoOp>
-}
-
-/// Reads and decodes one catch-up chunk at or below `cursor`, which was found canonical just
-/// before. Finding it canonical again after the logs puts them on its chain. Without that, a
-/// block of another fork could join `blocks`, and a later recovery would take it for proof
-/// that everything beneath it had been indexed.
-pub fn fetch_and_decode_limit_orders_chunk(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    endpoint: pkg_evm_core.StickyEndpoint,
-    cfg: LimitOrdersProcessorConfig,
-    plan: LimitOrdersChunkPlan,
-    suspect_log_count: u64,
-    cursor: pkg_types.IndexerCursor,
-) -> LimitOrdersFetchedChunk needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { pkg_types.IndexerError } {
-    let filters: Vec<pkg_evm_core.LogStreamFilter> = []
-    let descriptors = limit_orders_filters(cfg)?
-    for i in 0u64..descriptors.len() {
-        if plan.active_emitters.contains(descriptors[i].address) {
-            filters.push(pkg_evm_core.LogStreamFilter {
-                id: filters.len().to_u32() + 1u32,
-                address: descriptors[i].address,
-                topics: descriptors[i].topics.clone(),
-                strict: descriptors[i].strict,
-                discovered_by: .None,
-            })
-        }
-    }
-    let known = pkg_evm_core.DiscoveredAddresses.empty()
-    let blocks = pkg_evm_core.read_evm_range(
-        endpoint.url,
-        filters.view_of(),
-        plan.chunk_start,
-        plan.chunk_end,
-        suspect_log_count,
-        mut known,
-    )?
-    let head = pkg_evm_core.evm_eth_get_block_by_number(endpoint, .Number(cursor.order_key))?
-    if head.number != cursor.order_key || cursor.unique_key != Option.Some(head.hash) {
-        fail pkg_types.IndexerError.StaleSnapshot(
-            "Cursor block ${cursor.order_key} was replaced during the LimitOrders catch-up"
-        )
-    }
-    pkg_evm_core.complete_blocks(endpoint, mut blocks, head)?
-    let ops: Vec<pkg_types.DaoOp> = []
-    for bi in 0u64..blocks.len() {
-        let header = blocks[bi].header
-        if load_stored_block_hash_db(mut conn, chain_id, header.number)? is .Some(stored) {
-            if stored != header.hash {
-                fail pkg_types.IndexerError.Rpc(
-                    "Stored block ${header.number} hash disagrees with LimitOrders log block hash ${header.hash_hex}"
-                )
-            }
-        }
-        for li in 0u64..blocks[bi].logs.len() {
-            let lg = blocks[bi].logs[li]
-            let key = pkg_types.EventKey {
-                block_number: header.number,
-                transaction_index: lg.transaction_index,
-                event_index: lg.log_index,
-                emitter: lg.address.to_u256(),
-                transaction_hash: lg.transaction_hash,
-            }
-            let .Some(op) = process_limit_orders_log(cfg, key, lg)? else {
-                fail pkg_types.IndexerError.Decode("Unhandled LimitOrders log at block ${header.number}")
-            }
-            ops.push(move op)
-        }
-    }
-    LimitOrdersFetchedChunk { blocks: move blocks, ops: move ops }
 }

@@ -210,9 +210,7 @@ pub fn dao_delete_old_block_numbers(
 pub fn dao_insert_block(
     mut conn: pg.Conn,
     chain_id: i64,
-    number: i64,
-    hash: uint.U256,
-    time_ms: i64,
+    block: pkg_types.BlockHead,
     num_events: i32,
 ) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     if num_events == 0i32 {
@@ -220,9 +218,9 @@ pub fn dao_insert_block(
     }
     let params: [pg.Param; 5] = [
         pkg_types.param_i64(chain_id),
-        pkg_types.param_i64(number),
-        pkg_types.param_numeric_u256(hash),
-        pkg_types.param_timestamptz_ms(time_ms),
+        pkg_types.param_i64(block.number),
+        pkg_types.param_numeric_u256(block.hash),
+        pkg_types.param_timestamptz_ms(block.time_ms),
         pkg_types.param_i32(num_events),
     ]
     let _ = dao_exec_checked(
@@ -237,9 +235,7 @@ pub fn dao_insert_block(
 pub fn dao_insert_block_if_absent(
     mut conn: pg.Conn,
     chain_id: i64,
-    number: i64,
-    hash: uint.U256,
-    time_ms: i64,
+    block: pkg_types.BlockHead,
     num_events: i32,
 ) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     if num_events == 0i32 {
@@ -247,9 +243,9 @@ pub fn dao_insert_block_if_absent(
     }
     let params: [pg.Param; 5] = [
         pkg_types.param_i64(chain_id),
-        pkg_types.param_i64(number),
-        pkg_types.param_numeric_u256(hash),
-        pkg_types.param_timestamptz_ms(time_ms),
+        pkg_types.param_i64(block.number),
+        pkg_types.param_numeric_u256(block.hash),
+        pkg_types.param_timestamptz_ms(block.time_ms),
         pkg_types.param_i32(num_events),
     ]
     let _ = dao_exec_checked(

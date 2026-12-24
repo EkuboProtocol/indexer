@@ -464,15 +464,7 @@ test "v3 processor deduplicates addresses and preserves filter id order" {
             PositionsContractProtocolFeeConfig { address: pos_other, swap_protocol_fee: uint.U256.ZERO, withdrawal_protocol_fee_divisor: uint.U256.ZERO },
             PositionsContractProtocolFeeConfig { address: pos_other, swap_protocol_fee: uint.U256.ZERO, withdrawal_protocol_fee_divisor: uint.U256.ZERO },
         ],
-        extra_zero_seed_launch_processors: [EvmProcessor { address: abi.Address20.with_last_byte(0xaa), discovered_by: .None, topics: [], strict: true, kind: .ExternalSlot { tag: "zsl" } }],
-        extra_mev_capture_v21_processors: [EvmProcessor { address: abi.Address20.with_last_byte(0xbb), discovered_by: .None, topics: [], strict: true, kind: .ExternalSlot { tag: "v21" } }],
-        extra_limit_orders_processors: [EvmProcessor { address: abi.Address20.with_last_byte(0xcc), discovered_by: .None, topics: [], strict: true, kind: .ExternalSlot { tag: "lo" } }],
     })
-    let filters = log_stream_filters(procs)
-    assert filters.len() == procs.len()
-    for i in 0u64..filters.len() {
-        assert filters[i].id == (i + 1u64).to_u32()
-    }
     let count_addr = 0u64
     let twamm_cnt = 0u64
     let orders_cnt = 0u64
@@ -490,11 +482,6 @@ test "v3 processor deduplicates addresses and preserves filter id order" {
     assert orders_cnt == 1u64
     assert ve_pos_cnt == 1u64
     assert pos_other_cnt == 1u64
-    // Last 3 filters are hook slots in exact order: zsl, v21, lo
-    let n = procs.len()
-    assert procs[n - 3u64].kind == .ExternalSlot { tag: "zsl" }
-    assert procs[n - 2u64].kind == .ExternalSlot { tag: "v21" }
-    assert procs[n - 1u64].kind == .ExternalSlot { tag: "lo" }
 }
 
 // ---------------------------------------------------------------------------
@@ -514,10 +501,10 @@ test "log stream discovers addresses before matching same transaction logs" {
         topic0: created,
         topic_index: 2u64,
     }
-    let filters: Vec<LogStreamFilter> = [
-        LogStreamFilter { id: 1u32, address: factory, topics: [.Some(created)], strict: false, discovered_by: .None },
-        LogStreamFilter { id: 2u32, address: factory, topics: [.Some(transfer)], strict: false, discovered_by: .Some(source) },
-        LogStreamFilter { id: 3u32, address: factory, topics: [.Some(approval)], strict: false, discovered_by: .Some(source) },
+    let filters: Vec<EvmProcessor> = [
+        EvmProcessor { address: factory, topics: [.Some(created)], strict: false, discovered_by: .None, kind: .Erc721Transfer },
+        EvmProcessor { address: factory, topics: [.Some(transfer)], strict: false, discovered_by: .Some(source), kind: .Erc721Transfer },
+        EvmProcessor { address: factory, topics: [.Some(approval)], strict: false, discovered_by: .Some(source), kind: .Erc721Transfer },
     ]
     let bh10 = uint.U256.from_u64(10u64)
     let bh11 = uint.U256.from_u64(11u64)
@@ -527,7 +514,9 @@ test "log stream discovers addresses before matching same transaction logs" {
         make_raw_log(10i64, 2i64, factory, [created, uint.U256.ONE, token.to_u256()], bh10),
         make_raw_log(11i64, 0i64, token, [approval, factory.to_u256(), factory.to_u256()], bh11),
     ]
-    let blocks = group_logs_by_block(logs, filters, DiscoveredAddresses.empty())?
+    let tokens = Set.new<abi.Address20>()
+    tokens.insert(token)
+    let blocks = group_logs_by_block(logs, filters, tokens)?
     assert blocks.len() == 2u64
     assert blocks[0u64].header.number == 10i64
     assert blocks[0u64].logs.len() == 3u64
@@ -546,68 +535,20 @@ test "log stream discovers addresses before matching same transaction logs" {
         make_raw_log(10i64, 0i64, factory, [created], uint.U256.from_u64(10u64)),
         make_raw_log(10i64, 1i64, factory, [created], uint.U256.from_u64(99u64)),
     ]
-    let mixed = try { group_logs_by_block(bad_logs, filters, DiscoveredAddresses.empty())? }
+    let mixed = try { group_logs_by_block(bad_logs, filters, Set.new<abi.Address20>())? }
     assert mixed is .Err(_)
 
     // Index >= 65536 must fail closed
     let bad_idx: Vec<RawEvmLog> = [
         make_raw_log(10i64, 65_536i64, factory, [created], uint.U256.from_u64(10u64)),
     ]
-    let ovf = try { group_logs_by_block(bad_idx, filters, DiscoveredAddresses.empty())? }
+    let ovf = try { group_logs_by_block(bad_idx, filters, Set.new<abi.Address20>())? }
     assert ovf is .Err(_)
 }
 
 // ---------------------------------------------------------------------------
-// 8. RPC envelope, URL validation, EIP-1898 eth_call, and StickyRpc offline tests
+// 8. RPC envelope, URL validation, EIP-1898 eth_call, and log decoding tests
 // ---------------------------------------------------------------------------
-
-test "evm rpc envelope and url validation" {
-    let urls = require_evm_rpc_urls(.Some("https://eth.example.com/a, https://eth.llamarpc.com/b"))?
-    assert urls.len() == 2u64
-    assert is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/secret") == true
-    assert is_alchemy_rpc_url("https://eth.llamarpc.com") == false
-    let alc_err = try { assert_alchemy_log_range(["https://eth-mainnet.g.alchemy.com/v2/abc"], 10_001i64, "GET_LOGS_RANGE_SIZE")? }
-    assert alc_err is .Err(_)
-}
-
-test "sticky rpc refuses wrong chain id and fails over on read error" {
-    let ep_a = StickyEndpoint {
-        label: "http://a.test",
-        url: "http://a.test/rpc",
-        suspect_log_count: 10_000u64,
-    }
-    let ep_b = StickyEndpoint {
-        label: "http://b.test",
-        url: "http://b.test/rpc",
-        suspect_log_count: 20_000u64,
-    }
-    let eps: Vec<StickyEndpoint> = [ep_a, ep_b]
-    let sticky = StickyRpc.new(move eps, StickyRpcOptions { expected_chain_id: 4663i64 }, 1_000_000i64)?
-
-    // Wrong chainId must fail immediately
-    let wrong_res = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/rpc", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}")
-        try { sticky.start(1_000_000i64)? }
-    }
-    assert wrong_res is .Err(_)
-    match wrong_res {
-        .Err(e) => assert is_wrong_chain_id_error(e),
-        .Ok(_) => assert false,
-    }
-
-    // Valid startup & suspect log count check
-    let eps2: Vec<StickyEndpoint> = [
-        StickyEndpoint { label: "http://a.test", url: "http://a.test/a", suspect_log_count: 10_000u64 },
-        StickyEndpoint { label: "http://b.test", url: "http://b.test/b", suspect_log_count: 20_000u64 },
-    ]
-    let sticky2 = StickyRpc.new(move eps2, StickyRpcOptions { expected_chain_id: 4663i64 }, 1_000_000i64)?
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
-        sticky2.start(1_000_000i64)?
-    }
-    assert sticky2.index == 0u64
-    assert sticky2.current_suspect_log_count() == 10_000u64
-}
 
 test "strict abi address rejects non zero upper padding bytes" {
     let bad_word: [u8; 32] = [0u8; 32]
@@ -693,79 +634,6 @@ test "parse block and log responses" {
     assert logs[0u64].transaction_index == 1i64
     assert logs[0u64].log_index == 2i64
     assert logs[0u64].data == [0x12u8, 0x34u8]
-}
-
-test "sticky rpc stale head switch behind cursor reject and failback" {
-    let now_ms: i64 = 10_000_000i64
-    let fresh_ts_hex = abi.format_hex_u64(((now_ms - 5_000i64) / 1000i64).to_u64())
-    let fresh_head_a = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0x64\",\"hash\":\"0x0000000000000000000000000000000000000000000000000000000000000064\",\"timestamp\":\"${fresh_ts_hex}\"}}"
-    let ahead_head_b = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0xc8\",\"hash\":\"0x00000000000000000000000000000000000000000000000000000000000000c8\",\"timestamp\":\"${fresh_ts_hex}\"}}"
-
-    let eps: Vec<StickyEndpoint> = [
-        StickyEndpoint { label: "http://a.test", url: "http://a.test/a", suspect_log_count: 10_000u64 },
-        StickyEndpoint { label: "http://b.test", url: "http://b.test/b", suspect_log_count: 25_000u64 },
-    ]
-    let opts = StickyRpcOptions {
-        expected_chain_id: 4663i64,
-        stale_head_ms: 120_000i64,
-        failback_ms: 1_000i64,
-        probe_interval_ms: 30_000i64,
-    }
-    let sticky = StickyRpc.new(move eps, opts, now_ms)?
-    let stale_head = pkg_types.ChainHead {
-        number: 100i64,
-        hash_hex: "0x0000000000000000000000000000000000000000000000000000000000000064",
-        hash: uint.U256.from_u64(100u64),
-        timestamp_ms: now_ms - 200_000i64,
-        base_fee_per_gas: .None,
-    }
-
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1237\"}")
-        sticky.start(now_ms)?
-    }
-    assert sticky.index == 0u64
-
-    // Pre-mark B verified (verification itself is tested separately against wrong & valid chainIds)
-    // because `Client.Stub` matches static routes by path rather than request body.
-    let _ = std.Vec.replace(mut sticky.verified, 1u64, true) ?? false
-
-    // Stale head -> switch to B (200 > 100)
-    let switched = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/b", 200u16, ahead_head_b)
-        sticky.before_tick(TickSignal {
-            cursor_block: 100i64,
-            last_read_failed: false,
-            last_head: .Some(stale_head.clone_val()),
-        }, now_ms)?
-    }
-    assert switched == true
-    assert sticky.index == 1u64
-    assert sticky.current_suspect_log_count() == 25_000u64
-
-    // Failback probe when A is behind cursor (100 < 150) must stay on B
-    let stayed = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/a", 200u16, fresh_head_a.clone())
-        sticky.before_tick(TickSignal {
-            cursor_block: 150i64,
-            last_read_failed: false,
-            last_head: .None,
-        }, now_ms + 2_000i64)?
-    }
-    assert stayed == false
-    assert sticky.index == 1u64
-
-    // Failback probe after cooldown when A >= cursor must switch back to A
-    let failed_back = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/a", 200u16, fresh_head_a)
-        sticky.before_tick(TickSignal {
-            cursor_block: 90i64,
-            last_read_failed: false,
-            last_head: .None,
-        }, now_ms + 40_000i64)?
-    }
-    assert failed_back == true
-    assert sticky.index == 0u64
 }
 
 test "v3 positions protocol fee withholding and ve33 vote weight applied" {
@@ -991,19 +859,7 @@ test "a log without topics is refused, not taken for a log that matches nothing"
     assert without is .Err(_)
 }
 
-test "EVM RPC URLs are a list without duplicates and Alchemy ranges are capped" {
-    let list = require_evm_rpc_urls(.Some("https://a.example/v2/k, https://b.example/?dkey=d"))?
-    assert(list.len() == 2u64)
-    assert(list[0u64] == "https://a.example/v2/k")
-    assert(list[1u64] == "https://b.example/?dkey=d")
-
-    let dup_failed = false
-    let _ = try { require_evm_rpc_urls(.Some("https://a.example,https://a.example"))? } catch {
-        pkg_types.IndexerError.Config(msg) => { assert(msg.contains("twice")); dup_failed = true; let empty: Vec<str> = []; empty }
-        _ => { assert(false); let empty: Vec<str> = []; empty }
-    }
-    assert(dup_failed)
-
+test "Alchemy ranges are capped" {
     assert(is_alchemy_rpc_url("https://eth-mainnet.g.alchemy.com/v2/abc"))
     assert(is_alchemy_rpc_url("https://alchemyapi.io/v2/abc"))
     assert(!is_alchemy_rpc_url("https://rpc.example/v2/abc"))

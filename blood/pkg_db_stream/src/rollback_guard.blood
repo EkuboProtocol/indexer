@@ -1,5 +1,4 @@
-/// Rollback guard, stream endpoint validation, RPC record checks,
-/// and runtime cursor transaction helpers.
+/// Limits on rollbacks, and the transactions that open the cursor and move it back.
 namespace pkg_db_stream
 
 // ---------------------------------------------------------------------------
@@ -133,112 +132,27 @@ pub fn check_recovery_walk_allowed(
 }
 
 // ---------------------------------------------------------------------------
-// Stream endpoint validation
+// Cursor transactions
 // ---------------------------------------------------------------------------
 
-priv fn has_whitespace(s: str) -> bool {
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0bu8 || b == 0x0cu8 {
-            return true
-        }
-    }
-    false
-}
-
-/// Validates a single HTTP(S) RPC URL without exposing credentials in error messages.
-pub fn require_rpc_url(value: Option<str>, name: str) -> str fails { pkg_types.IndexerError } {
-    let .Some(raw) = value else {
-        fail pkg_types.IndexerError.Config("Missing ${name}")
-    }
-    let url = pkg_types.trim_ws(raw)
-    if url.is_empty() {
-        fail pkg_types.IndexerError.Config("Missing ${name}")
-    }
-    if url.contains(",") || has_whitespace(url) {
-        fail pkg_types.IndexerError.Config("${name} must contain a single HTTP(S) RPC URL, not an endpoint list")
-    }
-    let parsed = try { std.url.parse_view(url)? } catch {
-        std.Malformed { .. } => fail pkg_types.IndexerError.Config("${name} must contain a valid HTTP(S) RPC URL"),
-    }
-    let is_http = std.text.eq_ignore_ascii_case("${parsed.scheme}", "http")
-    let is_https = std.text.eq_ignore_ascii_case("${parsed.scheme}", "https")
-    if !is_http && !is_https {
-        fail pkg_types.IndexerError.Config("${name} must contain an HTTP(S) RPC URL")
-    }
-    if parsed.host.len() == 0u64 {
-        fail pkg_types.IndexerError.Config("${name} must contain a valid HTTP(S) RPC URL")
-    }
-    url
-}
-
-/// Validates `STARKNET_RPC_URL` as a single HTTP(S) RPC URL.
-pub fn require_starknet_rpc_url(value: Option<str>) -> str fails { pkg_types.IndexerError } {
-    require_rpc_url(value, "STARKNET_RPC_URL")?
-}
-
-// ---------------------------------------------------------------------------
-// Runtime cursor controller
-// ---------------------------------------------------------------------------
-
-/// Initializes or loads the persisted cursor inside a transaction.
-/// Returns `(cursor, initialized_fresh_cursor)`.
-pub fn runtime_init_cursor(
+/// Loads the stored cursor, or stores a new one at `starting_block`. Returns whether it is new.
+///
+/// Nothing may be stored above the cursor: recovery takes a stored block as proof that everything
+/// beneath it was indexed. Every later transaction keeps that true, so it is enforced once, here.
+pub fn open_cursor(
     mut conn: pg.Conn,
     chain_id: i64,
-    starting_cursor_block: i64,
+    starting_block: i64,
 ) -> (pkg_types.IndexerCursor, bool) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let expected = pkg_types.IndexerCursor { order_key: 0i64, unique_key: .None }
     pkg_types.pg_begin(mut conn)?
-    let existing = try { dao_load_cursor(mut conn, chain_id)? } catch {
-        e => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail e
+    let opened = try {
+        let existing = dao_load_cursor(mut conn, chain_id)?
+        let cursor = existing ?? pkg_types.IndexerCursor { order_key: starting_block, unique_key: .None }
+        if existing is .None {
+            dao_write_cursor(mut conn, chain_id, cursor, cursor, .None)?
         }
-    }
-    if existing is .Some(cur) {
-        pkg_types.pg_commit(mut conn)?
-        return (cur, false)
-    }
-    let initial = pkg_types.IndexerCursor { order_key: starting_cursor_block, unique_key: .None }
-    let written = try { dao_write_cursor(mut conn, chain_id, initial, expected, .None)? } catch {
-        e => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail e
-        }
-    }
-    pkg_types.pg_commit(mut conn)?
-    (written, true)
-}
-
-/// Applies a `finalize` stream message (`dao.updateFinalizedCursor`).
-pub fn runtime_apply_finalize(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    expected_cursor: pkg_types.IndexerCursor,
-    finalized_cursor: pkg_types.IndexerCursor,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    dao_update_finalized_cursor(mut conn, chain_id, expected_cursor, finalized_cursor)?
-}
-
-/// Deletes everything above `landing` and moves the cursor there, or to block zero when no
-/// stored block survived. The landing header is written too: consumers, and Launchy coverage,
-/// only trust a cursor whose head is known. A cursor without a hash has indexed nothing yet, so
-/// taking its first hash announces no head.
-pub fn runtime_apply_invalidate(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    expected_cursor: pkg_types.IndexerCursor,
-    landing: Option<pkg_types.ChainHead>,
-    max_reorg_depth: Option<i64>,
-) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let (cursor, landed) = landing_cursor(landing)
-    let head: Option<pkg_types.BlockHead> = if expected_cursor.unique_key is .None { .None } else { landed }
-    assert_rollback_depth_allowed(expected_cursor, cursor.order_key, max_reorg_depth)?
-    pkg_types.pg_begin(mut conn)?
-    let written = try {
         dao_delete_old_block_numbers(mut conn, chain_id, cursor.order_key + 1i64)?
-        dao_write_cursor(mut conn, chain_id, cursor, expected_cursor, head)?
+        (cursor, existing is .None)
     } catch {
         e => {
             pkg_types.pg_rollback_quiet(mut conn)
@@ -246,56 +160,26 @@ pub fn runtime_apply_invalidate(
         }
     }
     pkg_types.pg_commit(mut conn)?
-    written
+    opened
 }
 
-pub fn landing_cursor(landing: Option<pkg_types.ChainHead>) -> (pkg_types.IndexerCursor, Option<pkg_types.BlockHead>) {
-    match landing {
-        .Some(h) => (pkg_types.IndexerCursor { order_key: h.number, unique_key: .Some(h.hash) }, .Some(h.to_block_head())),
-        .None => (pkg_types.IndexerCursor { order_key: 0i64, unique_key: .None }, .None),
-    }
-}
-
-/// Begins a block transaction:
-/// assert rollback depth -> `BEGIN` -> `deleteOldBlockNumbers(block_number)` -> `insertBlock(...)`.
-pub fn runtime_begin_block_tx(
+/// Deletes everything above `landing` and moves the cursor there. The landing header is written
+/// too: consumers, and Launchy coverage, only trust a cursor whose head is known. A cursor without
+/// a hash has indexed nothing yet, so taking its first hash announces no head.
+pub fn rollback_cursor(
     mut conn: pg.Conn,
     chain_id: i64,
-    expected_cursor: pkg_types.IndexerCursor,
-    head: pkg_types.BlockHead,
-    num_events: i32,
+    cursor: pkg_types.IndexerCursor,
+    landing: pkg_types.ChainHead,
     max_reorg_depth: Option<i64>,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    assert_rollback_depth_allowed(expected_cursor, head.number - 1i64, max_reorg_depth)?
+) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let landed = pkg_types.IndexerCursor { order_key: landing.number, unique_key: .Some(landing.hash) }
+    let head: Option<pkg_types.BlockHead> = if cursor.unique_key is .None { .None } else { .Some(landing.to_block_head()) }
+    assert_rollback_depth_allowed(cursor, landing.number, max_reorg_depth)?
     pkg_types.pg_begin(mut conn)?
     try {
-        dao_delete_old_block_numbers(mut conn, chain_id, head.number)?
-    } catch {
-        e => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail e
-        }
-    }
-    try {
-        dao_insert_block(mut conn, chain_id, head.number, head.hash, head.time_ms, num_events)?
-    } catch {
-        e => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail e
-        }
-    }
-}
-
-/// Commits a block transaction: `writeCursor(end_cursor, expected_cursor, Some(head))` -> `COMMIT`.
-pub fn runtime_commit_block_tx(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    expected_cursor: pkg_types.IndexerCursor,
-    end_cursor: pkg_types.IndexerCursor,
-    head: pkg_types.BlockHead,
-) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let written = try {
-        dao_write_cursor(mut conn, chain_id, end_cursor, expected_cursor, .Some(head))?
+        dao_delete_old_block_numbers(mut conn, chain_id, landing.number + 1i64)?
+        dao_write_cursor(mut conn, chain_id, landed, cursor, head)?
     } catch {
         e => {
             pkg_types.pg_rollback_quiet(mut conn)
@@ -303,5 +187,5 @@ pub fn runtime_commit_block_tx(
         }
     }
     pkg_types.pg_commit(mut conn)?
-    written
+    landed
 }

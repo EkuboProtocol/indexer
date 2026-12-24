@@ -84,44 +84,26 @@ pub enum EvmProcessorKind {
     V3Ve33EmissionsScheduled
     V3Ve33PoolEmissionsAccrued { core_address: abi.Address20 }
     V3Ve33RewardsClaimed { core_address: abi.Address20 }
-    /// Hook slot for external V3 extensions (`zeroSeedLaunch`, `mevCaptureV21`, `limitOrders`).
-    ExternalSlot { tag: str }
+    // Handled by pkg_evm_addons
+    ZeroSeedLaunch
+    AnchorGateFailed
+    LimitOrders
 }
 
+/// Which logs to read, and what they mean. Its position in the list of processors, counted from
+/// one, is the filter ID that matched logs carry.
 @derive(Eq, Show)
 pub struct EvmProcessor {
     pub address: abi.Address20
-    pub discovered_by: Option<pkg_types.DiscoveredAddressSource>
+    /// Watches the addresses that this source announced, instead of `address`.
+    pub discovered_by: Option<pkg_types.DiscoveredAddressSource> = .None
     pub topics: Vec<Option<uint.U256>>
+    /// Matches only logs with exactly these topics and no more.
     pub strict: bool
     pub kind: EvmProcessorKind
 }
 
-priv fn clone_opt_u256_vec(xs: [Option<uint.U256>]) -> Vec<Option<uint.U256>> {
-    let out: Vec<Option<uint.U256>> = Vec.with_capacity(xs.len())
-    for i in 0u64..xs.len() {
-        out.push(xs[i])
-    }
-    out
-}
-
-priv fn clone_addr_vec(xs: [abi.Address20]) -> Vec<abi.Address20> {
-    let out: Vec<abi.Address20> = Vec.with_capacity(xs.len())
-    for i in 0u64..xs.len() {
-        out.push(xs[i])
-    }
-    out
-}
-
-priv fn clone_pos_cfg_vec(xs: [PositionsContractProtocolFeeConfig]) -> Vec<PositionsContractProtocolFeeConfig> {
-    let out: Vec<PositionsContractProtocolFeeConfig> = Vec.with_capacity(xs.len())
-    for i in 0u64..xs.len() {
-        out.push(xs[i])
-    }
-    out
-}
-
-priv fn make_topicless_proc(address: abi.Address20, move kind: EvmProcessorKind) -> EvmProcessor {
+pub fn make_topicless_proc(address: abi.Address20, move kind: EvmProcessorKind) -> EvmProcessor {
     EvmProcessor {
         address,
         discovered_by: .None,
@@ -131,7 +113,7 @@ priv fn make_topicless_proc(address: abi.Address20, move kind: EvmProcessorKind)
     }
 }
 
-priv fn make_topic0_proc(address: abi.Address20, topic0: uint.U256, move kind: EvmProcessorKind) -> EvmProcessor {
+pub fn make_topic0_proc(address: abi.Address20, topic0: uint.U256, move kind: EvmProcessorKind) -> EvmProcessor {
     let ts: Vec<Option<uint.U256>> = [.Some(topic0)]
     EvmProcessor {
         address,
@@ -140,22 +122,6 @@ priv fn make_topic0_proc(address: abi.Address20, topic0: uint.U256, move kind: E
         strict: false,
         kind: move kind,
     }
-}
-
-/// Converts `processors` into `LogStreamFilter`s with `id = index + 1`.
-pub fn log_stream_filters(processors: [EvmProcessor]) -> Vec<LogStreamFilter> {
-    let out: Vec<LogStreamFilter> = Vec.with_capacity(processors.len())
-    for i in 0u64..processors.len() {
-        let p = processors[i]
-        out.push(LogStreamFilter {
-            id: (i + 1u64).to_u32(),
-            address: p.address,
-            topics: clone_opt_u256_vec(p.topics),
-            strict: p.strict,
-            discovered_by: p.discovered_by,
-        })
-    }
-    out
 }
 
 /// Helper: drops duplicate addresses keeping the first.
@@ -1003,8 +969,8 @@ pub fn decode_and_handle_into(
                 },
             })
         }
-        .ExternalSlot { tag } => {
-            fail pkg_types.IndexerError.Config("ExternalSlot processor '${tag}' must be dispatched by extension worker")
+        .ZeroSeedLaunch | .AnchorGateFailed | .LimitOrders => {
+            fail pkg_types.IndexerError.Config("This event is handled by pkg_evm_addons")
         }
     }
 }
@@ -1079,11 +1045,6 @@ pub struct LogProcessorConfigV3 {
     pub ve33_positions_address: Option<abi.Address20>
     pub zero_seed_launch_addresses: Vec<abi.Address20>
     pub positions_contracts: Vec<PositionsContractProtocolFeeConfig>
-    /// Extension hook slots appended in this order:
-    /// 1) `zeroSeedLaunch`, 2) `mevCaptureV21`, 3) `limitOrders`.
-    pub extra_zero_seed_launch_processors: Vec<EvmProcessor> = []
-    pub extra_mev_capture_v21_processors: Vec<EvmProcessor> = []
-    pub extra_limit_orders_processors: Vec<EvmProcessor> = []
 }
 
 priv fn push_boosted_fees_pair(
@@ -1093,69 +1054,6 @@ priv fn push_boosted_fees_pair(
 ) {
     out.push(make_topicless_proc(address, .V3BoostedFeesDonated { core_address }))
     out.push(make_topic0_proc(address, topic0_of(SIG_POOL_BOOSTED), .V3BoostedFeesPoolBoosted { core_address }))
-}
-
-priv fn clone_proc_kind(k: EvmProcessorKind) -> EvmProcessorKind {
-    match k {
-        .V2CoreSwap => .V2CoreSwap,
-        .V2CorePoolInitialized { mev_capture_address } => .V2CorePoolInitialized { mev_capture_address },
-        .V2CorePositionUpdated => .V2CorePositionUpdated,
-        .V2CorePositionFeesCollected => .V2CorePositionFeesCollected,
-        .V2CoreProtocolFeesWithdrawn => .V2CoreProtocolFeesWithdrawn,
-        .V2CoreFeesAccumulated => .V2CoreFeesAccumulated,
-        .V2CoreExtensionRegistered => .V2CoreExtensionRegistered,
-        .Erc721Transfer => .Erc721Transfer,
-        .OracleSnapshot => .OracleSnapshot,
-        .TwammVirtualOrdersExecuted { core_address } => .TwammVirtualOrdersExecuted { core_address },
-        .V2TwammOrderUpdated { core_address } => .V2TwammOrderUpdated { core_address },
-        .V2TwammOrderProceedsWithdrawn { core_address } => .V2TwammOrderProceedsWithdrawn { core_address },
-        .IncentivesFunded => .IncentivesFunded,
-        .IncentivesRefunded => .IncentivesRefunded,
-        .TokenWrapperDeployed => .TokenWrapperDeployed,
-        .V3CoreSwap => .V3CoreSwap,
-        .V3CorePoolInitialized { mev_capture_address, mev_capture_v21_address, zero_seed_launch_addresses } => {
-            .V3CorePoolInitialized {
-                mev_capture_address,
-                mev_capture_v21_address,
-                zero_seed_launch_addresses: clone_addr_vec(zero_seed_launch_addresses),
-            }
-        }
-        .V3CorePositionUpdated { positions_configs } => {
-            .V3CorePositionUpdated { positions_configs: clone_pos_cfg_vec(positions_configs) }
-        }
-        .V3CorePositionFeesCollected { positions_configs } => {
-            .V3CorePositionFeesCollected { positions_configs: clone_pos_cfg_vec(positions_configs) }
-        }
-        .V3BoostedFeesDonated { core_address } => .V3BoostedFeesDonated { core_address },
-        .V3BoostedFeesPoolBoosted { core_address } => .V3BoostedFeesPoolBoosted { core_address },
-        .V3AuctionCompleted => .V3AuctionCompleted,
-        .V3AuctionFundsAdded => .V3AuctionFundsAdded,
-        .V3AuctionBoostStarted => .V3AuctionBoostStarted,
-        .V3CreatorProceedsCollected => .V3CreatorProceedsCollected,
-        .V3TwammOrderUpdated { core_address } => .V3TwammOrderUpdated { core_address },
-        .V3TwammOrderProceedsWithdrawn { core_address } => .V3TwammOrderProceedsWithdrawn { core_address },
-        .V3Ve33StakeChanged => .V3Ve33StakeChanged,
-        .V3Ve33VoteWeightApplied { core_address } => .V3Ve33VoteWeightApplied { core_address },
-        .V3Ve33PoolFeesAccounted { core_address } => .V3Ve33PoolFeesAccounted { core_address },
-        .V3Ve33PoolFeesClaimed { core_address } => .V3Ve33PoolFeesClaimed { core_address },
-        .V3Ve33EmissionsScheduled => .V3Ve33EmissionsScheduled,
-        .V3Ve33PoolEmissionsAccrued { core_address } => .V3Ve33PoolEmissionsAccrued { core_address },
-        .V3Ve33RewardsClaimed { core_address } => .V3Ve33RewardsClaimed { core_address },
-        .ExternalSlot { tag } => .ExternalSlot { tag: tag.clone() },
-    }
-}
-
-priv fn push_cloned_procs(mut dst: Vec<EvmProcessor>, src: [EvmProcessor]) {
-    for i in 0u64..src.len() {
-        let p = src[i]
-        dst.push(EvmProcessor {
-            address: p.address,
-            discovered_by: p.discovered_by,
-            topics: clone_opt_u256_vec(p.topics),
-            strict: p.strict,
-            kind: clone_proc_kind(p.kind),
-        })
-    }
 }
 
 pub fn create_log_processors_v3(cfg: LogProcessorConfigV3) -> Vec<EvmProcessor> {
@@ -1168,18 +1066,18 @@ pub fn create_log_processors_v3(cfg: LogProcessorConfigV3) -> Vec<EvmProcessor> 
         .V3CorePoolInitialized {
             mev_capture_address: cfg.mev_capture_address,
             mev_capture_v21_address: cfg.mev_capture_v21_address,
-            zero_seed_launch_addresses: clone_addr_vec(cfg.zero_seed_launch_addresses),
+            zero_seed_launch_addresses: cfg.zero_seed_launch_addresses.clone(),
         },
     ))
     out.push(make_topic0_proc(
         cfg.core_address,
         topic0_of(SIG_V3_POSITION_UPDATED),
-        .V3CorePositionUpdated { positions_configs: clone_pos_cfg_vec(cfg.positions_contracts) },
+        .V3CorePositionUpdated { positions_configs: cfg.positions_contracts.clone() },
     ))
     out.push(make_topic0_proc(
         cfg.core_address,
         topic0_of(SIG_V3_POSITION_FEES_COLLECTED),
-        .V3CorePositionFeesCollected { positions_configs: clone_pos_cfg_vec(cfg.positions_contracts) },
+        .V3CorePositionFeesCollected { positions_configs: cfg.positions_contracts.clone() },
     ))
     out.push(make_topic0_proc(cfg.core_address, topic0_of(SIG_FEES_ACCUMULATED), .V2CoreFeesAccumulated))
     out.push(make_topic0_proc(cfg.core_address, topic0_of(SIG_EXTENSION_REGISTERED), .V2CoreExtensionRegistered))
@@ -1244,9 +1142,6 @@ pub fn create_log_processors_v3(cfg: LogProcessorConfigV3) -> Vec<EvmProcessor> 
         out.push(make_topic0_proc(addr, topic0_of(SIG_ERC721_TRANSFER), .Erc721Transfer))
     }
     // Extension hooks, in slot order
-    push_cloned_procs(mut out, cfg.extra_zero_seed_launch_processors)
-    push_cloned_procs(mut out, cfg.extra_mev_capture_v21_processors)
-    push_cloned_procs(mut out, cfg.extra_limit_orders_processors)
     out
 }
 

@@ -84,3 +84,28 @@ test "a JSON-RPC reply holds one result or one error for this request" {
         assert (try { parse_json_rpc_reply(refused[i])? }) is .Err(_)
     }
 }
+
+test "RPC URLs are a list without duplicates, and errors never show one" {
+    let list = require_rpc_urls(.Some(" https://a.example/v2/k, https://b.example/?dkey=d"), "EVM_RPC_URL")?
+    assert(list == ["https://a.example/v2/k", "https://b.example/?dkey=d"])
+    let refused: [str; 7] = [
+        "",
+        "https://a.example/secret,",
+        "https://a.example/secret,https://a.example/secret",
+        "wss://a.example/secret",
+        "https://a.example/sec ret",
+        "https:///secret",
+        "secret",
+    ]
+    for i in 0u64..refused.len() {
+        let message = try {
+            let _ = require_rpc_urls(.Some(refused[i].clone()), "EVM_RPC_URL")?
+            "accepted"
+        } catch {
+            IndexerError.Config(msg) => msg.clone(),
+            _ => "another error",
+        }
+        assert(message.contains("EVM_RPC_URL"))
+        assert(!message.contains("sec"))
+    }
+}

@@ -28,10 +28,10 @@ pub fn dump_filters_json(
     match nt {
         .Evm => {
             let bundle = build_evm_indexing(env, chain_id_opt)?
-            for i in 0u64..bundle.filters.len() {
+            for i in 0u64..bundle.processors.len() {
                 if i > 0u64 { out.push_byte(',') }
-                let f = bundle.filters[i]
-                out.push_str("{\"id\":${f.id},\"address\":")
+                let f = bundle.processors[i]
+                out.push_str("{\"id\":${i + 1u64},\"address\":")
                 match f.discovered_by {
                     .Some(_) => out.push_str("null"),
                     .None => out.push_str("\"${f.address.to_hex_lower()}\""),
@@ -57,8 +57,7 @@ pub fn dump_filters_json(
             }
         }
         .Starknet => {
-            let cfg = pkg_starknet.load_starknet_processor_config(env)?
-            let filters = pkg_starknet.build_ordinary_filters(cfg)
+            let filters = build_starknet_indexing(env, chain_id_opt ?? 0i64)?.filters
             for i in 0u64..filters.len() {
                 if i > 0u64 { out.push_byte(',') }
                 let f = filters[i]

@@ -181,3 +181,29 @@ pub fn json_rpc_str(raw: str, method: str) -> str fails { IndexerError } {
         e => fail IndexerError.Rpc("${method} result must be a string: ${e}"),
     }
 }
+
+/// Reads a comma-separated list of HTTP(S) RPC URLs. Errors never repeat a URL, which can hold a key.
+pub fn require_rpc_urls(value: Option<str>, name: str) -> Vec<str> fails { IndexerError } {
+    let raw = value ?? ""
+    if trim_ws(raw).is_empty() {
+        fail IndexerError.Config("Missing ${name}")
+    }
+    let parts = raw.split(",")
+    let urls: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let url = trim_ws(parts[i])
+        if url.is_empty() {
+            fail IndexerError.Config("${name} must not contain an empty entry")
+        }
+        let has_space = url.contains(" ") || url.contains("\t") || url.contains("\r") || url.contains("\n")
+        let is_http = url.starts_with("http://") || url.starts_with("https://")
+        if has_space || !is_http || (url_origin(url) is .None) {
+            fail IndexerError.Config("${name} must contain valid HTTP(S) RPC URLs")
+        }
+        if urls.contains(url) {
+            fail IndexerError.Config("${name} lists an endpoint twice")
+        }
+        urls.push(move url)
+    }
+    urls
+}

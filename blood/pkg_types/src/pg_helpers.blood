@@ -198,24 +198,6 @@ pub fn pg_rollback_quiet(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
     let _ = try c.simple_query("ROLLBACK")
 }
 
-pub fn pg_savepoint(mut c: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
-    try { let _ = c.simple_query("SAVEPOINT ${name}")? } catch {
-        e => fail IndexerError.Db("SAVEPOINT ${name} failed: ${e}"),
-    }
-}
-
-pub fn pg_release_savepoint(mut c: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
-    try { let _ = c.simple_query("RELEASE SAVEPOINT ${name}")? } catch {
-        e => fail IndexerError.Db("RELEASE SAVEPOINT ${name} failed: ${e}"),
-    }
-}
-
-pub fn pg_rollback_to_savepoint_quiet(mut c: pg.Conn, name: str) needs { std.sys.Net, std.sys.Poll } {
-    if c.is_closed() { return }
-    let _ = try c.simple_query("ROLLBACK TO SAVEPOINT ${name}")
-    let _ = try c.simple_query("RELEASE SAVEPOINT ${name}")
-}
-
 // ---------------------------------------------------------------------------
 // UTC ISO-8601 `TIMESTAMPTZ` formatting & parsing (Howard Hinnant civil-from-days)
 // ---------------------------------------------------------------------------
@@ -430,18 +412,6 @@ pub fn cell_req_i64(row: [Option<Vec<u8>>], idx: u64, label: str) -> i64 fails {
     let s = cell_req_str(row, idx, label)?
     try { pg.decode_i64(s)? } catch {
         e => fail IndexerError.Db("invalid i64 in ${label}: ${e}"),
-    }
-}
-
-pub fn cell_opt_i64(row: [Option<Vec<u8>>], idx: u64, label: str) -> Option<i64> fails { IndexerError } {
-    match cell_opt_str(row, idx, label)? {
-        .Some(s) => {
-            let v = try { pg.decode_i64(s)? } catch {
-                e => fail IndexerError.Db("invalid i64 in ${label}: ${e}"),
-            }
-            .Some(v)
-        }
-        .None => .None,
     }
 }
 

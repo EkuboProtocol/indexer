@@ -728,68 +728,31 @@ pub fn decode_zsl_token_event_op(
     }
 }
 
-/// Filter descriptors for a pinned ZeroSeedLaunch instance (7 filters per pin:
-/// 3 extension events, 2 periphery events, 2 `discovered_by` LaunchToken events).
-pub fn zero_seed_launch_filters(
+/// The events of a pinned ZeroSeedLaunch, its periphery, and every token it launches.
+pub fn zero_seed_launch_processors(
     core_address: abi.Address20,
-    pins: [ZeroSeedLaunchPin],
-) -> Vec<EvmFilterDescriptor> fails { pkg_types.IndexerError } {
-    let out: Vec<EvmFilterDescriptor> = []
-    let launch_created_t0 = zsl_launch_created_topic()
-    for i in 0u64..pins.len() {
-        let pin = pins[i]
-        if pin.core != core_address {
-            fail pkg_types.IndexerError.Config("ZeroSeedLaunch pin is for another Core")
-        }
-        out.push(EvmFilterDescriptor {
-            address: pin.address,
-            topics: [.Some(launch_created_t0)],
-            strict: false,
-            discovered_by: .None,
-        })
-        out.push(EvmFilterDescriptor {
-            address: pin.address,
-            topics: [.Some(zsl_launch_swapped_topic())],
-            strict: false,
-            discovered_by: .None,
-        })
-        out.push(EvmFilterDescriptor {
-            address: pin.address,
-            topics: [.Some(zsl_creator_fees_claimed_topic())],
-            strict: false,
-            discovered_by: .None,
-        })
-        out.push(EvmFilterDescriptor {
-            address: pin.periphery,
-            topics: [.Some(zsl_periphery_owner_changed_topic())],
-            strict: false,
-            discovered_by: .None,
-        })
-        out.push(EvmFilterDescriptor {
-            address: pin.periphery,
-            topics: [.Some(zsl_periphery_fees_claimed_topic())],
-            strict: false,
-            discovered_by: .None,
-        })
-        let discovered_by = pkg_types.DiscoveredAddressSource {
-            kind: .ZeroSeedLaunchToken,
-            address: pin.address,
-            topic0: launch_created_t0,
-            topic_index: LAUNCH_CREATED_TOKEN_TOPIC,
-        }
-        out.push(EvmFilterDescriptor {
-            address: pin.address,
-            topics: [.Some(zsl_token_transfer_topic())],
-            strict: false,
-            discovered_by: .Some(discovered_by),
-        })
-        out.push(EvmFilterDescriptor {
-            address: pin.address,
-            topics: [.Some(zsl_token_approval_topic())],
-            strict: false,
-            discovered_by: .Some(discovered_by),
-        })
+    pin: ZeroSeedLaunchPin,
+) -> Vec<pkg_evm_core.EvmProcessor> fails { pkg_types.IndexerError } {
+    if pin.core != core_address {
+        fail pkg_types.IndexerError.Config("ZeroSeedLaunch pin is for another Core")
     }
+    let out: Vec<pkg_evm_core.EvmProcessor> = [
+        pkg_evm_core.make_topic0_proc(pin.address, zsl_launch_created_topic(), .ZeroSeedLaunch),
+        pkg_evm_core.make_topic0_proc(pin.address, zsl_launch_swapped_topic(), .ZeroSeedLaunch),
+        pkg_evm_core.make_topic0_proc(pin.address, zsl_creator_fees_claimed_topic(), .ZeroSeedLaunch),
+        pkg_evm_core.make_topic0_proc(pin.periphery, zsl_periphery_owner_changed_topic(), .ZeroSeedLaunch),
+        pkg_evm_core.make_topic0_proc(pin.periphery, zsl_periphery_fees_claimed_topic(), .ZeroSeedLaunch),
+        pkg_evm_core.make_topic0_proc(pin.address, zsl_token_transfer_topic(), .ZeroSeedLaunch),
+        pkg_evm_core.make_topic0_proc(pin.address, zsl_token_approval_topic(), .ZeroSeedLaunch),
+    ]
+    let token_source = pkg_types.DiscoveredAddressSource {
+        kind: .ZeroSeedLaunchToken,
+        address: pin.address,
+        topic0: zsl_launch_created_topic(),
+        topic_index: LAUNCH_CREATED_TOKEN_TOPIC,
+    }
+    out[5u64].discovered_by = .Some(token_source)
+    out[6u64].discovered_by = .Some(token_source)
     out
 }
 

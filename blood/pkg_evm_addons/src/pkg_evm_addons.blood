@@ -2,15 +2,6 @@
 /// filter descriptors, and JSON-RPC HTTP helpers for `pkg_evm_addons`.
 namespace pkg_evm_addons
 
-/// Declarative EVM log filter descriptor matching `LogStreamFilter` / `EvmLogProcessor`.
-@derive(Eq, Show)
-pub struct EvmFilterDescriptor {
-    pub address: abi.Address20
-    pub topics: Vec<Option<uint.U256>>
-    pub strict: bool
-    pub discovered_by: Option<pkg_types.DiscoveredAddressSource> = .None
-}
-
 /// Decoded V2/V3 pool key configuration.
 @derive(Copy, Eq, Show)
 pub enum V2PoolKeyConfig {

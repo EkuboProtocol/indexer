@@ -32,18 +32,8 @@ pub fn load_mev_capture_v21_address(
     .Some(addr)
 }
 
-pub fn mev_capture_v21_filters(extension: Option<abi.Address20>) -> Vec<EvmFilterDescriptor> {
-    let .Some(ext) = extension else {
-        return []
-    }
-    [
-        EvmFilterDescriptor {
-            address: ext,
-            topics: [.Some(anchor_gate_failed_topic())],
-            strict: false,
-            discovered_by: .None,
-        }
-    ]
+pub fn mev_capture_v21_processor(extension: abi.Address20) -> pkg_evm_core.EvmProcessor {
+    pkg_evm_core.make_topic0_proc(extension, anchor_gate_failed_topic(), .AnchorGateFailed)
 }
 
 // ---------------------------------------------------------------------------

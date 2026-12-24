@@ -607,7 +607,8 @@ async function supervisor(scene: Scene) {
       type: "evm",
       network: a.env.NETWORK,
       rpcUrl: scene.evm("/a", () => evm),
-      envs: a.env,
+      // The chain has no launch deployment, which a restarted worker would refuse to skip.
+      envs: { ...a.env, ZERO_SEED_LAUNCH_RUNTIME_CODEHASH: "" },
     },
     {
       name: "starknet-worker",
