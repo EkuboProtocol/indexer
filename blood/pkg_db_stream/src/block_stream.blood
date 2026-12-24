@@ -178,26 +178,25 @@ pub fn finality_refresh_due(mut state: BlockStreamState, opts: BlockStreamOption
 ///
 /// The tag can come from a replica on another fork than the one just indexed. Recovery
 /// trusts everything under a finalized block, so accepting it then would skip the events
-/// between the fork and that block. `confirmed` is `seen` read again by number, and
-/// `cursor_after` the cursor's height read after that, which puts both on one chain first.
-/// `confirmed` is ignored when `seen` is not beneath the cursor.
+/// between the fork and that block, or finalize a cursor that is about to be replaced.
+/// `confirmed` is `seen` read again by number, and `cursor_after` the cursor's height read
+/// after that. Call it only right after the cursor was read as canonical: finding the same
+/// cursor on both sides of `confirmed` is what puts the two on one chain.
 pub fn accept_finalized(
     mut state: BlockStreamState,
     seen: pkg_types.ChainHead,
     confirmed: Option<pkg_types.ChainHead>,
     cursor_after: Option<pkg_types.ChainHead>,
 ) -> Option<pkg_types.IndexerCursor> {
+    let .Some(block) = confirmed else { return .None }
     let .Some(tip) = cursor_after else { return .None }
-    if !at_head(state, tip) {
+    if block.number != seen.number || block.hash != seen.hash || !at_head(state, tip) {
         return .None
     }
-    let finalized = pkg_types.IndexerCursor { order_key: state.cursor_block, unique_key: state.cursor_hash }
-    if seen.number < state.cursor_block {
-        let .Some(block) = confirmed else { return .None }
-        if block.number != seen.number || block.hash != seen.hash {
-            return .None
-        }
-        finalized = pkg_types.IndexerCursor { order_key: seen.number, unique_key: .Some(seen.hash) }
+    let finalized = if seen.number < state.cursor_block {
+        pkg_types.IndexerCursor { order_key: seen.number, unique_key: .Some(seen.hash) }
+    } else {
+        pkg_types.IndexerCursor { order_key: state.cursor_block, unique_key: state.cursor_hash }
     }
     if state.finalized is .Some(held) {
         if finalized.order_key <= held.order_key {

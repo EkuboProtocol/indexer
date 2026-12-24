@@ -586,5 +586,10 @@ test "finality from another fork is not adopted" {
 test "a chain final at its head finalizes the cursor itself" {
     let st = init_stream_state(cursor_at(105i64), block_stream_defaults(), 0i64)?
     let ahead = mk_head(107i64, 107u64, 2_000i64)
-    assert(accept_finalized(mut st, ahead, .None, .Some(mk_head(105i64, 105u64, 1_000i64))) == .Some(cursor_at(105i64)))
+    let tip = mk_head(105i64, 105u64, 1_000i64)
+    // A replica on the cursor's fork that lacks 107 cannot tell whether 107 descends from it
+    assert(accept_finalized(mut st, ahead, .None, .Some(tip.clone_val())) is .None)
+    assert(accept_finalized(mut st, ahead, .Some(mk_head(107i64, 207u64, 2_000i64)), .Some(tip.clone_val())) is .None)
+    assert(st.finalized is .None)
+    assert(accept_finalized(mut st, ahead, .Some(ahead.clone_val()), .Some(tip)) == .Some(cursor_at(105i64)))
 }

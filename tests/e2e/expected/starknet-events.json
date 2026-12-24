@@ -1,0 +1,1841 @@
+{
+  "notifications": [
+    {
+      "channel": "blocks_insert",
+      "payload": "{\"chain_id\" : 23448594291968334, \"block_number\" : 19173103}"
+    },
+    {
+      "channel": "blocks",
+      "payload": "{\"chain_id\" : 23448594291968334, \"block_number\" : 19173103}"
+    },
+    {
+      "channel": "blocks_insert",
+      "payload": "{\"chain_id\" : 23448594291968334, \"block_number\" : 19173104}"
+    },
+    {
+      "channel": "blocks",
+      "payload": "{\"chain_id\" : 23448594291968334, \"block_number\" : 19173104}"
+    }
+  ],
+  "tables": {
+    "public.blocks": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173102",
+          "block_hash": "420947285",
+          "block_time": "2026-12-08 07:54:05+00",
+          "num_events": "1",
+          "fork_counter": "0"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "block_hash": "1017542235774996542080601473622459015318956150340600140353445835828773742940",
+          "block_time": "2026-12-08 07:54:35+00",
+          "num_events": "19",
+          "fork_counter": "0"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "block_hash": "3021536140621968",
+          "block_time": "2026-12-08 07:55:05+00",
+          "num_events": "23",
+          "fork_counter": "0"
+        }
+      ]
+    },
+    "public.fees_accumulated": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "9",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805238",
+          "pool_key_id": "1",
+          "delta0": "40",
+          "delta1": "20",
+          "block_time": "2026-12-08 07:54:35+00"
+        }
+      ]
+    },
+    "public.governor_canceled": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "17",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706823",
+          "event_id": "-9141024182211969006",
+          "proposal_id": "1"
+        }
+      ]
+    },
+    "public.governor_executed": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "15",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706823",
+          "event_id": "-9141024182211969008",
+          "proposal_id": "1"
+        }
+      ]
+    },
+    "public.governor_executed_results": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706823",
+          "proposal_id": "1",
+          "index": "0",
+          "results": "{66}"
+        }
+      ]
+    },
+    "public.governor_proposal_described": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "16",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706823",
+          "event_id": "-9141024182211969007",
+          "proposal_id": "1",
+          "description": "Parity test proposal description"
+        }
+      ]
+    },
+    "public.governor_proposed": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "13",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706823",
+          "event_id": "-9141024182211969010",
+          "proposal_id": "1",
+          "proposer": "43969",
+          "config_version": "1"
+        }
+      ]
+    },
+    "public.governor_proposed_calls": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706823",
+          "proposal_id": "1",
+          "index": "0",
+          "to_address": "57005",
+          "selector": "48879",
+          "calldata": "{1,2}"
+        }
+      ]
+    },
+    "public.governor_reconfigured": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "12",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706823",
+          "event_id": "-9141024182211969011",
+          "version": "1",
+          "voting_start_delay": "100",
+          "voting_period": "600",
+          "voting_weight_smoothing_duration": "300",
+          "quorum": "10000",
+          "proposal_creation_threshold": "1000",
+          "execution_delay": "50",
+          "execution_window": "500"
+        }
+      ]
+    },
+    "public.governor_voted": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "14",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706823",
+          "event_id": "-9141024182211969009",
+          "proposal_id": "1",
+          "voter": "43970",
+          "weight": "50000",
+          "yea": "true"
+        }
+      ]
+    },
+    "public.hourly_pool_price_history": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "hour": "2026-12-08 07:00:00+00",
+          "open_sqrt_ratio": "340282366920938463463374607431768211456",
+          "high_sqrt_ratio": "340282366920938463463374607431768211456",
+          "low_sqrt_ratio": "340282366920938463463374607431768211456",
+          "close_sqrt_ratio": "340282366920938463463374607431768211456",
+          "open_time": "2026-12-08 07:54:35+00",
+          "open_event_id": "-9141024186506805243",
+          "close_time": "2026-12-08 07:54:35+00",
+          "close_event_id": "-9141024186506805243",
+          "volume0": "10000",
+          "volume1": "4900",
+          "swap_count": "1"
+        }
+      ]
+    },
+    "public.hourly_price_data": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "token0": "256",
+          "token1": "512",
+          "hour": "2026-12-08 07:00:00+00",
+          "k_volume": "49000000",
+          "total": "24010000",
+          "dust_threshold0": "0",
+          "dust_threshold1": "0",
+          "min_price": "0.49000000000000000000",
+          "max_price": "0.49000000000000000000",
+          "open_price": "0.49000000000000000000",
+          "open_event_id": "-9141024186506805243",
+          "close_price": "0.49000000000000000000",
+          "close_event_id": "-9141024186506805243",
+          "volume0": "10000",
+          "volume1": "4900",
+          "swap_count": "1"
+        }
+      ]
+    },
+    "public.hourly_revenue_by_token": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "256",
+          "revenue": "5"
+        },
+        {
+          "pool_key_id": "1",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "512",
+          "revenue": "-2"
+        },
+        {
+          "pool_key_id": "5",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "2009894490435840142178314390393166646092438090257831307886760648929397478285",
+          "revenue": "462016963690626633"
+        },
+        {
+          "pool_key_id": "5",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "revenue": "1123943524725515579231"
+        }
+      ]
+    },
+    "public.hourly_tvl_delta_by_token": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "256",
+          "delta": "59945"
+        },
+        {
+          "pool_key_id": "1",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "512",
+          "delta": "20072"
+        },
+        {
+          "pool_key_id": "5",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "2009894490435840142178314390393166646092438090257831307886760648929397478285",
+          "delta": "-2310084818453133163"
+        },
+        {
+          "pool_key_id": "5",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "delta": "999994380282376372422103798"
+        }
+      ]
+    },
+    "public.hourly_volume_by_token": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "256",
+          "volume": "10000",
+          "fees": "41",
+          "ve33_fees": "0"
+        },
+        {
+          "pool_key_id": "1",
+          "hour": "2026-12-08 07:00:00+00",
+          "token": "512",
+          "volume": "0",
+          "fees": "20",
+          "ve33_fees": "0"
+        }
+      ]
+    },
+    "public.indexer_cursor": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "order_key": "19173104",
+          "unique_key": "3021536140621968",
+          "last_updated": "now",
+          "finalized_order_key": "19173104",
+          "finalized_unique_key": "3021536140621968",
+          "fork_counter": "0",
+          "head_block_number": "19173104",
+          "head_block_hash": "3021536140621968",
+          "head_block_time": "2026-12-08 07:55:05+00",
+          "head_base_fee_per_gas": "4608"
+        }
+      ]
+    },
+    "public.limit_order_closed": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "8",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706825",
+          "event_id": "-9141024182211969015",
+          "pool_key_id": "3",
+          "locker": "43969",
+          "salt": "34",
+          "token0": "256",
+          "token1": "512",
+          "tick": "128",
+          "amount0": "1000",
+          "amount1": "9000"
+        }
+      ]
+    },
+    "public.limit_order_placed": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "7",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706825",
+          "event_id": "-9141024182211969016",
+          "pool_key_id": "3",
+          "locker": "43969",
+          "salt": "34",
+          "token0": "256",
+          "token1": "512",
+          "tick": "128",
+          "liquidity": "500000",
+          "amount": "10000"
+        }
+      ]
+    },
+    "public.limit_order_pool_states": {
+      "added": [
+        {
+          "pool_key_id": "3",
+          "last_event_id": "-9141024182211969015"
+        }
+      ]
+    },
+    "public.nonfungible_token_owners": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "nft_address": "482467038488817480931545770869532949388624936106835683497739933366304706817",
+          "token_id": "1",
+          "last_transfer_event_id": "-9141024186506805246",
+          "current_owner": "43969",
+          "previous_owner": "0"
+        }
+      ]
+    },
+    "public.nonfungible_token_transfers": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "1",
+          "transaction_hash": "2576351233",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706817",
+          "event_id": "-9141024186506805246",
+          "token_id": "1",
+          "from_address": "0",
+          "to_address": "43969"
+        }
+      ]
+    },
+    "public.oracle_pool_states": {
+      "added": [
+        {
+          "pool_key_id": "4",
+          "last_snapshot_block_timestamp": "1796716505"
+        }
+      ]
+    },
+    "public.oracle_snapshots": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "6",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706824",
+          "event_id": "-9141024182211969017",
+          "token0": "256",
+          "token1": "512",
+          "snapshot_block_timestamp": "1796716505",
+          "snapshot_tick_cumulative": "-12345",
+          "snapshot_seconds_per_liquidity_cumulative": null
+        }
+      ]
+    },
+    "public.order_current_sale_rate": {
+      "added": [
+        {
+          "pool_key_id": "2",
+          "locker": "43969",
+          "salt": "17",
+          "start_time": "2026-12-08 07:54:35+00",
+          "end_time": "2026-12-08 08:54:35+00",
+          "sale_rate0": "123456",
+          "sale_rate1": "0",
+          "total_proceeds_withdrawn0": "0",
+          "total_proceeds_withdrawn1": "777",
+          "is_selling_token1": "false",
+          "amount0_sold_last": "0",
+          "amount1_sold_last": "0",
+          "amount_sold_last_block_time": "2026-12-08 07:55:05+00"
+        }
+      ]
+    },
+    "public.overview_token_rollups": {
+      "added": [
+        {
+          "metric": "tvl",
+          "daily": "false",
+          "bucket": "2026-12-08 07:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "2009894490435840142178314390393166646092438090257831307886760648929397478285",
+          "amount": "-2310084818453133163",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "false",
+          "bucket": "2026-12-08 07:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "amount": "999994380282376372422103798",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "false",
+          "bucket": "2026-12-08 07:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "256",
+          "amount": "59945",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "false",
+          "bucket": "2026-12-08 07:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "512",
+          "amount": "20072",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "true",
+          "bucket": "2026-12-08 00:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "2009894490435840142178314390393166646092438090257831307886760648929397478285",
+          "amount": "-2310084818453133163",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "true",
+          "bucket": "2026-12-08 00:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "amount": "999994380282376372422103798",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "true",
+          "bucket": "2026-12-08 00:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "256",
+          "amount": "59945",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "true",
+          "bucket": "2026-12-08 00:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "512",
+          "amount": "20072",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "volume",
+          "daily": "false",
+          "bucket": "2026-12-08 07:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "256",
+          "amount": "10000",
+          "fees": "41",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "volume",
+          "daily": "false",
+          "bucket": "2026-12-08 07:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "512",
+          "amount": "0",
+          "fees": "20",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "volume",
+          "daily": "true",
+          "bucket": "2026-12-08 00:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "256",
+          "amount": "10000",
+          "fees": "41",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "volume",
+          "daily": "true",
+          "bucket": "2026-12-08 00:00:00+00",
+          "chain_id": "23448594291968334",
+          "token": "512",
+          "amount": "0",
+          "fees": "20",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        }
+      ]
+    },
+    "public.per_pool_per_tick_liquidity": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "tick": "-600",
+          "net_liquidity_delta_diff": "1000000",
+          "total_liquidity_on_tick": "1000000"
+        },
+        {
+          "pool_key_id": "1",
+          "tick": "600",
+          "net_liquidity_delta_diff": "-1000000",
+          "total_liquidity_on_tick": "1000000"
+        },
+        {
+          "pool_key_id": "5",
+          "tick": "-88700000",
+          "net_liquidity_delta_diff": "9466484458578711982656241",
+          "total_liquidity_on_tick": "9466484458578711982656241"
+        },
+        {
+          "pool_key_id": "5",
+          "tick": "9320000",
+          "net_liquidity_delta_diff": "-9466484458578711982656241",
+          "total_liquidity_on_tick": "9466484458578711982656241"
+        }
+      ]
+    },
+    "public.pool_balance_change": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "3",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805244",
+          "pool_key_id": "1",
+          "delta0": "50000",
+          "delta1": "25000",
+          "block_time": "2026-12-08 07:54:35+00"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "4",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805243",
+          "pool_key_id": "1",
+          "delta0": "10000",
+          "delta1": "-4900",
+          "block_time": "2026-12-08 07:54:35+00"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "5",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805242",
+          "pool_key_id": "1",
+          "delta0": "-100",
+          "delta1": "-50",
+          "block_time": "2026-12-08 07:54:35+00"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "7",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805240",
+          "pool_key_id": "1",
+          "delta0": "5",
+          "delta1": "2",
+          "block_time": "2026-12-08 07:54:35+00"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "9",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805238",
+          "pool_key_id": "1",
+          "delta0": "40",
+          "delta1": "20",
+          "block_time": "2026-12-08 07:54:35+00"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "50",
+          "event_index": "13",
+          "transaction_hash": "2140664516410443198616216245617887242190697424936242019791317532404292285116",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186503659506",
+          "pool_key_id": "5",
+          "delta0": "0",
+          "delta1": "0",
+          "block_time": "2026-12-08 07:54:35+00"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "50",
+          "event_index": "14",
+          "transaction_hash": "2140664516410443198616216245617887242190697424936242019791317532404292285116",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186503659505",
+          "pool_key_id": "5",
+          "delta0": "0",
+          "delta1": "999999999999999999999999949",
+          "block_time": "2026-12-08 07:54:35+00"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "50",
+          "event_index": "0",
+          "transaction_hash": "3330560178497798642960733907421619386424383024591426623422085010489678622037",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024182208692223",
+          "pool_key_id": "5",
+          "delta0": "-2310084818453133163",
+          "delta1": "-5619717623627577896151",
+          "block_time": "2026-12-08 07:55:05+00"
+        }
+      ]
+    },
+    "public.pool_initializations": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "10",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805237",
+          "pool_key_id": "2",
+          "tick": "0",
+          "sqrt_ratio": "340282366920938463463374607431768211456"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "11",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805236",
+          "pool_key_id": "3",
+          "tick": "0",
+          "sqrt_ratio": "340282366920938463463374607431768211456"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "12",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805235",
+          "pool_key_id": "4",
+          "tick": "0",
+          "sqrt_ratio": "340282366920938463463374607431768211456"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "2",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805245",
+          "pool_key_id": "1",
+          "tick": "120",
+          "sqrt_ratio": "340282366920938463463374607431768211456"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "50",
+          "event_index": "11",
+          "transaction_hash": "2140664516410443198616216245617887242190697424936242019791317532404292285116",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186503659508",
+          "pool_key_id": "5",
+          "tick": "9320000",
+          "sqrt_ratio": "35946012314272377735157424939805765943382"
+        }
+      ]
+    },
+    "public.pool_keys": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "pool_id": "40288868518431474376545454731729997145913079974064195642649293317518445311384",
+          "token0": "256",
+          "token1": "512",
+          "fee": "1000",
+          "fee_denominator": "340282366920938463463374607431768211456",
+          "tick_spacing": "60",
+          "pool_extension": "0",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null
+        },
+        {
+          "pool_key_id": "2",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "pool_id": "27348376059847068178667256022542312313849129875044850975957640254037595776070",
+          "token0": "256",
+          "token1": "512",
+          "fee": "1000",
+          "fee_denominator": "340282366920938463463374607431768211456",
+          "tick_spacing": "354892",
+          "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706821",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null
+        },
+        {
+          "pool_key_id": "3",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "pool_id": "9176709545169354321488515361948034073717596667474452288561247741889701810501",
+          "token0": "256",
+          "token1": "512",
+          "fee": "0",
+          "fee_denominator": "340282366920938463463374607431768211456",
+          "tick_spacing": "128",
+          "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706825",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null
+        },
+        {
+          "pool_key_id": "4",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "pool_id": "12509719366086638210625008346059179590294514813943008451195187612840205652745",
+          "token0": "256",
+          "token1": "512",
+          "fee": "0",
+          "fee_denominator": "340282366920938463463374607431768211456",
+          "tick_spacing": "354892",
+          "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706824",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null
+        },
+        {
+          "pool_key_id": "5",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "pool_id": "5468398514188175000303553514193384018937654346021912470159438895350729274799",
+          "token0": "2009894490435840142178314390393166646092438090257831307886760648929397478285",
+          "token1": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "fee": "3402823669209384634633746074317682114",
+          "fee_denominator": "340282366920938463463374607431768211456",
+          "tick_spacing": "20000",
+          "pool_extension": "1622353623877707840568171726480705871744042820312884966355222165076253797901",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null
+        }
+      ]
+    },
+    "public.pool_last_event_id": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "last_event_id": "-9141024186506805243"
+        },
+        {
+          "pool_key_id": "2",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "last_event_id": "-9141024182211969019"
+        },
+        {
+          "pool_key_id": "3",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "last_event_id": "-9141024182211969015"
+        },
+        {
+          "pool_key_id": "4",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "last_event_id": "-9141024186506805235"
+        },
+        {
+          "pool_key_id": "5",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "last_event_id": "-9141024186503659501"
+        }
+      ]
+    },
+    "public.pool_states": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "sqrt_ratio": "340282366920938463463374607431768211456",
+          "tick": "118",
+          "liquidity": "1000000",
+          "last_event_id": "-9141024186506805243",
+          "last_position_update_event_id": "-9141024186506805244"
+        },
+        {
+          "pool_key_id": "2",
+          "sqrt_ratio": "340282366920938463463374607431768211456",
+          "tick": "0",
+          "liquidity": "0",
+          "last_event_id": "-9141024186506805237",
+          "last_position_update_event_id": null
+        },
+        {
+          "pool_key_id": "3",
+          "sqrt_ratio": "340282366920938463463374607431768211456",
+          "tick": "0",
+          "liquidity": "0",
+          "last_event_id": "-9141024186506805236",
+          "last_position_update_event_id": null
+        },
+        {
+          "pool_key_id": "4",
+          "sqrt_ratio": "340282366920938463463374607431768211456",
+          "tick": "0",
+          "liquidity": "0",
+          "last_event_id": "-9141024186506805235",
+          "last_position_update_event_id": null
+        },
+        {
+          "pool_key_id": "5",
+          "sqrt_ratio": "35946012314272377735157424939805765943382",
+          "tick": "9320000",
+          "liquidity": "0",
+          "last_event_id": "-9141024186503659505",
+          "last_position_update_event_id": "-9141024186503659505"
+        }
+      ]
+    },
+    "public.pool_tvl": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "balance0": "59945",
+          "balance1": "20072"
+        },
+        {
+          "pool_key_id": "5",
+          "balance0": "-2310084818453133163",
+          "balance1": "999994380282376372422103798"
+        }
+      ]
+    },
+    "public.position_current_liquidity": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "1",
+          "lower_bound": "-600",
+          "upper_bound": "600",
+          "liquidity": "1000000"
+        },
+        {
+          "pool_key_id": "5",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "0",
+          "lower_bound": "-88720000",
+          "upper_bound": "88720000",
+          "liquidity": "0"
+        },
+        {
+          "pool_key_id": "5",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "2291954",
+          "lower_bound": "-88700000",
+          "upper_bound": "9320000",
+          "liquidity": "9466484458578711982656241"
+        }
+      ]
+    },
+    "public.position_fees_collected": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "5",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805242",
+          "pool_key_id": "1",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "1",
+          "lower_bound": "-600",
+          "upper_bound": "600",
+          "delta0": "-100",
+          "delta1": "-50"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "50",
+          "event_index": "0",
+          "transaction_hash": "3330560178497798642960733907421619386424383024591426623422085010489678622037",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024182208692223",
+          "pool_key_id": "5",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "2291954",
+          "lower_bound": "-88700000",
+          "upper_bound": "9320000",
+          "delta0": "-2310084818453133163",
+          "delta1": "-5619717623627577896151"
+        }
+      ]
+    },
+    "public.position_fees_withheld": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "block_time": "2026-12-08 07:54:35+00",
+          "transaction_index": "2",
+          "event_index": "6",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805241",
+          "pool_key_id": "1",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "1",
+          "lower_bound": "-600",
+          "upper_bound": "600",
+          "amount0": "10",
+          "amount1": "0"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "block_time": "2026-12-08 07:55:05+00",
+          "transaction_index": "50",
+          "event_index": "1",
+          "transaction_hash": "3330560178497798642960733907421619386424383024591426623422085010489678622037",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024182208692222",
+          "pool_key_id": "5",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "2291954",
+          "lower_bound": "-88700000",
+          "upper_bound": "9320000",
+          "amount0": "462016963690626633",
+          "amount1": "0"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "block_time": "2026-12-08 07:55:05+00",
+          "transaction_index": "50",
+          "event_index": "2",
+          "transaction_hash": "3330560178497798642960733907421619386424383024591426623422085010489678622037",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024182208692221",
+          "pool_key_id": "5",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "2291954",
+          "lower_bound": "-88700000",
+          "upper_bound": "9320000",
+          "amount0": "0",
+          "amount1": "1123943524725515579231"
+        }
+      ]
+    },
+    "public.position_updates": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "3",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805244",
+          "pool_key_id": "1",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "1",
+          "lower_bound": "-600",
+          "upper_bound": "600",
+          "liquidity_delta": "1000000",
+          "delta0": "50000",
+          "delta1": "25000"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "50",
+          "event_index": "13",
+          "transaction_hash": "2140664516410443198616216245617887242190697424936242019791317532404292285116",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186503659506",
+          "pool_key_id": "5",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "0",
+          "lower_bound": "-88720000",
+          "upper_bound": "88720000",
+          "liquidity_delta": "0",
+          "delta0": "0",
+          "delta1": "0"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "50",
+          "event_index": "14",
+          "transaction_hash": "2140664516410443198616216245617887242190697424936242019791317532404292285116",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186503659505",
+          "pool_key_id": "5",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "2291954",
+          "lower_bound": "-88700000",
+          "upper_bound": "9320000",
+          "liquidity_delta": "9466484458578711982656241",
+          "delta0": "0",
+          "delta1": "999999999999999999999999949"
+        }
+      ]
+    },
+    "public.protocol_fees_paid": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "7",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805240",
+          "pool_key_id": "1",
+          "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "salt": "1",
+          "lower_bound": "-600",
+          "upper_bound": "600",
+          "delta0": "5",
+          "delta1": "2",
+          "block_time": "2026-12-08 07:54:35+00"
+        }
+      ]
+    },
+    "public.protocol_fees_withdrawn": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "8",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805239",
+          "recipient": "43970",
+          "token": "256",
+          "amount": "5"
+        }
+      ]
+    },
+    "public.spline_liquidity_updated": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "9",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706826",
+          "event_id": "-9141024182211969014",
+          "pool_key_id": "1",
+          "sender": "43969",
+          "liquidity_factor": "10000",
+          "shares": "5000",
+          "amount0": "2000",
+          "amount1": "1000",
+          "protocol_fees0": "20",
+          "protocol_fees1": "10"
+        }
+      ]
+    },
+    "public.spline_pools": {
+      "added": [
+        {
+          "pool_key_id": "1"
+        }
+      ]
+    },
+    "public.staker_staked": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "10",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706822",
+          "event_id": "-9141024182211969013",
+          "from_address": "43969",
+          "amount": "1000000",
+          "delegate": "43970"
+        }
+      ]
+    },
+    "public.staker_withdrawn": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "11",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706822",
+          "event_id": "-9141024182211969012",
+          "from_address": "43969",
+          "amount": "250000",
+          "recipient": "43969",
+          "delegate": "43970"
+        }
+      ]
+    },
+    "public.starknet_extension_call_points": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "0",
+          "event_index": "0",
+          "transaction_hash": "2140664516410443198616216245617887242190697424936242019791317532404292285116",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506936319",
+          "pool_extension": "1622353623877707840568171726480705871744042820312884966355222165076253797901",
+          "call_points": "49"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "0",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805247",
+          "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706821",
+          "call_points": "97"
+        }
+      ]
+    },
+    "public.starknet_launchy_coverage": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "from_block": "15224896",
+          "anchor_block": "19173102",
+          "through_block": "19173104",
+          "through_hash": "3021536140621968"
+        }
+      ]
+    },
+    "public.starknet_launchy_events": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "50",
+          "event_index": "18",
+          "transaction_hash": "2140664516410443198616216245617887242190697424936242019791317532404292285116",
+          "emitter": "1196631929633546982728125042256680110023278915636634949288772645808689376057",
+          "event_id": "-9141024186503659501",
+          "factory": "1196631929633546982728125042256680110023278915636634949288772645808689376057",
+          "factory_class": "2910741489503596688442515939824365156317316883517843763207864792849086968412",
+          "kind": "launched",
+          "token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "token_class": "325773534170597983415130721117693370872284025904893605091368808492596556587",
+          "fields": "{\"fee\": \"3402823669209384634633746074317682114\", \"core\": \"158098919692956613592021320609952044916245725306097615271255138786123\", \"guard\": \"1622353623877707840568171726480705871744042820312884966355222165076253797901\", \"quote\": \"2009894490435840142178314390393166646092438090257831307886760648929397478285\", \"locker\": \"1301608360075471435988652873011016112527098238822505666695223302941012672615\", \"token0\": \"2009894490435840142178314390393166646092438090257831307886760648929397478285\", \"token1\": \"2446399522364763895987483324305157189445445848914262172437989676685618685859\", \"pool_id\": \"5468398514188175000303553514193384018937654346021912470159438895350729274799\", \"spacing\": \"20000\", \"duration\": \"900\", \"position\": \"2291954\", \"lp_amount\": \"1000000000000000000000000000\", \"init_index\": \"11\", \"guard_class\": \"2317212898240294534380150515915743114954106766373916304659336162557235700712\", \"route_model\": \"1\", \"quote_amount\": \"0\", \"deposit_index\": \"14\", \"creator_buy_bps\": \"0\"}"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "50",
+          "event_index": "4",
+          "transaction_hash": "2140664516410443198616216245617887242190697424936242019791317532404292285116",
+          "emitter": "1196631929633546982728125042256680110023278915636634949288772645808689376057",
+          "event_id": "-9141024186503659515",
+          "factory": "1196631929633546982728125042256680110023278915636634949288772645808689376057",
+          "factory_class": "2910741489503596688442515939824365156317316883517843763207864792849086968412",
+          "kind": "created",
+          "token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "token_class": "325773534170597983415130721117693370872284025904893605091368808492596556587",
+          "fields": "{\"owner\": \"925297958372401170708958867626692914597685905656827560313376841550583042060\", \"name_word\": \"1952805748\", \"symbol_word\": \"7631732\", \"deployed_class\": \"325773534170597983415130721117693370872284025904893605091368808492596556587\", \"initial_supply\": \"1000000000000000000000000000\"}"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "50",
+          "event_index": "6",
+          "transaction_hash": "3330560178497798642960733907421619386424383024591426623422085010489678622037",
+          "emitter": "1196631929633546982728125042256680110023278915636634949288772645808689376057",
+          "event_id": "-9141024182208692217",
+          "factory": "1196631929633546982728125042256680110023278915636634949288772645808689376057",
+          "factory_class": "2910741489503596688442515939824365156317316883517843763207864792849086968412",
+          "kind": "claim",
+          "token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "token_class": "325773534170597983415130721117693370872284025904893605091368808492596556587",
+          "fields": "{\"gross0\": \"1848067854762506530\", \"gross1\": \"4495774098902062316920\", \"token0\": \"2009894490435840142178314390393166646092438090257831307886760648929397478285\", \"token1\": \"2446399522364763895987483324305157189445445848914262172437989676685618685859\", \"creator\": \"925297958372401170708958867626692914597685905656827560313376841550583042060\", \"treasury\": \"2147392173175404852312790301233973906913096659215765340975311583320302674926\", \"platform0\": \"693025445535939948\", \"platform1\": \"1685915287088273368845\", \"holder_quote_funded\": \"451070583840823545\"}"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "50",
+          "event_index": "8",
+          "transaction_hash": "3330560178497798642960733907421619386424383024591426623422085010489678622037",
+          "emitter": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "event_id": "-9141024182208692215",
+          "factory": "1196631929633546982728125042256680110023278915636634949288772645808689376057",
+          "factory_class": "2910741489503596688442515939824365156317316883517843763207864792849086968412",
+          "kind": "payout",
+          "token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "token_class": "325773534170597983415130721117693370872284025904893605091368808492596556587",
+          "fields": "{\"amount\": \"287363554318948461\", \"holder\": \"925297958372401170708958867626692914597685905656827560313376841550583042060\"}"
+        }
+      ]
+    },
+    "public.starknet_launchy_pool_states": {
+      "added": [
+        {
+          "pool_key_id": "5",
+          "chain_id": "23448594291968334",
+          "token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "last_event_id": "-9141024186503659501",
+          "quote": "2009894490435840142178314390393166646092438090257831307886760648929397478285",
+          "initial_supply": "1000000000000000000000000000",
+          "launch_start": "1796716475",
+          "protection_expiry": "1796717375",
+          "factory": "1196631929633546982728125042256680110023278915636634949288772645808689376057",
+          "factory_class": "2910741489503596688442515939824365156317316883517843763207864792849086968412",
+          "token_class": "325773534170597983415130721117693370872284025904893605091368808492596556587",
+          "guard_class": "2317212898240294534380150515915743114954106766373916304659336162557235700712",
+          "positions": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "position_id": "2291954",
+          "routable": "true"
+        }
+      ]
+    },
+    "public.swaps": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173103",
+          "transaction_index": "2",
+          "event_index": "4",
+          "transaction_hash": "2576351233",
+          "emitter": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "event_id": "-9141024186506805243",
+          "pool_key_id": "1",
+          "locker": "43969",
+          "delta0": "10000",
+          "delta1": "-4900",
+          "sqrt_ratio_after": "340282366920938463463374607431768211456",
+          "tick_after": "118",
+          "liquidity_after": "1000000",
+          "block_time": "2026-12-08 07:54:35+00"
+        }
+      ]
+    },
+    "public.token_registrations": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "0",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706818",
+          "event_id": "-9141024182211969023",
+          "address": "769",
+          "name": "1557555124475983261285",
+          "symbol": "5524273",
+          "decimals": "18",
+          "total_supply": "1000000"
+        },
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "1",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706819",
+          "event_id": "-9141024182211969022",
+          "address": "770",
+          "name": "1557555124475983591279",
+          "symbol": "5524274",
+          "decimals": "6",
+          "total_supply": "500000"
+        }
+      ]
+    },
+    "public.token_registrations_v3": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "2",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706820",
+          "event_id": "-9141024182211969021",
+          "address": "771",
+          "name": "Token Three Long Name From V3 Registry",
+          "symbol": "TK3",
+          "decimals": "18",
+          "total_supply": "2000000"
+        }
+      ]
+    },
+    "public.twamm_order_updates": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "3",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706821",
+          "event_id": "-9141024182211969020",
+          "pool_key_id": "2",
+          "locker": "43969",
+          "salt": "17",
+          "sale_rate_delta0": "123456",
+          "sale_rate_delta1": "0",
+          "start_time": "2026-12-08 07:54:35+00",
+          "end_time": "2026-12-08 08:54:35+00",
+          "is_selling_token1": "false",
+          "block_time": "2026-12-08 07:55:05+00"
+        }
+      ]
+    },
+    "public.twamm_pool_states": {
+      "added": [
+        {
+          "pool_key_id": "2",
+          "token0_sale_rate": "123456",
+          "token1_sale_rate": "0",
+          "last_virtual_execution_time": "2026-12-08 07:55:05+00",
+          "last_virtual_order_execution_event_id": "-9141024182211969019",
+          "last_order_update_event_id": null,
+          "last_event_id": "-9141024182211969019"
+        }
+      ]
+    },
+    "public.twamm_proceeds_withdrawals": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "5",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706821",
+          "event_id": "-9141024182211969018",
+          "pool_key_id": "2",
+          "locker": "43969",
+          "salt": "17",
+          "start_time": "2026-12-08 07:54:35+00",
+          "end_time": "2026-12-08 08:54:35+00",
+          "amount0": "0",
+          "amount1": "777",
+          "is_selling_token1": "false"
+        }
+      ]
+    },
+    "public.twamm_sale_rate_deltas": {
+      "added": [
+        {
+          "pool_key_id": "2",
+          "time": "2026-12-08 07:54:35+00",
+          "net_sale_rate_delta0": "123456",
+          "net_sale_rate_delta1": "0"
+        },
+        {
+          "pool_key_id": "2",
+          "time": "2026-12-08 08:54:35+00",
+          "net_sale_rate_delta0": "-123456",
+          "net_sale_rate_delta1": "0"
+        }
+      ]
+    },
+    "public.twamm_virtual_order_executions": {
+      "added": [
+        {
+          "chain_id": "23448594291968334",
+          "block_number": "19173104",
+          "transaction_index": "0",
+          "event_index": "4",
+          "transaction_hash": "2576351234",
+          "emitter": "482467038488817480931545770869532949388624936106835683497739933366304706821",
+          "event_id": "-9141024182211969019",
+          "pool_key_id": "2",
+          "token0_sale_rate": "123456",
+          "token1_sale_rate": "0"
+        }
+      ]
+    },
+    "public.all_pool_states_view": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "token0": "256",
+          "token1": "512",
+          "fee": "1000",
+          "tick_spacing": "60",
+          "pool_extension": "0",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null,
+          "sqrt_ratio": "340282366920938463463374607431768211456",
+          "liquidity": "1000000",
+          "tick": "118",
+          "last_event_id": "-9141024186506805243",
+          "ticks": "[{\"d\": \"1000000\", \"t\": -600}, {\"d\": \"-1000000\", \"t\": 600}]",
+          "pool_tvl_usd": null,
+          "twamm_last_virtual_execution_time": null,
+          "twamm_token0_sale_rate": null,
+          "twamm_token1_sale_rate": null,
+          "twamm_orders": null,
+          "boosted_fees_last_donated_time": null,
+          "boosted_fees_donate_rate0": null,
+          "boosted_fees_donate_rate1": null,
+          "boosted_fees_donations": null,
+          "ve33_swap_fee": null,
+          "ve33_pool_total_vote_weight": null,
+          "ve33_last_pool_fees_accounted_time": null,
+          "ve33_last_pool_fees_accounted_amount0": null,
+          "ve33_last_pool_fees_accounted_amount1": null,
+          "ve33_total_pool_fees_accounted0": null,
+          "ve33_total_pool_fees_accounted1": null,
+          "ve33_last_pool_emissions_accrued_time": null,
+          "ve33_last_pool_emissions_accrued_amount": null,
+          "ve33_total_pool_emissions_accrued": null,
+          "oracle_last_snapshot_block_timestamp": null,
+          "is_mev_capture_pool": "false",
+          "is_spline_pool": "true",
+          "is_limit_order_pool": "false",
+          "is_ve33_pool": "false",
+          "zero_seed_launch_token_is_token1": null,
+          "zero_seed_launch_tick_lower": null,
+          "zero_seed_launch_tick_upper": null,
+          "zero_seed_launch_liquidity": null,
+          "zero_seed_launch_trading_start": null,
+          "zero_seed_launch_decay_rate_x32": null,
+          "zero_seed_launch_initial_fee": null,
+          "zero_seed_launch_final_fee": null,
+          "is_zero_seed_launch_pool": "false",
+          "is_starknet_launchy_pool": "false",
+          "starknet_launchy_token": null,
+          "starknet_launchy_quote": null,
+          "starknet_launchy_initial_supply": null,
+          "starknet_launchy_launch_start": null,
+          "starknet_launchy_protection_expiry": null,
+          "starknet_launchy_factory": null,
+          "starknet_launchy_factory_class": null,
+          "starknet_launchy_token_class": null,
+          "starknet_launchy_guard_class": null,
+          "starknet_launchy_positions": null,
+          "starknet_launchy_position_id": null,
+          "starknet_launchy_routable": "false"
+        },
+        {
+          "pool_key_id": "2",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "token0": "256",
+          "token1": "512",
+          "fee": "1000",
+          "tick_spacing": "354892",
+          "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706821",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null,
+          "sqrt_ratio": "340282366920938463463374607431768211456",
+          "liquidity": "0",
+          "tick": "0",
+          "last_event_id": "-9141024182211969019",
+          "ticks": null,
+          "pool_tvl_usd": null,
+          "twamm_last_virtual_execution_time": "1796716505",
+          "twamm_token0_sale_rate": "123456",
+          "twamm_token1_sale_rate": "0",
+          "twamm_orders": "[{\"t\": 1796720075, \"s0\": \"-123456\", \"s1\": \"0\"}]",
+          "boosted_fees_last_donated_time": null,
+          "boosted_fees_donate_rate0": null,
+          "boosted_fees_donate_rate1": null,
+          "boosted_fees_donations": null,
+          "ve33_swap_fee": null,
+          "ve33_pool_total_vote_weight": null,
+          "ve33_last_pool_fees_accounted_time": null,
+          "ve33_last_pool_fees_accounted_amount0": null,
+          "ve33_last_pool_fees_accounted_amount1": null,
+          "ve33_total_pool_fees_accounted0": null,
+          "ve33_total_pool_fees_accounted1": null,
+          "ve33_last_pool_emissions_accrued_time": null,
+          "ve33_last_pool_emissions_accrued_amount": null,
+          "ve33_total_pool_emissions_accrued": null,
+          "oracle_last_snapshot_block_timestamp": null,
+          "is_mev_capture_pool": "false",
+          "is_spline_pool": "false",
+          "is_limit_order_pool": "false",
+          "is_ve33_pool": "false",
+          "zero_seed_launch_token_is_token1": null,
+          "zero_seed_launch_tick_lower": null,
+          "zero_seed_launch_tick_upper": null,
+          "zero_seed_launch_liquidity": null,
+          "zero_seed_launch_trading_start": null,
+          "zero_seed_launch_decay_rate_x32": null,
+          "zero_seed_launch_initial_fee": null,
+          "zero_seed_launch_final_fee": null,
+          "is_zero_seed_launch_pool": "false",
+          "is_starknet_launchy_pool": "false",
+          "starknet_launchy_token": null,
+          "starknet_launchy_quote": null,
+          "starknet_launchy_initial_supply": null,
+          "starknet_launchy_launch_start": null,
+          "starknet_launchy_protection_expiry": null,
+          "starknet_launchy_factory": null,
+          "starknet_launchy_factory_class": null,
+          "starknet_launchy_token_class": null,
+          "starknet_launchy_guard_class": null,
+          "starknet_launchy_positions": null,
+          "starknet_launchy_position_id": null,
+          "starknet_launchy_routable": "false"
+        },
+        {
+          "pool_key_id": "3",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "token0": "256",
+          "token1": "512",
+          "fee": "0",
+          "tick_spacing": "128",
+          "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706825",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null,
+          "sqrt_ratio": "340282366920938463463374607431768211456",
+          "liquidity": "0",
+          "tick": "0",
+          "last_event_id": "-9141024182211969015",
+          "ticks": null,
+          "pool_tvl_usd": null,
+          "twamm_last_virtual_execution_time": null,
+          "twamm_token0_sale_rate": null,
+          "twamm_token1_sale_rate": null,
+          "twamm_orders": null,
+          "boosted_fees_last_donated_time": null,
+          "boosted_fees_donate_rate0": null,
+          "boosted_fees_donate_rate1": null,
+          "boosted_fees_donations": null,
+          "ve33_swap_fee": null,
+          "ve33_pool_total_vote_weight": null,
+          "ve33_last_pool_fees_accounted_time": null,
+          "ve33_last_pool_fees_accounted_amount0": null,
+          "ve33_last_pool_fees_accounted_amount1": null,
+          "ve33_total_pool_fees_accounted0": null,
+          "ve33_total_pool_fees_accounted1": null,
+          "ve33_last_pool_emissions_accrued_time": null,
+          "ve33_last_pool_emissions_accrued_amount": null,
+          "ve33_total_pool_emissions_accrued": null,
+          "oracle_last_snapshot_block_timestamp": null,
+          "is_mev_capture_pool": "false",
+          "is_spline_pool": "false",
+          "is_limit_order_pool": "true",
+          "is_ve33_pool": "false",
+          "zero_seed_launch_token_is_token1": null,
+          "zero_seed_launch_tick_lower": null,
+          "zero_seed_launch_tick_upper": null,
+          "zero_seed_launch_liquidity": null,
+          "zero_seed_launch_trading_start": null,
+          "zero_seed_launch_decay_rate_x32": null,
+          "zero_seed_launch_initial_fee": null,
+          "zero_seed_launch_final_fee": null,
+          "is_zero_seed_launch_pool": "false",
+          "is_starknet_launchy_pool": "false",
+          "starknet_launchy_token": null,
+          "starknet_launchy_quote": null,
+          "starknet_launchy_initial_supply": null,
+          "starknet_launchy_launch_start": null,
+          "starknet_launchy_protection_expiry": null,
+          "starknet_launchy_factory": null,
+          "starknet_launchy_factory_class": null,
+          "starknet_launchy_token_class": null,
+          "starknet_launchy_guard_class": null,
+          "starknet_launchy_positions": null,
+          "starknet_launchy_position_id": null,
+          "starknet_launchy_routable": "false"
+        },
+        {
+          "pool_key_id": "4",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "token0": "256",
+          "token1": "512",
+          "fee": "0",
+          "tick_spacing": "354892",
+          "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706824",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null,
+          "sqrt_ratio": "340282366920938463463374607431768211456",
+          "liquidity": "0",
+          "tick": "0",
+          "last_event_id": "-9141024186506805235",
+          "ticks": null,
+          "pool_tvl_usd": null,
+          "twamm_last_virtual_execution_time": null,
+          "twamm_token0_sale_rate": null,
+          "twamm_token1_sale_rate": null,
+          "twamm_orders": null,
+          "boosted_fees_last_donated_time": null,
+          "boosted_fees_donate_rate0": null,
+          "boosted_fees_donate_rate1": null,
+          "boosted_fees_donations": null,
+          "ve33_swap_fee": null,
+          "ve33_pool_total_vote_weight": null,
+          "ve33_last_pool_fees_accounted_time": null,
+          "ve33_last_pool_fees_accounted_amount0": null,
+          "ve33_last_pool_fees_accounted_amount1": null,
+          "ve33_total_pool_fees_accounted0": null,
+          "ve33_total_pool_fees_accounted1": null,
+          "ve33_last_pool_emissions_accrued_time": null,
+          "ve33_last_pool_emissions_accrued_amount": null,
+          "ve33_total_pool_emissions_accrued": null,
+          "oracle_last_snapshot_block_timestamp": "1796716505",
+          "is_mev_capture_pool": "false",
+          "is_spline_pool": "false",
+          "is_limit_order_pool": "false",
+          "is_ve33_pool": "false",
+          "zero_seed_launch_token_is_token1": null,
+          "zero_seed_launch_tick_lower": null,
+          "zero_seed_launch_tick_upper": null,
+          "zero_seed_launch_liquidity": null,
+          "zero_seed_launch_trading_start": null,
+          "zero_seed_launch_decay_rate_x32": null,
+          "zero_seed_launch_initial_fee": null,
+          "zero_seed_launch_final_fee": null,
+          "is_zero_seed_launch_pool": "false",
+          "is_starknet_launchy_pool": "false",
+          "starknet_launchy_token": null,
+          "starknet_launchy_quote": null,
+          "starknet_launchy_initial_supply": null,
+          "starknet_launchy_launch_start": null,
+          "starknet_launchy_protection_expiry": null,
+          "starknet_launchy_factory": null,
+          "starknet_launchy_factory_class": null,
+          "starknet_launchy_token_class": null,
+          "starknet_launchy_guard_class": null,
+          "starknet_launchy_positions": null,
+          "starknet_launchy_position_id": null,
+          "starknet_launchy_routable": "false"
+        },
+        {
+          "pool_key_id": "5",
+          "chain_id": "23448594291968334",
+          "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+          "token0": "2009894490435840142178314390393166646092438090257831307886760648929397478285",
+          "token1": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "fee": "3402823669209384634633746074317682114",
+          "tick_spacing": "20000",
+          "pool_extension": "1622353623877707840568171726480705871744042820312884966355222165076253797901",
+          "pool_config": null,
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null,
+          "sqrt_ratio": "35946012314272377735157424939805765943382",
+          "liquidity": "0",
+          "tick": "9320000",
+          "last_event_id": "-9141024186503659501",
+          "ticks": "[{\"d\": \"9466484458578711982656241\", \"t\": -88700000}, {\"d\": \"-9466484458578711982656241\", \"t\": 9320000}]",
+          "pool_tvl_usd": null,
+          "twamm_last_virtual_execution_time": null,
+          "twamm_token0_sale_rate": null,
+          "twamm_token1_sale_rate": null,
+          "twamm_orders": null,
+          "boosted_fees_last_donated_time": null,
+          "boosted_fees_donate_rate0": null,
+          "boosted_fees_donate_rate1": null,
+          "boosted_fees_donations": null,
+          "ve33_swap_fee": null,
+          "ve33_pool_total_vote_weight": null,
+          "ve33_last_pool_fees_accounted_time": null,
+          "ve33_last_pool_fees_accounted_amount0": null,
+          "ve33_last_pool_fees_accounted_amount1": null,
+          "ve33_total_pool_fees_accounted0": null,
+          "ve33_total_pool_fees_accounted1": null,
+          "ve33_last_pool_emissions_accrued_time": null,
+          "ve33_last_pool_emissions_accrued_amount": null,
+          "ve33_total_pool_emissions_accrued": null,
+          "oracle_last_snapshot_block_timestamp": null,
+          "is_mev_capture_pool": "false",
+          "is_spline_pool": "false",
+          "is_limit_order_pool": "false",
+          "is_ve33_pool": "false",
+          "zero_seed_launch_token_is_token1": null,
+          "zero_seed_launch_tick_lower": null,
+          "zero_seed_launch_tick_upper": null,
+          "zero_seed_launch_liquidity": null,
+          "zero_seed_launch_trading_start": null,
+          "zero_seed_launch_decay_rate_x32": null,
+          "zero_seed_launch_initial_fee": null,
+          "zero_seed_launch_final_fee": null,
+          "is_zero_seed_launch_pool": "false",
+          "is_starknet_launchy_pool": "true",
+          "starknet_launchy_token": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+          "starknet_launchy_quote": "2009894490435840142178314390393166646092438090257831307886760648929397478285",
+          "starknet_launchy_initial_supply": "1000000000000000000000000000",
+          "starknet_launchy_launch_start": "1796716475",
+          "starknet_launchy_protection_expiry": "1796717375",
+          "starknet_launchy_factory": "1196631929633546982728125042256680110023278915636634949288772645808689376057",
+          "starknet_launchy_factory_class": "2910741489503596688442515939824365156317316883517843763207864792849086968412",
+          "starknet_launchy_token_class": "325773534170597983415130721117693370872284025904893605091368808492596556587",
+          "starknet_launchy_guard_class": "2317212898240294534380150515915743114954106766373916304659336162557235700712",
+          "starknet_launchy_positions": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+          "starknet_launchy_position_id": "2291954",
+          "starknet_launchy_routable": "true"
+        }
+      ]
+    }
+  }
+}

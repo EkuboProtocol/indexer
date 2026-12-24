@@ -1,32 +1,32 @@
+/** Upstream price sources, and the rows price-sync and monitor start from. */
 import type { Sql } from "postgres";
 import {
+  decodeFunctionData,
   encodeAbiParameters,
   encodeFunctionResult,
   type Address,
   type Hex,
 } from "viem";
 import { numberToHex } from "viem";
+import type { AnswerRpc } from "./rpc";
 
-export const PRICE_SYNC_USDC =
-  "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
-export const PRICE_SYNC_WETH =
-  "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" as Address;
-export const PRICE_SYNC_WBTC =
-  "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599" as Address;
+const PRICE_SYNC_USDC = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" as Address;
+const PRICE_SYNC_WETH = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" as Address;
+const PRICE_SYNC_WBTC = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599" as Address;
 export const PRICE_SYNC_EXCLUDED =
   "0x4444444444444444444444444444444444444444" as Address;
-export const PRICE_SYNC_UNICHAIN_ETH =
+const PRICE_SYNC_UNICHAIN_ETH =
   "0x0000000000000000000000000000000000000000" as Address;
-export const PRICE_SYNC_BASE_BRIDGED_WBTC =
+const PRICE_SYNC_BASE_BRIDGED_WBTC =
   "0x5555555555555555555555555555555555555555" as Address;
 
-export const CHAINLINK_FEED_WBTC =
+const CHAINLINK_FEED_WBTC =
   "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c" as Address;
-export const CHAINLINK_FEED_EXCL =
+const CHAINLINK_FEED_EXCL =
   "0x6666666666666666666666666666666666666666" as Address;
 
 // Fixed deterministic CoinGecko updated_at within the last hour
-export const FIXED_CG_UPDATED_AT = Math.floor(Date.now() / 1000) - 120;
+const FIXED_CG_UPDATED_AT = Math.floor(Date.now() / 1000) - 120;
 
 const MULTICALL3_AGGREGATE3_ABI = [
   {
@@ -57,7 +57,7 @@ const MULTICALL3_AGGREGATE3_ABI = [
   },
 ] as const;
 
-export function buildChainlinkMulticallResponse(callData: Hex): Hex {
+function buildChainlinkMulticallResponse(callData: Hex): Hex {
   // We answer decimals() -> 8, latestRoundData() -> $95,000.00 (updated recently).
   const nowSec = BigInt(Math.floor(Date.now() / 1000) - 30);
   const decimalsReturn = encodeAbiParameters([{ type: "uint8" }], [8]);
@@ -71,9 +71,6 @@ export function buildChainlinkMulticallResponse(callData: Hex): Hex {
     ],
     [1n, 95_000n * 10n ** 8n, nowSec, nowSec, 1n],
   );
-  // Inspect how many sub-calls are inside aggregate3 by checking selector presence
-  // Simple, reliable: decode target+callData pairs using viem
-  const { decodeFunctionData } = require("viem") as typeof import("viem");
   const decoded = decodeFunctionData({
     abi: MULTICALL3_AGGREGATE3_ABI,
     data: callData,
@@ -252,3 +249,120 @@ export async function seedMonitorDb(sql: Sql): Promise<void> {
     )
   `;
 }
+
+const feed = (proxyAddress: Address, path: string, baseAsset: string) => ({
+  proxyAddress,
+  heartbeat: 3600,
+  path,
+  docs: {
+    baseAsset,
+    quoteAsset: "USD",
+    deliveryChannelCode: "DF",
+    productType: "Price",
+    productTypeCode: "RefPrice",
+    assetClass: "Crypto",
+  },
+});
+
+function coingeckoToken(address: Address, usd: number) {
+  return [
+    address.toLowerCase(),
+    { usd, last_updated_at: FIXED_CG_UPDATED_AT },
+  ] as const;
+}
+
+/** Quotes for 1,000 USDC: half a WETH, so $2,000 each. */
+function quote(token: string) {
+  if (BigInt(token) === BigInt(PRICE_SYNC_WETH))
+    return { total_calculated: "-500000000000000000", price_impact: 0.001 };
+  if (BigInt(token) === BigInt(PRICE_SYNC_USDC))
+    return { total_calculated: "-1000000000", price_impact: 0 };
+  return { total_calculated: "0", price_impact: 1 };
+}
+
+const ROUTES: [RegExp, (last: string) => unknown][] = [
+  [
+    /\/chainlink-catalog$/,
+    () => [
+      feed(CHAINLINK_FEED_WBTC, "btc-usd", "WBTC"),
+      feed(CHAINLINK_FEED_EXCL, "excl-usd", "EXCL"),
+    ],
+  ],
+  [/\/quoter\//, quote],
+  [
+    /\/coingecko\/simple\/token_price\//,
+    (platform) =>
+      platform === "ethereum"
+        ? Object.fromEntries([
+            coingeckoToken(PRICE_SYNC_USDC, 1),
+            coingeckoToken(PRICE_SYNC_WETH, 2050.25),
+            coingeckoToken(PRICE_SYNC_WBTC, 95100.5),
+            coingeckoToken(PRICE_SYNC_EXCLUDED, 42),
+          ])
+        : {},
+  ],
+  [
+    /\/coingecko\/simple\/price$/,
+    () => ({
+      ethereum: { usd: 2050 },
+      binancecoin: { usd: 600 },
+      xdai: { usd: 1 },
+      "polygon-ecosystem-token": { usd: 0.5 },
+      monad: { usd: 1.2 },
+      hyperliquid: { usd: 20 },
+    }),
+  ],
+  [
+    /\/coingecko\/key$/,
+    () => ({
+      plan: "Analyst",
+      monthly_call_credit: 500_000,
+      current_total_monthly_calls: 50_000,
+      current_remaining_monthly_calls: 450_000,
+    }),
+  ],
+  [
+    /\/sushiswap\/price\/v1\//,
+    (chain) =>
+      chain === "1"
+        ? {
+            "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": 2050,
+            [PRICE_SYNC_USDC.toLowerCase()]: 1.0001,
+            [PRICE_SYNC_WETH.toLowerCase()]: 2049.75,
+          }
+        : {},
+  ],
+];
+
+export function answerPrices(request: Request): unknown {
+  const { pathname } = new URL(request.url);
+  const last = pathname.split("/").at(-1)!;
+  const route = ROUTES.find(([path]) => path.test(pathname));
+  return route ? route[1](last) : new Response(null, { status: 404 });
+}
+
+export const answerChainlink: AnswerRpc = ({ method, params }) => {
+  if (method === "eth_chainId") return { result: "0x1" };
+  const [call] = params as [{ data: Hex }];
+  return { result: buildChainlinkMulticallResponse(call.data) };
+};
+
+export const priceSyncEnv = (url: string): Record<string, string> => ({
+  TOKEN_PRICE_SYNC_INTERVAL_MS: "1500",
+  COINGECKO_TOKEN_PRICE_SYNC_INTERVAL_SECONDS: "60",
+  COINGECKO_NATIVE_PRICE_SYNC_INTERVAL_SECONDS: "60",
+  CHAINLINK_TOKEN_PRICE_SYNC_INTERVAL_SECONDS: "60",
+  CHAINLINK_FEED_CATALOG_REFRESH_INTERVAL_SECONDS: "0",
+  CHAINLINK_TOKEN_PRICE_CONFIG: JSON.stringify({
+    "1": {
+      rpcUrls: [`${url}/chainlink-rpc`],
+      catalogUrl: `${url}/prices/chainlink-catalog`,
+      excludeTokens: [PRICE_SYNC_EXCLUDED],
+    },
+  }),
+  COINGECKO_API_KEY: "test-key",
+  EKUBO_QUOTER_URL: `${url}/prices/quoter`,
+  COINGECKO_BASE_URL: `${url}/prices/coingecko`,
+  SUSHISWAP_API_BASE_URL: `${url}/prices/sushiswap`,
+  MAX_QUOTER_REQUESTS_PER_MINUTE: "6000",
+});

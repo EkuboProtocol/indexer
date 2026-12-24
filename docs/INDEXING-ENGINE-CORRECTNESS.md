@@ -99,7 +99,7 @@ A missing event in a successful answer, or an invisible branch change affecting 
 
 A tag can be ahead of the replica that supplies the latest block. In a reproduction against `ce50bc8`, one replica returned an empty suffix through 105 on branch A. The service switched to B in time to confirm finalized block 104 by number. Records at 102–104 were present only on B. Accepting 104 at this point let recovery jump over those records. Both native workers reached 110 with the three blocks missing in disposable PostgreSQL databases. This was a synthetic test. It supplies no evidence of a corresponding production incident.
 
-The engine reads the finalized block by number and then the cursor. Both must match before the block becomes a recovery landing or is stored. This costs two or three calls every five minutes, and none during a backfill.
+The engine reads the finalized block by number and then the cursor. Both must match before the block becomes a recovery landing or is stored. That includes a finalized block above the cursor: a replica further along can name one while the cursor's own replica still serves an orphaned fork. This costs three calls every five minutes, and none during a backfill.
 
 The [shared stream fixtures](../src/_shared/blockStream.test.ts) exercise fresh and unchanged heads. The [native tests](../blood/pkg_db_stream/src/pkg_db_stream_tests.blood) cover a missing, misnumbered or different cursor, including a finalized block exactly at the cursor. PostgreSQL scenario I in the [parity harness](../parity-harness/run.ts) reproduces a shorter version with an empty tip at 103. Before the fix the database contained only the swap at 104. With the fix both workers store the replacement swaps at 102 and 104.
 

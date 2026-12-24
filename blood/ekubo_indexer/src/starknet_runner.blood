@@ -30,11 +30,7 @@ priv fn sn_refresh_finality(
     adapter: pkg_starknet.StarknetAdapter,
 ) -> Option<pkg_types.IndexerCursor> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let .Some(seen) = adapter.fetch_finalized()? else { return .None }
-    let confirmed: Option<pkg_types.ChainHead> = if seen.number < state.cursor_block {
-        adapter.fetch_block(seen.number)?
-    } else {
-        .None
-    }
+    let confirmed = adapter.fetch_block(seen.number)?
     let cursor_after = adapter.fetch_block(state.cursor_block)?
     pkg_db_stream.accept_finalized(mut state, seen, confirmed, cursor_after)
 }

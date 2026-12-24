@@ -624,11 +624,7 @@ priv fn evm_refresh_finality(
     rpc: pkg_evm_core.StickyRpc,
 ) -> Option<pkg_types.IndexerCursor> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     let .Some(seen) = rpc.eth_get_block_by_number(.Finalized)? else { return .None }
-    let confirmed: Option<pkg_types.ChainHead> = if seen.number < state.cursor_block {
-        rpc.eth_get_block_by_number(.Number(seen.number))?
-    } else {
-        .None
-    }
+    let confirmed = rpc.eth_get_block_by_number(.Number(seen.number))?
     let cursor_after = rpc.eth_get_block_by_number(.Number(state.cursor_block))?
     pkg_db_stream.accept_finalized(mut state, seen, confirmed, cursor_after)
 }
