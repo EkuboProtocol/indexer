@@ -1,0 +1,202 @@
+{
+ "emptied": {
+  "public.blocks": {
+   "added": [
+    {
+     "chain_id": "23448594291968334",
+     "block_number": "19173102",
+     "block_hash": "420947285",
+     "block_time": "2026-12-08 07:54:05+00",
+     "num_events": "1",
+     "fork_counter": "0"
+    }
+   ]
+  },
+  "public.indexer_cursor": {
+   "added": [
+    {
+     "chain_id": "23448594291968334",
+     "order_key": "19173105",
+     "unique_key": "353681305693128751527005937",
+     "last_updated": "now",
+     "finalized_order_key": "19173102",
+     "finalized_unique_key": "420947285",
+     "fork_counter": "1",
+     "head_block_number": "19173105",
+     "head_block_hash": "353681305693128751527005937",
+     "head_block_time": "2026-12-08 07:54:08+00",
+     "head_base_fee_per_gas": "4096"
+    }
+   ]
+  },
+  "public.order_current_sale_rate": {
+   "added": [
+    {
+     "pool_key_id": "2",
+     "locker": "43969",
+     "salt": "17",
+     "start_time": "2026-12-08 07:54:35+00",
+     "end_time": "2026-12-08 08:54:35+00",
+     "sale_rate0": "0",
+     "sale_rate1": "0",
+     "total_proceeds_withdrawn0": "0",
+     "total_proceeds_withdrawn1": "0",
+     "is_selling_token1": "false",
+     "amount0_sold_last": "0",
+     "amount1_sold_last": "0",
+     "amount_sold_last_block_time": "2026-12-08 07:54:35+00"
+    }
+   ]
+  },
+  "public.pool_keys": {
+   "added": [
+    {
+     "pool_key_id": "1",
+     "chain_id": "23448594291968334",
+     "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+     "pool_id": "40288868518431474376545454731729997145913079974064195642649293317518445311384",
+     "token0": "256",
+     "token1": "512",
+     "fee": "1000",
+     "fee_denominator": "340282366920938463463374607431768211456",
+     "tick_spacing": "60",
+     "pool_extension": "0",
+     "pool_config": null,
+     "pool_config_type": "concentrated",
+     "stableswap_center_tick": null,
+     "stableswap_amplification": null
+    },
+    {
+     "pool_key_id": "2",
+     "chain_id": "23448594291968334",
+     "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+     "pool_id": "27348376059847068178667256022542312313849129875044850975957640254037595776070",
+     "token0": "256",
+     "token1": "512",
+     "fee": "1000",
+     "fee_denominator": "340282366920938463463374607431768211456",
+     "tick_spacing": "354892",
+     "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706821",
+     "pool_config": null,
+     "pool_config_type": "concentrated",
+     "stableswap_center_tick": null,
+     "stableswap_amplification": null
+    },
+    {
+     "pool_key_id": "3",
+     "chain_id": "23448594291968334",
+     "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+     "pool_id": "9176709545169354321488515361948034073717596667474452288561247741889701810501",
+     "token0": "256",
+     "token1": "512",
+     "fee": "0",
+     "fee_denominator": "340282366920938463463374607431768211456",
+     "tick_spacing": "128",
+     "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706825",
+     "pool_config": null,
+     "pool_config_type": "concentrated",
+     "stableswap_center_tick": null,
+     "stableswap_amplification": null
+    },
+    {
+     "pool_key_id": "4",
+     "chain_id": "23448594291968334",
+     "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+     "pool_id": "12509719366086638210625008346059179590294514813943008451195187612840205652745",
+     "token0": "256",
+     "token1": "512",
+     "fee": "0",
+     "fee_denominator": "340282366920938463463374607431768211456",
+     "tick_spacing": "354892",
+     "pool_extension": "482467038488817480931545770869532949388624936106835683497739933366304706824",
+     "pool_config": null,
+     "pool_config_type": "concentrated",
+     "stableswap_center_tick": null,
+     "stableswap_amplification": null
+    },
+    {
+     "pool_key_id": "5",
+     "chain_id": "23448594291968334",
+     "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+     "pool_id": "5468398514188175000303553514193384018937654346021912470159438895350729274799",
+     "token0": "2009894490435840142178314390393166646092438090257831307886760648929397478285",
+     "token1": "2446399522364763895987483324305157189445445848914262172437989676685618685859",
+     "fee": "3402823669209384634633746074317682114",
+     "fee_denominator": "340282366920938463463374607431768211456",
+     "tick_spacing": "20000",
+     "pool_extension": "1622353623877707840568171726480705871744042820312884966355222165076253797901",
+     "pool_config": null,
+     "pool_config_type": "concentrated",
+     "stableswap_center_tick": null,
+     "stableswap_amplification": null
+    }
+   ]
+  },
+  "public.pool_tvl": {
+   "added": [
+    {
+     "pool_key_id": "1",
+     "balance0": "0",
+     "balance1": "0"
+    },
+    {
+     "pool_key_id": "5",
+     "balance0": "0",
+     "balance1": "0"
+    }
+   ]
+  },
+  "public.position_current_liquidity": {
+   "added": [
+    {
+     "pool_key_id": "1",
+     "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+     "salt": "1",
+     "lower_bound": "-600",
+     "upper_bound": "600",
+     "liquidity": "0"
+    },
+    {
+     "pool_key_id": "5",
+     "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+     "salt": "0",
+     "lower_bound": "-88720000",
+     "upper_bound": "88720000",
+     "liquidity": "0"
+    },
+    {
+     "pool_key_id": "5",
+     "locker": "1301608360075471435988652873011016112527098238822505666695223302941012672615",
+     "salt": "2291954",
+     "lower_bound": "-88700000",
+     "upper_bound": "9320000",
+     "liquidity": "0"
+    }
+   ]
+  },
+  "public.starknet_launchy_coverage": {
+   "added": [
+    {
+     "chain_id": "23448594291968334",
+     "core_address": "158098919692956613592021320609952044916245725306097615271255138786123",
+     "from_block": "15224896",
+     "anchor_block": "19173102",
+     "through_block": "19173105",
+     "through_hash": "353681305693128751527005937"
+    }
+   ]
+  }
+ },
+ "changedByReturn": [
+  "/public.blocks/added/1/fork_counter\n    expected \"0\"\n    actual   \"1\"",
+  "/public.blocks/added/2/fork_counter\n    expected \"0\"\n    actual   \"1\"",
+  "/public.indexer_cursor/added/0/order_key\n    expected \"19173104\"\n    actual   \"19173106\"",
+  "/public.indexer_cursor/added/0/unique_key\n    expected \"3021536140621968\"\n    actual   \"353681342586616898946109170\"",
+  "/public.indexer_cursor/added/0/fork_counter\n    expected \"0\"\n    actual   \"1\"",
+  "/public.indexer_cursor/added/0/head_block_number\n    expected \"19173104\"\n    actual   \"19173106\"",
+  "/public.indexer_cursor/added/0/head_block_hash\n    expected \"3021536140621968\"\n    actual   \"353681342586616898946109170\"",
+  "/public.indexer_cursor/added/0/head_block_time\n    expected \"2026-12-08 07:55:05+00\"\n    actual   \"2026-12-08 07:55:07+00\"",
+  "/public.starknet_launchy_coverage/added/0/through_block\n    expected \"19173104\"\n    actual   \"19173106\"",
+  "/public.starknet_launchy_coverage/added/0/through_hash\n    expected \"3021536140621968\"\n    actual   \"353681342586616898946109170\""
+ ]
+}

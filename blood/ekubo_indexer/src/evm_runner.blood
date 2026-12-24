@@ -15,26 +15,28 @@ pub struct EvmIndexingBundle {
     pub limit_orders_cfg: pkg_evm_addons.LimitOrdersProcessorConfig
 }
 
-priv fn load_all_8_evm_addresses(
+/// A version's addresses, or none when the network does not have that version. Setting only
+/// some of them is refused: treating the version as absent would drop its events unnoticed.
+pub fn load_evm_address_group(
     env: pkg_types.EnvMap,
     names: [str; 8],
 ) -> Option<[abi.Address20; 8]> fails { pkg_types.IndexerError } {
     let out: [abi.Address20; 8] = [abi.Address20.ZERO; 8]
+    let missing: Vec<str> = []
     for i in 0u64..8u64 {
-        let .Some(raw) = env.get(names[i]) else { return .None }
-        let trimmed = pkg_types.trim_ws(raw)
-        if trimmed.is_empty() {
-            return .None
+        match pkg_types.load_optional_evm_address(env, names[i])? {
+            .Some(a) => out[i] = a,
+            .None => missing.push(names[i].clone()),
         }
-        let .Some(u) = pkg_types.parse_hex_u256_strict(trimmed) else {
-            fail pkg_types.IndexerError.Config("Invalid hex address for ${names[i]}: \"${raw}\"")
-        }
-        let addr = try { abi.Address20.from_u256(u)? } catch {
-            std.Overflow { .. } => fail pkg_types.IndexerError.Config("Address overflows 160 bits for ${names[i]}: \"${raw}\""),
-        }
-        out[i] = addr
     }
-    .Some(out)
+    if missing.is_empty() {
+        return .Some(out)
+    }
+    if missing.len() < 8u64 {
+        let joined = std.text.join(missing, ", ")
+        fail pkg_types.IndexerError.Config("Set all of a contract version's addresses or none; missing: ${joined}")
+    }
+    .None
 }
 
 priv fn require_at_least_one_evm_address(
@@ -104,8 +106,8 @@ pub fn build_evm_indexing(
         "TOKEN_WRAPPER_FACTORY_V3_ADDRESS",
         "AUCTIONS_V3_ADDRESS",
     ]
-    let v2_addrs_opt = load_all_8_evm_addresses(env, v2_names)?
-    let v3_addrs_opt = load_all_8_evm_addresses(env, v3_names)?
+    let v2_addrs_opt = load_evm_address_group(env, v2_names)?
+    let v3_addrs_opt = load_evm_address_group(env, v3_names)?
     if (v2_addrs_opt is .None) && (v3_addrs_opt is .None) {
         fail pkg_types.IndexerError.Config("No config for either V2 or V3 contracts")
     }
@@ -427,111 +429,95 @@ pub fn record_mev_capture_v21_block_state(
     }
 }
 
-/// Backfills limit order events from their deployment up to the cursor.
-pub fn run_evm_limit_orders_startup_catch_up(
+/// Reads and commits one chunk of the limit order history that the configured emitters are
+/// still missing at or below `cursor`. Returns false when nothing is missing.
+priv fn catch_up_limit_orders_chunk(
     mut conn: pg.Conn,
     chain_id: i64,
     endpoint: pkg_evm_core.EvmRpcEndpoint,
     suspect_log_count: u64,
-    limit_orders_cfg: pkg_evm_addons.LimitOrdersProcessorConfig,
+    cfg: pkg_evm_addons.LimitOrdersProcessorConfig,
+    emitters: [abi.Address20],
+    deploy_block: i64,
     cursor: pkg_types.IndexerCursor,
-    initialized_fresh_cursor: bool,
-    get_logs_range_size: i64,
-    starting_cursor_block_number: i64,
-    deploy_block_override: Option<i64>,
+    chunk_size: i64,
     wtag: str,
     env: pkg_types.EnvMap,
-    cancel: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
-    let cu_cfg = pkg_evm_addons.LimitOrdersCatchUpConfig {
-        chain_id,
-        limit_orders_address: limit_orders_cfg.limit_orders_address,
-        limit_orders_manager_address: limit_orders_cfg.limit_orders_manager_address,
-        get_logs_range_size,
-        suspect_log_count,
-        starting_cursor_block_number,
-        deploy_block_override,
-        initialized_fresh_cursor,
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let entries = pkg_evm_addons.load_limit_orders_sync_entries(mut conn, chain_id, emitters)?
+    let .Some(plan) = pkg_evm_addons.next_limit_orders_chunk_plan(
+        entries.view_of(),
+        deploy_block,
+        cursor.order_key,
+        chunk_size,
+    ) else {
+        return false
     }
-    let .Some((deploy_block, target_block, chunk_size, entries_init)) = pkg_evm_addons.prepare_limit_orders_catch_up(
+    log_worker_info(
+        wtag,
+        "LimitOrders catch-up reading blocks ${plan.chunk_start}..${plan.chunk_end} of ${cursor.order_key}",
+        env,
+    )
+    let chunk = pkg_evm_addons.fetch_and_decode_limit_orders_chunk(
         mut conn,
+        chain_id,
         endpoint,
-        cu_cfg,
+        cfg,
+        plan,
+        suspect_log_count,
         cursor,
-    )? else {
-        return
-    }
-    if target_block < cursor.order_key {
-        log_worker_warn(
-            wtag,
-            "LimitOrders startup catch-up target fell back from cursor ${cursor.order_key} to canonical ancestor ${target_block}",
-            env,
-        )
-    }
-    let entries = entries_init
-    let logged_start = false
-    while !cancel.is_cancelled() {
-        let .Some(plan) = pkg_evm_addons.next_limit_orders_chunk_plan(
-            entries.view_of(),
-            deploy_block,
-            target_block,
-            chunk_size,
-        ) else {
-            break
+    )?
+    pkg_types.pg_begin(mut conn)?
+    try {
+        for bi in 0u64..chunk.blocks.len() {
+            let blk = chunk.blocks[bi]
+            pkg_db_stream.dao_insert_block_if_absent(
+                mut conn,
+                chain_id,
+                blk.header.number,
+                blk.header.hash,
+                blk.header.timestamp_ms,
+                get_evm_planned_events(blk),
+            )?
         }
-        if !logged_start {
-            logged_start = true
-            log_worker_info(
-                wtag,
-                "LimitOrders startup catch-up syncing blocks ${plan.chunk_start}..${target_block}",
-                env,
-            )
+        for oi in 0u64..chunk.ops.len() {
+            pkg_db_stream.dao_apply_op(mut conn, chain_id, chunk.ops[oi].clone())?
         }
-        let chunk = pkg_evm_addons.fetch_and_decode_limit_orders_chunk(
+        pkg_evm_addons.write_limit_orders_sync_state(
             mut conn,
             chain_id,
-            endpoint,
-            limit_orders_cfg,
-            plan,
-            suspect_log_count,
+            plan.active_emitters.view_of(),
+            plan.chunk_end,
         )?
-        pkg_types.pg_begin(mut conn)?
-        let tx_res: Result<(), pkg_types.IndexerError> = try {
-            for bi in 0u64..chunk.blocks.len() {
-                let blk = chunk.blocks[bi]
-                let planned = get_evm_planned_events(blk)
-                pkg_db_stream.dao_insert_block_if_absent(
-                    mut conn,
-                    chain_id,
-                    blk.header.number,
-                    blk.header.hash,
-                    blk.header.timestamp_ms,
-                    planned,
-                )?
-            }
-            for oi in 0u64..chunk.ops.len() {
-                pkg_db_stream.dao_apply_op(mut conn, chain_id, chunk.ops[oi].clone())?
-            }
-            for ei in 0u64..plan.active_emitters.len() {
-                let em = plan.active_emitters[ei]
-                pkg_evm_addons.upsert_limit_order_synced_block(mut conn, chain_id, em, plan.chunk_end)?
-            }
+    } catch {
+        e => {
+            pkg_types.pg_rollback_quiet(mut conn)
+            fail e
         }
-        match tx_res {
-            .Ok(()) => pkg_types.pg_commit(mut conn)?,
-            .Err(e) => {
-                pkg_types.pg_rollback_quiet(mut conn)
-                fail e
-            }
-        }
-        for ei in 0u64..plan.active_emitters.len() {
-            let em = plan.active_emitters[ei]
-            for si in 0u64..entries.len() {
-                if entries[si].emitter == em {
-                    entries[si].synced_block = .Some(plan.chunk_end)
-                }
-            }
-        }
+    }
+    pkg_types.pg_commit(mut conn)?
+    true
+}
+
+/// Lets `StickyRpc` change endpoints between reads, and forgets what the old one showed.
+priv fn switch_endpoint_if_due(
+    mut rpc: pkg_evm_core.StickyRpc,
+    mut state: pkg_db_stream.BlockStreamState,
+    wtag: str,
+    env: pkg_types.EnvMap,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { pkg_types.IndexerError } {
+    let switched = rpc.before_tick(pkg_evm_core.TickSignal {
+        cursor_block: state.cursor_block,
+        last_read_failed: state.last_read_failed,
+        last_head: state.last_head.clone(),
+    }, pkg_price_monitor.now_epoch_ms())?
+    if switched {
+        pkg_db_stream.on_endpoint_switched(mut state)
+        log_worker_warn(
+            wtag,
+            "Switched active EVM RPC endpoint to ${rpc.current_endpoint().label} at cursor block ${state.cursor_block}",
+            env,
+        )
     }
 }
 
@@ -635,16 +621,14 @@ priv fn evm_common_stored_cursor(
     starting_cursor_block: i64,
     max_reorg_depth: Option<i64>,
     finalized: Option<pkg_types.IndexerCursor>,
-) -> pkg_types.IndexerCursor needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let before = before_in
+    let finalized_block: Option<i64> = match finalized {
+        .Some(f) => .Some(f.order_key),
+        .None => .None,
+    }
     while true {
-        pkg_db_stream.assert_recovery_walk_allowed(
-            mut conn,
-            chain_id,
-            current_cursor,
-            before,
-            max_reorg_depth,
-        )?
+        pkg_db_stream.check_recovery_walk_allowed(current_cursor, before, finalized_block, max_reorg_depth)?
         let stored_opt = pkg_db_stream.dao_load_previous_block_cursor(mut conn, chain_id, before)?
         let indexed: Option<pkg_types.IndexerCursor> = match stored_opt {
             .Some(c) => .Some(c),
@@ -660,11 +644,11 @@ priv fn evm_common_stored_cursor(
         let fetched = rpc.eth_get_block_by_number(.Number(candidate.order_key))?
         let verified_opt = pkg_db_stream.verify_recovery_candidate(candidate, fetched, before)?
         if verified_opt is .Some(verified) {
-            return verified
+            return .Some(verified)
         }
         before = candidate.order_key
     }
-    pkg_types.IndexerCursor { order_key: 0i64, unique_key: .None }
+    .None
 }
 
 /// Runs a complete EVM chain indexer worker, releasing its
@@ -890,26 +874,6 @@ priv fn run_evm_locked_loop(
         env,
     )
 
-    // `prepareStartup`: LimitOrders historical catch-up
-    run_evm_limit_orders_startup_catch_up(
-        mut conn,
-        chain_id,
-        rpc.current_endpoint(),
-        rpc.current_suspect_log_count(),
-        bundle.limit_orders_cfg,
-        current_cursor,
-        initialized_fresh,
-        max_log_range_blocks,
-        starting_cursor_block,
-        deploy_block_override,
-        wtag,
-        env,
-        cancel,
-    )?
-    if cancel.is_cancelled() {
-        return
-    }
-
     let stream_opts = pkg_db_stream.BlockStreamOptions {
         poll_interval_ms,
         max_poll_interval_ms,
@@ -921,33 +885,24 @@ priv fn run_evm_locked_loop(
 
     let zsl_catch_up_checked = false
     let mev_v21_pools_registered = false
-    let last_block_received_ms = pkg_price_monitor.now_epoch_ms()
-    watchdog.touch(last_block_received_ms)
+    let last_block_received_ms: i64 = 0i64
 
     if !cancel.is_cancelled() {
             let iter_res: Result<(), pkg_types.IndexerError> = try {
-                let state = pkg_db_stream.init_stream_state(current_cursor, stream_opts)?
+                let state = pkg_db_stream.init_stream_state(
+                    current_cursor,
+                    pkg_db_stream.dao_load_finalized_cursor(mut conn, chain_id)?,
+                    stream_opts,
+                )?
                 // `verifiedStart` (`checkStartingCursor`)
                 while !cancel.is_cancelled() {
-                    let switched = rpc.before_tick(pkg_evm_core.TickSignal {
-                        cursor_block: state.cursor_block,
-                        last_read_failed: state.last_read_failed,
-                        last_head: state.last_head.clone(),
-                    }, pkg_price_monitor.now_epoch_ms())?
-                    if switched {
-                        pkg_db_stream.on_endpoint_switched(mut state)
-                        log_worker_warn(
-                            wtag,
-                            "Switched active EVM RPC endpoint to ${rpc.current_endpoint().label} at cursor block ${state.cursor_block}",
-                            env,
-                        )
-                    }
+                    switch_endpoint_if_due(mut rpc, mut state, wtag, env)?
 
                     if state.cursor_block <= 0i64 {
                         pkg_db_stream.clear_read_failures(mut state)
                         break
                     }
-                    let start_chk: Result<Option<pkg_types.IndexerCursor>, pkg_types.IndexerError> = try {
+                    let start_chk: Result<Option<Option<pkg_types.ChainHead>>, pkg_types.IndexerError> = try {
                         let blk_opt = rpc.eth_get_block_by_number(.Number(state.cursor_block))?
                         let .Some(blk) = blk_opt else {
                             fail pkg_types.IndexerError.Rpc("Could not verify the stored cursor at block ${state.cursor_block}")
@@ -966,7 +921,7 @@ priv fn run_evm_locked_loop(
                                 state.cursor_block + 1i64,
                                 starting_cursor_block,
                                 max_reorg_depth,
-                                .None,
+                                state.finalized,
                             )?
                             .Some(rec)
                         }
@@ -974,7 +929,8 @@ priv fn run_evm_locked_loop(
                     match start_chk {
                         .Ok(inv_opt) => {
                             pkg_db_stream.clear_read_failures(mut state)
-                            if inv_opt is .Some(inv_cur) {
+                            if inv_opt is .Some(landing) {
+                                let (inv_cur, _head) = pkg_db_stream.landing_cursor(landing)
                                 let prev_blk = current_cursor.order_key
                                 log_worker_warn(
                                     wtag,
@@ -986,7 +942,7 @@ priv fn run_evm_locked_loop(
                                     mut conn,
                                     chain_id,
                                     current_cursor,
-                                    inv_cur,
+                                    landing,
                                     max_reorg_depth,
                                 )?
                             }
@@ -1016,26 +972,67 @@ priv fn run_evm_locked_loop(
                     }
                 }
 
+                // Limit order history missing at or below the cursor. This runs after the check
+                // above, so that everything it adds belongs to the chain the cursor is on.
+                let deploy_block = pkg_evm_addons.resolve_limit_orders_deploy_block(
+                    chain_id,
+                    deploy_block_override,
+                    starting_cursor_block,
+                )?
+                let full_chunk = pkg_evm_addons.resolve_limit_orders_catch_up_chunk_size(max_log_range_blocks)?
+                let chunk_size = full_chunk
+                while !cancel.is_cancelled() {
+                    switch_endpoint_if_due(mut rpc, mut state, wtag, env)?
+                    let more: Result<bool, pkg_types.IndexerError> = try {
+                        catch_up_limit_orders_chunk(
+                            mut conn,
+                            chain_id,
+                            rpc.current_endpoint(),
+                            rpc.current_suspect_log_count(),
+                            bundle.limit_orders_cfg,
+                            limit_orders_emitters,
+                            deploy_block,
+                            current_cursor,
+                            chunk_size,
+                            wtag,
+                            env,
+                        )?
+                    }
+                    match more {
+                        .Ok(more_left) => {
+                            pkg_db_stream.clear_read_failures(mut state)
+                            chunk_size = full_chunk
+                            if !more_left {
+                                break
+                            }
+                        }
+                        .Err(e) => {
+                            // A replaced cursor needs the start-up check again, so restart.
+                            if (e is .Db(_)) || conn.is_closed() || is_stale_snapshot_err(e) {
+                                fail e
+                            }
+                            let delay = pkg_db_stream.backoff_after_read_failure(
+                                mut state,
+                                stream_opts,
+                                pkg_price_monitor.now_epoch_ms(),
+                                pkg_types.redact_secrets("${e}", env),
+                            )?
+                            log_worker_warn(wtag, "LimitOrders catch-up read failed (retrying in ${delay}ms): ${e}", env)
+                            chunk_size = std.num.max<i64>(1i64, chunk_size / 2i64)
+                            if pkg_price_monitor.wait_cancel_or_ms(cancel, delay) { return }
+                        }
+                    }
+                }
+                last_block_received_ms = pkg_price_monitor.now_epoch_ms()
+                watchdog.touch(last_block_received_ms)
+
                 // Loaded after the check above, which can roll discoveries back.
                 let disc_sources = pkg_evm_core.discovery_sources(bundle.filters.view_of())
                 let known_discovered = load_known_discovered(mut conn, chain_id, disc_sources.view_of())?
 
                 // Main stream polling loop
                 while !cancel.is_cancelled() {
-                    let now_ms = pkg_price_monitor.now_epoch_ms()
-                    let switched = rpc.before_tick(pkg_evm_core.TickSignal {
-                        cursor_block: state.cursor_block,
-                        last_read_failed: state.last_read_failed,
-                        last_head: state.last_head.clone(),
-                    }, now_ms)?
-                    if switched {
-                        pkg_db_stream.on_endpoint_switched(mut state)
-                        log_worker_warn(
-                            wtag,
-                            "Switched active EVM RPC endpoint to ${rpc.current_endpoint().label} at cursor block ${state.cursor_block}",
-                            env,
-                        )
-                    }
+                    switch_endpoint_if_due(mut rpc, mut state, wtag, env)?
 
                     // `planOrWait`
                     let head_res: Result<Option<pkg_types.ChainHead>, pkg_types.IndexerError> = try {
@@ -1186,7 +1183,7 @@ priv fn run_evm_locked_loop(
                     }
 
                     if cursor_changed {
-                        let inv_cur = evm_common_stored_cursor(
+                        let landing = evm_common_stored_cursor(
                             mut conn,
                             rpc,
                             chain_id,
@@ -1196,6 +1193,7 @@ priv fn run_evm_locked_loop(
                             max_reorg_depth,
                             state.finalized,
                         )?
+                        let (inv_cur, _head) = pkg_db_stream.landing_cursor(landing)
                         pkg_db_stream.rollback_to(mut state, inv_cur)
                         let prev_blk = current_cursor.order_key
                         log_worker_warn(
@@ -1207,7 +1205,7 @@ priv fn run_evm_locked_loop(
                             mut conn,
                             chain_id,
                             current_cursor,
-                            inv_cur,
+                            landing,
                             max_reorg_depth,
                         )?
                         // Rebuild `known_discovered` strictly from committed DB rows after rollback!
@@ -1269,18 +1267,17 @@ priv fn run_evm_locked_loop(
                                 }
                             }
                             let reg_pools: Vec<pkg_types.MevCaptureV21PoolRef> = []
-                            if !mev_v21_pools_registered {
+                            // Registering writes rows that refer to the block, which only exists with events.
+                            if !mev_v21_pools_registered && !blk.logs.is_empty() {
                                 if bundle.mev_capture_v21_extension is .Some(v21_ext) {
                                     if bundle.v3_core_address is .Some(v3c) {
+                                        next_mev_reg = true
                                         reg_pools = pkg_db_stream.dao_register_indexed_mev_capture_v21_pools(
                                             mut conn,
                                             chain_id,
                                             v21_ext.to_u256(),
                                             v3c.to_u256(),
                                         )?
-                                        if reg_pools.is_empty() {
-                                            next_mev_reg = true
-                                        }
                                     }
                                 }
                             }
@@ -1288,7 +1285,7 @@ priv fn run_evm_locked_loop(
                             for oi in 0u64..ops.len() {
                                 pkg_db_stream.dao_apply_op(mut conn, chain_id, ops[oi].clone())?
                             }
-                            pkg_evm_addons.advance_limit_orders_sync_state(
+                            pkg_evm_addons.write_limit_orders_sync_state(
                                 mut conn,
                                 chain_id,
                                 limit_orders_emitters,

@@ -450,6 +450,7 @@ pub fn parse_get_logs_response(body: str) -> Vec<RawEvmLog> fails { pkg_types.In
 
         let addr_opt: Option<str> = .None
         let topics: Vec<uint.U256> = []
+        let has_topics = false
         let data_opt: Option<str> = .None
         let block_hash_opt: Option<str> = .None
         let block_number_opt: Option<str> = .None
@@ -473,6 +474,7 @@ pub fn parse_get_logs_response(body: str) -> Vec<RawEvmLog> fails { pkg_types.In
                 }
                 addr_opt = .Some(move s)
             } else if k == "topics" {
+                has_topics = true
                 while true {
                     let t_opt = try { f.value.next_elem()? } catch {
                         e => fail pkg_types.IndexerError.Rpc("Invalid log.topics array: ${e}"),
@@ -531,6 +533,7 @@ pub fn parse_get_logs_response(body: str) -> Vec<RawEvmLog> fails { pkg_types.In
         }
 
         let .Some(addr_s) = addr_opt else { fail pkg_types.IndexerError.Rpc("log missing address") }
+        if !has_topics { fail pkg_types.IndexerError.Rpc("log missing topics") }
         let .Some(data_s) = data_opt else { fail pkg_types.IndexerError.Rpc("log missing data") }
         let .Some(bh_s) = block_hash_opt else { fail pkg_types.IndexerError.Rpc("log missing blockHash") }
         let .Some(bn_s) = block_number_opt else { fail pkg_types.IndexerError.Rpc("log missing blockNumber") }

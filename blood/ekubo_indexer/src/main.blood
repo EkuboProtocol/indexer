@@ -94,7 +94,7 @@ pub fn run_pgo_self_train() -> u8 {
 
         // Exercise BlockStreamState
         let opts = pkg_db_stream.block_stream_defaults()
-        if (try { pkg_db_stream.init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(sel) }, opts)? }) is .Ok(st) {
+        if (try { pkg_db_stream.init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(sel) }, .None, opts)? }) is .Ok(st) {
             if pkg_db_stream.plan_read(st, 135i64, opts) is .Some(w) {
                 acc = acc ^ (w.to - w.from)
             }

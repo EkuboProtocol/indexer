@@ -159,44 +159,32 @@ pub fn parse_boolean(data: [uint.U256], starting_from: u64) -> (bool, u64) fails
     }
 }
 
-/// Reads bytes from LSB upward (`i = 0..31`), stops at first zero byte, and reverses.
-pub fn parse_uint8_array(data: [uint.U256], starting_from: u64) -> (Vec<u8>, u64) fails { pkg_types.IndexerError } {
-    let value = need_felt(data, starting_from)?
-    let be: [u8; 32] = value.to_be_bytes()
-    let rev: Vec<u8> = []
-    for i in 0u64..31u64 {
-        let byte = be[31u64 - i]
-        if byte == 0u8 {
-            break
+/// Appends the low `len` bytes of a word, in order.
+priv fn push_word_bytes(mut out: std.bytes.Bytes, word: uint.U256, len: u64) {
+    let be: [u8; 32] = word.to_be_bytes()
+    for i in (32u64 - len)..32u64 {
+        // Postgres text cannot hold a zero byte.
+        if be[i] != 0u8 {
+            out.push_byte(be[i])
         }
-        rev.push(byte)
     }
-    let out: Vec<u8> = Vec.with_capacity(rev.len())
-    let j: u64 = rev.len()
-    while j > 0u64 {
-        j -= 1u64
-        out.push(rev[j])
-    }
-    (out, starting_from + 1u64)
 }
 
-/// Decodes a Cairo `ByteArray` into text.
+/// Decodes a Cairo `ByteArray` (31-byte words, then a shorter last word and its length) into
+/// text, leaving out zero bytes.
 pub fn parse_byte_array(data: [uint.U256], starting_from: u64) -> (str, u64) fails { pkg_types.IndexerError } {
     let count_u256 = need_felt(data, starting_from)?
     let num_words = u256_to_u64(count_u256, "ByteArray word count")?
     let idx = starting_from + 1u64
-    let buf = std.bytes.Bytes.with_capacity(num_words * 31u64 + 31u64)
-    let w: u64 = 0u64
-    while w < num_words {
-        let (word_bytes, nxt) = parse_uint8_array(data, idx)?
-        buf.push_bytes(word_bytes)
-        idx = nxt
-        w += 1u64
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..num_words {
+        push_word_bytes(mut buf, need_felt(data, idx)?, 31u64)
+        idx += 1u64
     }
-    let (pending_bytes, _after_pending) = parse_uint8_array(data, idx)?
-    buf.push_bytes(pending_bytes)
-    // The next field follows pending_word and pending_word_len.
-    let _pending_len = need_felt(data, idx + 1u64)?
+    let pending = need_felt(data, idx)?
+    // Deployed contracts do not all check this length, and one bad token must not stop the chain.
+    let pending_len = std.num.min<u64>(u256_to_u64(need_felt(data, idx + 1u64)?, "ByteArray pending length")?, 31u64)
+    push_word_bytes(mut buf, pending, pending_len)
     (buf.into_str_lossy(), idx + 2u64)
 }
 

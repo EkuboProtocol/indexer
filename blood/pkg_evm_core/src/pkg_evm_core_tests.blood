@@ -990,6 +990,15 @@ test "non-array RPC records cannot advance an empty range" {
     }
 }
 
+test "a log without topics is refused, not taken for a log that matches nothing" {
+    let hash = "0x1111111111111111111111111111111111111111111111111111111111111111"
+    let rest = "\"address\":\"0x0000000000000000000000000000000000000001\",\"data\":\"0x\",\"blockHash\":\"${hash}\",\"blockNumber\":\"0x1\",\"transactionHash\":\"${hash}\",\"transactionIndex\":\"0x0\",\"logIndex\":\"0x0\""
+    let with_topics = parse_get_logs_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"topics\":[],${rest}}]}")?
+    assert with_topics.len() == 1u64
+    let without = try { parse_get_logs_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{${rest}}]}")? }
+    assert without is .Err(_)
+}
+
 test "EVM RPC URLs are a list without duplicates and Alchemy ranges are capped" {
     let list = require_evm_rpc_urls(.Some("https://a.example/v2/k, https://b.example/?dkey=d"))?
     assert(list.len() == 2u64)

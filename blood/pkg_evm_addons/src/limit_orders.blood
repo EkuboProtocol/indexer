@@ -59,18 +59,6 @@ pub struct LimitOrdersProcessorConfig {
     pub limit_orders_manager_address: Option<abi.Address20> = .None
 }
 
-@derive(Copy, Eq, Show)
-pub struct LimitOrdersCatchUpConfig {
-    pub chain_id: i64
-    pub limit_orders_address: Option<abi.Address20> = .None
-    pub limit_orders_manager_address: Option<abi.Address20> = .None
-    pub get_logs_range_size: i64
-    pub suspect_log_count: u64 = 10_000u64
-    pub starting_cursor_block_number: i64
-    pub deploy_block_override: Option<i64> = .None
-    pub initialized_fresh_cursor: bool = false
-}
-
 @derive(Eq, Show)
 pub struct LimitOrdersChunkPlan {
     pub chunk_start: i64
@@ -534,77 +522,55 @@ pub fn next_limit_orders_chunk_plan(
 // PostgreSQL sync-state helpers
 // ---------------------------------------------------------------------------
 
-pub fn load_limit_order_synced_block(
+/// How far each configured emitter has been read.
+pub fn load_limit_orders_sync_entries(
     mut conn: pg.Conn,
     chain_id: i64,
-    emitter: abi.Address20,
-) -> Option<i64> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    emitters: [abi.Address20],
+) -> Vec<LimitOrdersSyncEntry> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let sql = "SELECT synced_block_number FROM limit_order_sync_state WHERE chain_id = $1 AND emitter = $2"
-    let params = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(emitter.to_u256()),
-    ]
-    let res = try { conn.query(sql, params, 0u64, .Auto)? } catch {
-        e => fail pkg_types.IndexerError.Db("load_limit_order_synced_block failed: ${e}"),
+    let out: Vec<LimitOrdersSyncEntry> = Vec.with_capacity(emitters.len())
+    for i in 0u64..emitters.len() {
+        let params = [
+            pkg_types.param_i64(chain_id),
+            pkg_types.param_numeric_u256(emitters[i].to_u256()),
+        ]
+        let res = try { conn.query(sql, params, 0u64, .Auto)? } catch {
+            e => fail pkg_types.IndexerError.Db("load_limit_orders_sync_entries failed: ${e}"),
+        }
+        let synced_block: Option<i64> = if res.rows.is_empty() {
+            .None
+        } else {
+            .Some(pkg_types.cell_req_i64(res.rows[0u64].view_of(), 0u64, "synced_block_number")?)
+        }
+        out.push(LimitOrdersSyncEntry { emitter: emitters[i], synced_block })
     }
-    if res.rows.is_empty() {
-        return .None
-    }
-    .Some(pkg_types.cell_req_i64(res.rows[0u64].view_of(), 0u64, "synced_block_number")?)
+    out
 }
 
-pub fn upsert_limit_order_synced_block(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    emitter: abi.Address20,
-    synced_block_number: i64,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let sql = "INSERT INTO limit_order_sync_state (chain_id, emitter, synced_block_number) VALUES ($1, $2, $3) ON CONFLICT (chain_id, emitter) DO UPDATE SET synced_block_number = EXCLUDED.synced_block_number WHERE EXCLUDED.synced_block_number > limit_order_sync_state.synced_block_number"
-    let params = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_numeric_u256(emitter.to_u256()),
-        pkg_types.param_i64(synced_block_number),
-    ]
-    let _ = try { conn.exec(sql, params, 0u64, .Auto)? } catch {
-        e => fail pkg_types.IndexerError.Db("upsert_limit_order_synced_block failed: ${e}"),
-    }
-}
-
-pub fn advance_limit_orders_sync_state(
+/// Records that `emitters` have been read through `block_number`.
+pub fn write_limit_orders_sync_state(
     mut conn: pg.Conn,
     chain_id: i64,
     emitters: [abi.Address20],
     block_number: i64,
 ) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let sql = "UPDATE limit_order_sync_state SET synced_block_number = $1 WHERE chain_id = $2 AND emitter = $3 AND synced_block_number < $1"
+    if emitters.is_empty() {
+        return
+    }
+    let texts: Vec<str> = Vec.with_capacity(emitters.len())
     for i in 0u64..emitters.len() {
-        let params = [
-            pkg_types.param_i64(block_number),
-            pkg_types.param_i64(chain_id),
-            pkg_types.param_numeric_u256(emitters[i].to_u256()),
-        ]
-        let _ = try { conn.exec(sql, params, 0u64, .Auto)? } catch {
-            e => fail pkg_types.IndexerError.Db("advance_limit_orders_sync_state failed: ${e}"),
-        }
+        texts.push(std.text.show(emitters[i].to_u256()))
     }
-}
-
-priv fn load_previous_block_cursor_db(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    before: i64,
-) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let sql = "SELECT block_number, block_hash FROM blocks WHERE chain_id = $1 AND block_number < $2 ORDER BY block_number DESC LIMIT 1"
-    let params = [pkg_types.param_i64(chain_id), pkg_types.param_i64(before)]
-    let res = try { conn.query(sql, params, 0u64, .Auto)? } catch {
-        e => fail pkg_types.IndexerError.Db("load_previous_block_cursor_db failed: ${e}"),
+    let sql = "INSERT INTO limit_order_sync_state (chain_id, emitter, synced_block_number) SELECT $1, e, $2 FROM unnest($3::text[]::numeric[]) e ON CONFLICT (chain_id, emitter) DO UPDATE SET synced_block_number = EXCLUDED.synced_block_number"
+    let params = [
+        pkg_types.param_i64(chain_id),
+        pkg_types.param_i64(block_number),
+        pkg_types.param_text_array(texts.view_of()),
+    ]
+    let _ = try { conn.exec(sql, params, 0u64, .Auto)? } catch {
+        e => fail pkg_types.IndexerError.Db("write_limit_orders_sync_state failed: ${e}"),
     }
-    if res.rows.is_empty() {
-        return .None
-    }
-    let bnum = pkg_types.cell_req_i64(res.rows[0u64].view_of(), 0u64, "block_number")?
-    let bhash = pkg_types.cell_req_u256(res.rows[0u64].view_of(), 1u64, "block_hash")?
-    .Some(pkg_types.IndexerCursor { order_key: bnum, unique_key: .Some(bhash) })
 }
 
 priv fn load_stored_block_hash_db(
@@ -623,67 +589,16 @@ priv fn load_stored_block_hash_db(
     .Some(pkg_types.cell_req_u256(res.rows[0u64].view_of(), 0u64, "block_hash")?)
 }
 
-/// Reads a block that must exist, so a lagging replica fails the start-up instead of passing
-/// for a replaced block.
-priv fn require_catch_up_block(
-    endpoint: pkg_evm_core.EvmRpcEndpoint,
-    block_number: i64,
-) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    let fetched = pkg_evm_core.evm_eth_get_block_by_number(endpoint, .Number(block_number))?
-    if fetched is .Some(head) {
-        if head.number == block_number {
-            return head
-        }
-    }
-    fail pkg_types.IndexerError.Rpc("Could not verify LimitOrders catch-up block ${block_number}")
-}
-
-priv fn resolve_verified_catch_up_target(
-    mut conn: pg.Conn,
-    endpoint: pkg_evm_core.EvmRpcEndpoint,
-    chain_id: i64,
-    cursor: pkg_types.IndexerCursor,
-    initialized_fresh_cursor: bool,
-    deploy_block: i64,
-    starting_cursor_block_number: i64,
-) -> i64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { pkg_types.IndexerError } {
-    let cursor_block = cursor.order_key
-    if initialized_fresh_cursor || cursor_block < deploy_block {
-        return cursor_block
-    }
-    let .Some(expected_hash) = cursor.unique_key else {
-        return cursor_block
-    }
-    if require_catch_up_block(endpoint, cursor_block)?.hash == expected_hash {
-        return cursor_block
-    }
-    let before = cursor_block
-    while before > 0i64 {
-        let .Some(prev) = load_previous_block_cursor_db(mut conn, chain_id, before)? else {
-            break
-        }
-        if prev.unique_key is .Some(ph) {
-            if require_catch_up_block(endpoint, prev.order_key)?.hash == ph {
-                return prev.order_key
-            }
-        }
-        before = prev.order_key
-    }
-    if starting_cursor_block_number < cursor_block {
-        starting_cursor_block_number
-    } else {
-        cursor_block
-    }
-}
-
 @derive(Eq, Show)
 pub struct LimitOrdersFetchedChunk {
     pub blocks: Vec<pkg_types.StreamEvmBlock>
     pub ops: Vec<pkg_types.DaoOp>
 }
 
-/// Reads and decodes one catch-up chunk. Like the main loop, it reads the end block before
-/// and after the logs, so they all belong to that block's chain.
+/// Reads and decodes one catch-up chunk at or below `cursor`, which was found canonical just
+/// before. Finding it canonical again after the logs puts them on its chain. Without that, a
+/// block of another fork could join `blocks`, and a later recovery would take it for proof
+/// that everything beneath it had been indexed.
 pub fn fetch_and_decode_limit_orders_chunk(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -691,6 +606,7 @@ pub fn fetch_and_decode_limit_orders_chunk(
     cfg: LimitOrdersProcessorConfig,
     plan: LimitOrdersChunkPlan,
     suspect_log_count: u64,
+    cursor: pkg_types.IndexerCursor,
 ) -> LimitOrdersFetchedChunk needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { pkg_types.IndexerError } {
     let filters: Vec<pkg_evm_core.LogStreamFilter> = []
     let descriptors = limit_orders_filters(cfg)?
@@ -705,7 +621,6 @@ pub fn fetch_and_decode_limit_orders_chunk(
             })
         }
     }
-    let anchor = require_catch_up_block(endpoint, plan.chunk_end)?
     let known = pkg_evm_core.DiscoveredAddresses.empty()
     let blocks = pkg_evm_core.read_evm_range(
         endpoint.url,
@@ -715,12 +630,16 @@ pub fn fetch_and_decode_limit_orders_chunk(
         suspect_log_count,
         mut known,
     )?
-    pkg_evm_core.complete_blocks(endpoint, mut blocks, anchor)?
-    if require_catch_up_block(endpoint, plan.chunk_end)?.hash != anchor.hash {
+    let tip = pkg_evm_core.evm_eth_get_block_by_number(endpoint, .Number(cursor.order_key))?
+    let .Some(head) = tip else {
+        fail pkg_types.IndexerError.Rpc("Could not read cursor block ${cursor.order_key} after the LimitOrders logs")
+    }
+    if head.number != cursor.order_key || cursor.unique_key != Option.Some(head.hash) {
         fail pkg_types.IndexerError.StaleSnapshot(
-            "Block ${plan.chunk_end} changed hash during the LimitOrders catch-up read"
+            "Cursor block ${cursor.order_key} was replaced during the LimitOrders catch-up"
         )
     }
+    pkg_evm_core.complete_blocks(endpoint, mut blocks, head)?
     let ops: Vec<pkg_types.DaoOp> = []
     for bi in 0u64..blocks.len() {
         let header = blocks[bi].header
@@ -747,103 +666,4 @@ pub fn fetch_and_decode_limit_orders_chunk(
         }
     }
     LimitOrdersFetchedChunk { blocks: move blocks, ops: move ops }
-}
-
-/// Resolves the verified catch-up target block and loads current per-emitter sync entries.
-pub fn prepare_limit_orders_catch_up(
-    mut conn: pg.Conn,
-    endpoint: pkg_evm_core.EvmRpcEndpoint,
-    cfg: LimitOrdersCatchUpConfig,
-    cursor: pkg_types.IndexerCursor,
-) -> Option<(i64, i64, i64, Vec<LimitOrdersSyncEntry>)> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { pkg_types.IndexerError } {
-    let proc_cfg = LimitOrdersProcessorConfig {
-        limit_orders_address: cfg.limit_orders_address,
-        limit_orders_manager_address: cfg.limit_orders_manager_address,
-    }
-    let emitters = configured_limit_orders_emitters(proc_cfg)
-    if emitters.is_empty() {
-        return .None
-    }
-    let deploy_block = resolve_limit_orders_deploy_block(
-        cfg.chain_id,
-        cfg.deploy_block_override,
-        cfg.starting_cursor_block_number,
-    )?
-    let chunk_size = resolve_limit_orders_catch_up_chunk_size(cfg.get_logs_range_size)?
-    let cursor_block = cursor.order_key
-
-    let entries: Vec<LimitOrdersSyncEntry> = []
-    let all_caught_up = true
-    for i in 0u64..emitters.len() {
-        let synced = load_limit_order_synced_block(mut conn, cfg.chain_id, emitters[i])?
-        match synced {
-            .Some(s) => {
-                if s < cursor_block { all_caught_up = false }
-            }
-            .None => {
-                all_caught_up = false
-            }
-        }
-        entries.push(LimitOrdersSyncEntry { emitter: emitters[i], synced_block: synced })
-    }
-    if all_caught_up {
-        return .Some((deploy_block, cursor_block, chunk_size, move entries))
-    }
-
-    if cfg.initialized_fresh_cursor && cursor_block <= deploy_block {
-        pkg_types.pg_begin(mut conn)?
-        let r = try {
-            for i in 0u64..entries.len() {
-                let needs_floor = match entries[i].synced_block {
-                    .Some(s) => s < cursor_block,
-                    .None => true,
-                }
-                if needs_floor {
-                    upsert_limit_order_synced_block(mut conn, cfg.chain_id, entries[i].emitter, cursor_block)?
-                    entries[i].synced_block = .Some(cursor_block)
-                }
-            }
-        }
-        match r {
-            .Ok(()) => pkg_types.pg_commit(mut conn)?,
-            .Err(e) => {
-                pkg_types.pg_rollback_quiet(mut conn)
-                fail e
-            }
-        }
-        return .Some((deploy_block, cursor_block, chunk_size, move entries))
-    }
-
-    let target_block = resolve_verified_catch_up_target(
-        mut conn,
-        endpoint,
-        cfg.chain_id,
-        cursor,
-        cfg.initialized_fresh_cursor,
-        deploy_block,
-        cfg.starting_cursor_block_number,
-    )?
-    if target_block < deploy_block {
-        pkg_types.pg_begin(mut conn)?
-        let r = try {
-            for i in 0u64..entries.len() {
-                let needs_floor = match entries[i].synced_block {
-                    .Some(s) => s < target_block,
-                    .None => true,
-                }
-                if needs_floor {
-                    upsert_limit_order_synced_block(mut conn, cfg.chain_id, entries[i].emitter, target_block)?
-                    entries[i].synced_block = .Some(target_block)
-                }
-            }
-        }
-        match r {
-            .Ok(()) => pkg_types.pg_commit(mut conn)?,
-            .Err(e) => {
-                pkg_types.pg_rollback_quiet(mut conn)
-                fail e
-            }
-        }
-    }
-    .Some((deploy_block, target_block, chunk_size, move entries))
 }

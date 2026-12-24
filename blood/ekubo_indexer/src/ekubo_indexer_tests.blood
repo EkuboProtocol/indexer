@@ -122,3 +122,16 @@ test "build_chain_worker_env preserves .env cascade precedence and preflight rej
         wd.release()
     }
 }
+
+test "a contract version with only some addresses set is refused" {
+    let names: [str; 8] = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"]
+    let env = pkg_types.EnvMap.empty()
+    assert(load_evm_address_group(env, names)? is .None)
+    for i in 0u64..7u64 {
+        env.set(names[i], "0x0000000000000000000000000000000000000001")
+    }
+    let partial = try { load_evm_address_group(env, names)? }
+    assert(partial is .Err(.Config(_)))
+    env.set("A7", "0x0000000000000000000000000000000000000002")
+    assert(load_evm_address_group(env, names)? is .Some(_))
+}

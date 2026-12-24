@@ -227,6 +227,84 @@ async function launches(scene: Scene) {
   return { fork, canonical: result.tables };
 }
 
+/**
+ * Limit orders are added to an indexed chain, and the chain is replaced while
+ * their history is read. A replacement block that gets stored by that read must
+ * not pass for proof that the blocks beneath it were indexed.
+ */
+async function limitOrdersForkedCatchUp(scene: Scene) {
+  const { chainId, startingCursor: base, finalizedBlock: tip } = a;
+  const [ordinary, withOrders] = [base + 1, base + 2];
+  const replaced = emptyAfter(a.blocks, base, tip);
+  const { hash } = replaced.get(ordinary)!;
+  replaced.set(ordinary, {
+    ...a.blocks.get(ordinary)!,
+    hash,
+    logs: a.blocks
+      .get(ordinary)!
+      .logs.map((log) => ({ ...log, blockHash: hash })),
+  });
+  const before = evmView(chainId, replaced, tip, base);
+  const after = evmView(chainId, a.blocks, tip, base);
+  for (const view of [before, after]) view.call = () => "0x";
+  after.call = (key) => a.ethCalls.get(key);
+  const {
+    MEV_CAPTURE_V21_V3_ADDRESS: _,
+    // Its own start-up check would stop the worker for another reason.
+    ZERO_SEED_LAUNCH_ADDRESS: __,
+    ZERO_SEED_LAUNCH_RUNTIME_CODEHASH: ___,
+    LIMIT_ORDERS_V3_ADDRESS: orders,
+    LIMIT_ORDERS_MANAGER_V3_ADDRESS: manager,
+    ...rest
+  } = a.env;
+  let forked = false;
+  const url = scene.server.rpc("/orders", (request) => {
+    const answer = answerEvm(forked ? after : before, request);
+    const [tag] = request.params ?? [];
+    // The fork comes right after the cursor was found on the chain.
+    if (ready && request.method === "eth_getBlockByNumber")
+      forked ||= tag === numberToHex(tip);
+    return answer;
+  });
+  let ready = false;
+  await scene.index(
+    "evm",
+    { ...rest, EVM_RPC_URL: url },
+    { chainId, head: tip },
+  );
+  ready = true;
+  const env = {
+    ...rest,
+    LIMIT_ORDERS_V3_ADDRESS: orders,
+    LIMIT_ORDERS_MANAGER_V3_ADDRESS: manager,
+    EVM_RPC_URL: url,
+  };
+  const goal = async () => {
+    const [row] = await scene.sql`SELECT 1 FROM indexer_cursor
+      WHERE order_key = ${tip} AND unique_key = ${String(BigInt(a.blocks.get(tip)!.hash))}`;
+    return row !== undefined;
+  };
+  // A worker may stop at the fork. The supervisor would start it again.
+  for (let attempt = 0; attempt < 3 && !(await goal()); attempt++) {
+    const worker = scene.worker(["evm"], env);
+    await Promise.race([
+      worker.finished(),
+      waitFor("the replacement chain", goal).catch(() => {}),
+    ]);
+    await worker.stop();
+  }
+  check(forked && (await goal()), "The replacement chain was not indexed");
+  const stored = await scene.sql<{ number: number; hash: string }[]>`
+    SELECT block_number::int AS number, block_hash::text AS hash
+    FROM blocks WHERE block_number > ${base} ORDER BY 1`;
+  const expected = [ordinary, withOrders, tip].map((number) => ({
+    number,
+    hash: String(BigInt(a.blocks.get(number)!.hash)),
+  }));
+  const problems = differences(expected, [...stored]);
+  check(problems.length === 0, `Stored blocks differ: ${problems.join("; ")}`);
+}
+
 const beforeReorg = () =>
   evmView(b.chainId, b.step1Blocks, 103, b.step1Finalized);
 const afterReorg = (finalized = b.step2Finalized) =>
@@ -321,6 +399,68 @@ async function starknetEvents(scene: Scene) {
   );
   check(view.continued > 0, "No read took more than one page");
   return result;
+}
+
+/**
+ * The Starknet chain loses its last blocks and then gets them back. Nothing of
+ * them may stay behind meanwhile, and the return must restore every table,
+ * including Launchy's, whose coverage starts at the first block.
+ */
+async function starknetEventsForked(scene: Scene) {
+  await seedLaunchyAnchor(scene.sql, d);
+  const { chainId, startingCursor: base, finalizedBlock: tip } = d;
+  const view = (keep: number, head: number): StarknetView => {
+    const blocks = new Map([...d.blocks].filter(([number]) => number <= keep));
+    for (let number = keep + 1; number <= head; number++) {
+      const parent = blocks.get(number - 1)!;
+      blocks.set(number, {
+        ...parent,
+        block_number: number,
+        block_hash: numberToHex((BigInt(keep) << 64n) + BigInt(number)),
+        parent_hash: parent.block_hash,
+        timestamp: parent.timestamp + 1,
+      });
+    }
+    const chain = starknetView({ ...d, blocks, finalizedBlock: head });
+    chain.events = chain.events.filter((event) => event.block_number <= keep);
+    return chain;
+  };
+  let current = view(tip, tip);
+  const tables = () => snapshotOf(scene.sql, scene.context.baseline);
+  const indexed: Snapshot[] = [];
+  const url = scene.server.rpc("/d", (request) => {
+    const answer = answerStarknet(current, request);
+    // Finality would rightly stop the fork, so it stays at the first block.
+    const [id] = (request.params ?? []) as unknown[];
+    return request.method === "starknet_getBlockWithTxHashes" &&
+      typeof id === "string" &&
+      id !== "latest"
+      ? { result: current.block(base) }
+      : answer;
+  });
+  await scene.index(
+    "starknet",
+    { ...d.env, STARKNET_RPC_URL: url },
+    { chainId, head: tip },
+    async (worker) => {
+      indexed.push(await tables());
+      for (const [keep, head] of [
+        [base, tip + 1],
+        [tip, tip + 2],
+      ]) {
+        current = view(keep, head);
+        await worker.until(`the fork up to ${head}`, () =>
+          cursorReached(scene.sql, { chainId, head, forks: 1 }),
+        );
+        indexed.push(await tables());
+      }
+      const [coverage] = await scene.sql`
+        SELECT ready FROM starknet_launchy_coverage_v1`;
+      check(coverage?.ready, "Launchy coverage did not survive the rollback");
+    },
+  );
+  const [original, emptied, restored] = indexed;
+  return { emptied, changedByReturn: differences(original, restored) };
 }
 
 /** RPC v0.9 leaves out event positions, so nothing may be indexed. */
@@ -692,12 +832,14 @@ export const SCENARIOS: Record<string, (scene: Scene) => Promise<unknown>> = {
   "evm-events": evmEvents,
   "evm-events-forked": evmEventsForked,
   "zero-seed-launch": launches,
+  "evm-limit-orders-forked-catch-up": limitOrdersForkedCatchUp,
   "evm-reset": evmReset,
   "evm-reorg": evmReorg,
   "evm-failover": evmFailover,
   "evm-crash": crash,
   "evm-finality-on-another-fork": finalityOnAnotherFork,
   "starknet-events": starknetEvents,
+  "starknet-events-forked": starknetEventsForked,
   "starknet-without-positions": starknetWithoutPositions,
   "live-eth": liveEvm("eth"),
   "live-arb": liveEvm("arb"),

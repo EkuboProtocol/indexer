@@ -91,7 +91,8 @@ pub fn assert_rollback_depth_allowed(
     fail pkg_types.IndexerError.RollbackRefused(format_rollback_refusal(refusal))
 }
 
-/// Pure check behind `assert_recovery_walk_allowed` (used directly in unit tests).
+/// Stops the stored-history recovery walk once the failed block is at or below finality or
+/// deeper than `MAX_REORG_DEPTH`.
 pub fn check_recovery_walk_allowed(
     from: pkg_types.IndexerCursor,
     before: i64,
@@ -129,26 +130,6 @@ pub fn check_recovery_walk_allowed(
             fail pkg_types.IndexerError.RollbackRefused(format_rollback_refusal(refusal))
         }
     }
-}
-
-/// Stops the stored-history recovery walk once the failed block is at or below persisted
-/// finality or deeper than `MAX_REORG_DEPTH`. Never queries DB when `before > from.order_key`.
-pub fn assert_recovery_walk_allowed(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    from: pkg_types.IndexerCursor,
-    before: i64,
-    max_reorg_depth: Option<i64>,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    if before > from.order_key {
-        return
-    }
-    let finalized = dao_load_finalized_cursor(mut conn, chain_id)?
-    let finalized_block: Option<i64> = match finalized {
-        .Some(c) => .Some(c.order_key),
-        .None => .None,
-    }
-    check_recovery_walk_allowed(from, before, finalized_block, max_reorg_depth)?
 }
 
 // ---------------------------------------------------------------------------
@@ -240,27 +221,22 @@ pub fn runtime_apply_finalize(
     dao_update_finalized_cursor(mut conn, chain_id, expected_cursor, finalized_cursor)?
 }
 
-/// Applies an `invalidate` stream message:
-/// assert rollback depth -> `BEGIN` -> `deleteOldBlockNumbers(order_key + 1)` -> `writeCursor` -> `COMMIT`.
+/// Deletes everything above `landing` and moves the cursor there, or to block zero when no
+/// stored block survived. The landing header is written too: consumers, and Launchy coverage,
+/// only trust a cursor whose head is known.
 pub fn runtime_apply_invalidate(
     mut conn: pg.Conn,
     chain_id: i64,
     expected_cursor: pkg_types.IndexerCursor,
-    invalidated_cursor: pkg_types.IndexerCursor,
+    landing: Option<pkg_types.ChainHead>,
     max_reorg_depth: Option<i64>,
 ) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    assert_rollback_depth_allowed(expected_cursor, invalidated_cursor.order_key, max_reorg_depth)?
+    let (cursor, head) = landing_cursor(landing)
+    assert_rollback_depth_allowed(expected_cursor, cursor.order_key, max_reorg_depth)?
     pkg_types.pg_begin(mut conn)?
-    try {
-        dao_delete_old_block_numbers(mut conn, chain_id, invalidated_cursor.order_key + 1i64)?
-    } catch {
-        e => {
-            pkg_types.pg_rollback_quiet(mut conn)
-            fail e
-        }
-    }
     let written = try {
-        dao_write_cursor(mut conn, chain_id, invalidated_cursor, expected_cursor, .None)?
+        dao_delete_old_block_numbers(mut conn, chain_id, cursor.order_key + 1i64)?
+        dao_write_cursor(mut conn, chain_id, cursor, expected_cursor, head)?
     } catch {
         e => {
             pkg_types.pg_rollback_quiet(mut conn)
@@ -269,6 +245,13 @@ pub fn runtime_apply_invalidate(
     }
     pkg_types.pg_commit(mut conn)?
     written
+}
+
+pub fn landing_cursor(landing: Option<pkg_types.ChainHead>) -> (pkg_types.IndexerCursor, Option<pkg_types.BlockHead>) {
+    match landing {
+        .Some(h) => (pkg_types.IndexerCursor { order_key: h.number, unique_key: .Some(h.hash) }, .Some(h.to_block_head())),
+        .None => (pkg_types.IndexerCursor { order_key: 0i64, unique_key: .None }, .None),
+    }
 }
 
 /// Begins a block transaction:

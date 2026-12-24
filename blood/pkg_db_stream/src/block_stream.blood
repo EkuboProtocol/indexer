@@ -48,6 +48,7 @@ priv fn validate_positive_opt(name: str, v: i64) fails { pkg_types.IndexerError 
 /// Initializes a `BlockStreamState`, enforcing the exact validation checks from `initStreamState`.
 pub fn init_stream_state(
     starting_cursor: pkg_types.IndexerCursor,
+    finalized: Option<pkg_types.IndexerCursor>,
     opts: BlockStreamOptions,
 ) -> BlockStreamState fails { pkg_types.IndexerError } {
     validate_positive_opt("pollIntervalMs", opts.poll_interval_ms)?
@@ -63,7 +64,7 @@ pub fn init_stream_state(
     BlockStreamState {
         cursor_block: starting_cursor.order_key,
         cursor_hash: starting_cursor.unique_key,
-        finalized: .None,
+        finalized,
         last_finalized_refresh_ms: 0i64,
         quiet_polls: 0i64,
         stale_snapshots: 0u64,
@@ -320,7 +321,7 @@ pub fn verify_recovery_candidate(
     candidate: pkg_types.IndexerCursor,
     fetched_opt: Option<pkg_types.ChainHead>,
     before: i64,
-) -> Option<pkg_types.IndexerCursor> fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.ChainHead> fails { pkg_types.IndexerError } {
     let number = candidate.order_key
     if number < 0i64 || number >= before {
         fail pkg_types.IndexerError.Rpc("Recovery cursors must descend strictly")
@@ -332,8 +333,8 @@ pub fn verify_recovery_candidate(
         fail pkg_types.IndexerError.Rpc("Could not verify recovery block ${number}")
     }
     match candidate.unique_key {
-        .None => .Some(pkg_types.IndexerCursor { order_key: number, unique_key: .Some(block.hash) }),
-        .Some(expected) => if expected == block.hash { .Some(candidate) } else { .None },
+        .Some(expected) => if expected == block.hash { .Some(block.clone_val()) } else { .None },
+        .None => .Some(block.clone_val()),
     }
 }
 
