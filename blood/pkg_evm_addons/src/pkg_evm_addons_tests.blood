@@ -175,6 +175,19 @@ priv fn push_address_20(mut out: Vec<u8>, addr: abi.Address20) {
     }
 }
 
+priv fn parse_hex_u256_exact_32(s: str, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    if s.len() != 66u64 || s.byte(0u64) != '0' || (s.byte(1u64) != 'x' && s.byte(1u64) != 'X') {
+        fail pkg_types.IndexerError.Decode("${label} is not a 32-byte hex value: ${s}")
+    }
+    let bs = try { abi.decode_hex_bytes(s)? } catch {
+        std.Malformed { .. } => fail pkg_types.IndexerError.Decode("Invalid hex for ${label}: ${s}"),
+    }
+    if bs.len() != 32u64 {
+        fail pkg_types.IndexerError.Decode("${label} must be 32 bytes: ${s}")
+    }
+    read_u256_be(bs, 0u64, label)?
+}
+
 test "limit orders take all four directions and dust take" {
     let token0 = must_addr("0x5587AF6850b9c11d6694026db0984Fe8F4f44246")?
     let token1 = must_addr("0x6D8F0CD088f341d7361878fAdC870f0D3ee39D6b")?
@@ -1001,52 +1014,7 @@ priv fn make_http_json_response(status_line: str, body: str) -> str {
     r
 }
 
-test "LimitOrders null block retry recovers from lagging RPC and fails closed on persistent null" {
-    let expected_hash = parse_hex_u256_exact_32(
-        "0x1111111111111111111111111111111111111111111111111111111111111111",
-        "expected_hash",
-    )?
-    let other_hash = parse_hex_u256_exact_32(
-        "0x2222222222222222222222222222222222222222222222222222222222222222",
-        "other_hash",
-    )?
-
-    // 1. `check_canonical_block_header` NEVER treats `.None` or mismatched block number as non-canonical:
-    //    it MUST fail closed with `IndexerError.Rpc`!
-    let null_chk = try { check_canonical_block_header(.None, 100i64, expected_hash)? }
-    assert(null_chk is .Err(_))
-
-    let wrong_num_head = pkg_types.ChainHead {
-        number: 99i64,
-        hash_hex: hex_word_64(expected_hash),
-        hash: expected_hash,
-        timestamp_ms: 1_700_000_000_000i64,
-        base_fee_per_gas: .None,
-    }
-    let wrong_num_chk = try { check_canonical_block_header(.Some(wrong_num_head), 100i64, expected_hash)? }
-    assert(wrong_num_chk is .Err(_))
-
-    // Matching number + matching hash -> canonical (`true`)
-    let canon_head = pkg_types.ChainHead {
-        number: 100i64,
-        hash_hex: hex_word_64(expected_hash),
-        hash: expected_hash,
-        timestamp_ms: 1_700_000_000_000i64,
-        base_fee_per_gas: .None,
-    }
-    assert(check_canonical_block_header(.Some(canon_head), 100i64, expected_hash)?)
-
-    // Matching number + different hash -> genuinely non-canonical (`false`)
-    let reorg_head = pkg_types.ChainHead {
-        number: 100i64,
-        hash_hex: hex_word_64(other_hash),
-        hash: other_hash,
-        timestamp_ms: 1_700_000_000_000i64,
-        base_fee_per_gas: .None,
-    }
-    assert(!check_canonical_block_header(.Some(reorg_head), 100i64, expected_hash)?)
-
-    // 2. End-to-end HTTP test: null-then-valid succeeds; persistent-null fails closed; HTTP 429 retries!
+test "a rate-limited contract read is retried" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let lo = std.sys.Ipv4Addr.from_bits(0x7f000001u32)
         let listener = std.sys.Net.listen(
@@ -1057,35 +1025,18 @@ test "LimitOrders null block retry recovers from lagging RPC and fails closed on
         let port = std.sys.Net.local_port(listener)?
         let rpc_url = "http://127.0.0.1:${port}"
 
-        let null_resp = make_http_json_response("200 OK", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}")
-        let valid_resp = make_http_json_response(
-            "200 OK",
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0x64\",\"hash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"timestamp\":\"0x6553f100\"}}",
-        )
         let rate_limit_resp = make_http_json_response("429 Too Many Requests", "{\"error\":\"rate limited\"}")
         let call_ok_resp = make_http_json_response("200 OK", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0xabcd\"}")
 
         scope {
             let server = fork {
-                // Serve 8 sequential HTTP requests:
-                // [0, 1] -> null, [2] -> valid block 100 (null-then-valid test)
-                // [3, 4, 5] -> null (persistent-null failure test with max_retries=2)
-                // [6] -> HTTP 429, [7] -> valid eth_call result (transient 429 retry test)
-                for req_idx in 0u64..8u64 {
+                for req_idx in 0u64..2u64 {
                     let acc = try { std.sys.Net.accept(listener)? }
                     if move acc is .Ok(client_in) {
                         let client = move client_in
                         let rx = std.bytes.Bytes.with_capacity(1024u64)
                         let _ = try std.sys.Net.recv_upto(client, mut rx, 1024u64)
-                        let reply = if req_idx == 2u64 {
-                            valid_resp.clone()
-                        } else if req_idx == 6u64 {
-                            rate_limit_resp.clone()
-                        } else if req_idx == 7u64 {
-                            call_ok_resp.clone()
-                        } else {
-                            null_resp.clone()
-                        }
+                        let reply = if req_idx == 0u64 { rate_limit_resp.clone() } else { call_ok_resp.clone() }
                         let reply_bytes = std.bytes.of_str(reply)
                         let _ = try std.sys.Net.send(client, reply_bytes.view_of())
                         std.sys.Net.close_quiet(move client)
@@ -1096,16 +1047,6 @@ test "LimitOrders null block retry recovers from lagging RPC and fails closed on
             let http_cfg = pkg_types.default_http_fetch_config()
             let client_chk = provide { http.DnsLookup, http.ClientFetch(http_cfg) } {
                 try {
-                    // Case A: 2 nulls followed by valid block 0x64 recovers cleanly!
-                    let recovered = rpc_fetch_block_by_number_with_retry(rpc_url, 100i64, 5u64, 10u64)?
-                    assert(recovered.number == 100i64)
-                    assert(recovered.hash == expected_hash)
-
-                    // Case B: persistent null after `max_retries=2` fails closed (never skips events)!
-                    let persistent_null = try { rpc_fetch_block_by_number_with_retry(rpc_url, 100i64, 2u64, 10u64)? }
-                    assert(persistent_null is .Err(_))
-
-                    // Case C: transient HTTP 429 in `json_rpc_post` retries with backoff and succeeds!
                     let retried_val = json_rpc_post(rpc_url, "eth_call", "[]")?
                     assert(json_as_str(retried_val) == .Some("0xabcd"))
                 }

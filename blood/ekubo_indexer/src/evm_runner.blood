@@ -431,7 +431,7 @@ pub fn record_mev_capture_v21_block_state(
 pub fn run_evm_limit_orders_startup_catch_up(
     mut conn: pg.Conn,
     chain_id: i64,
-    rpc_url: str,
+    endpoint: pkg_evm_core.EvmRpcEndpoint,
     suspect_log_count: u64,
     limit_orders_cfg: pkg_evm_addons.LimitOrdersProcessorConfig,
     cursor: pkg_types.IndexerCursor,
@@ -442,7 +442,7 @@ pub fn run_evm_limit_orders_startup_catch_up(
     wtag: str,
     env: pkg_types.EnvMap,
     cancel: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let cu_cfg = pkg_evm_addons.LimitOrdersCatchUpConfig {
         chain_id,
         limit_orders_address: limit_orders_cfg.limit_orders_address,
@@ -455,7 +455,7 @@ pub fn run_evm_limit_orders_startup_catch_up(
     }
     let .Some((deploy_block, target_block, chunk_size, entries_init)) = pkg_evm_addons.prepare_limit_orders_catch_up(
         mut conn,
-        rpc_url,
+        endpoint,
         cu_cfg,
         cursor,
     )? else {
@@ -490,7 +490,7 @@ pub fn run_evm_limit_orders_startup_catch_up(
         let chunk = pkg_evm_addons.fetch_and_decode_limit_orders_chunk(
             mut conn,
             chain_id,
-            rpc_url,
+            endpoint,
             limit_orders_cfg,
             plan,
             suspect_log_count,
@@ -512,9 +512,9 @@ pub fn run_evm_limit_orders_startup_catch_up(
             for oi in 0u64..chunk.ops.len() {
                 pkg_db_stream.dao_apply_op(mut conn, chain_id, chunk.ops[oi].clone())?
             }
-            for ei in 0u64..chunk.plan.active_emitters.len() {
-                let em = chunk.plan.active_emitters[ei]
-                pkg_evm_addons.upsert_limit_order_synced_block(mut conn, chain_id, em, chunk.plan.chunk_end)?
+            for ei in 0u64..plan.active_emitters.len() {
+                let em = plan.active_emitters[ei]
+                pkg_evm_addons.upsert_limit_order_synced_block(mut conn, chain_id, em, plan.chunk_end)?
             }
         }
         match tx_res {
@@ -524,11 +524,11 @@ pub fn run_evm_limit_orders_startup_catch_up(
                 fail e
             }
         }
-        for ei in 0u64..chunk.plan.active_emitters.len() {
-            let em = chunk.plan.active_emitters[ei]
+        for ei in 0u64..plan.active_emitters.len() {
+            let em = plan.active_emitters[ei]
             for si in 0u64..entries.len() {
                 if entries[si].emitter == em {
-                    entries[si].synced_block = .Some(chunk.plan.chunk_end)
+                    entries[si].synced_block = .Some(plan.chunk_end)
                 }
             }
         }
@@ -894,7 +894,7 @@ priv fn run_evm_locked_loop(
     run_evm_limit_orders_startup_catch_up(
         mut conn,
         chain_id,
-        rpc.current_url(),
+        rpc.current_endpoint(),
         rpc.current_suspect_log_count(),
         bundle.limit_orders_cfg,
         current_cursor,

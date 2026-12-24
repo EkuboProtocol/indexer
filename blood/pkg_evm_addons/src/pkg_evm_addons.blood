@@ -49,22 +49,6 @@ pub struct ParsedPositionId {
     pub upper: i32
 }
 
-/// Raw JSON-RPC log object as returned by `eth_getLogs`.
-@derive(Eq, Show)
-pub struct RawEvmLog {
-    pub address: abi.Address20
-    pub topics: Vec<uint.U256>
-    pub data: Vec<u8>
-    pub block_hash: uint.U256
-    pub block_hash_hex: str
-    pub block_number: i64
-    pub block_timestamp_sec: Option<u64> = .None
-    pub transaction_hash: uint.U256
-    pub transaction_index: i32
-    pub log_index: i32
-    pub removed: bool = false
-}
-
 // ---------------------------------------------------------------------------
 // Keccak256 event topics & function selectors
 // ---------------------------------------------------------------------------
@@ -89,10 +73,6 @@ pub fn hex_word_64(v: uint.U256) -> str {
     abi.format_fixed_hex_32(v.to_be_bytes())
 }
 
-pub fn hex_u64_minimal(v: u64) -> str {
-    abi.format_hex_u64(v)
-}
-
 pub fn address_from_topic_u256(topic: uint.U256) -> abi.Address20 {
     let be = topic.to_be_bytes()
     let arr: [u8; 20] = [0u8; 20]
@@ -114,33 +94,6 @@ pub fn address_from_topic_u256_strict(topic: uint.U256, label: str) -> abi.Addre
         arr[i] = be[12u64 + i]
     }
     abi.Address20 { bytes: arr }
-}
-
-pub fn parse_hex_u256_exact_32(s: str, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
-    if s.len() != 66u64 || s.byte(0u64) != '0' || (s.byte(1u64) != 'x' && s.byte(1u64) != 'X') {
-        fail pkg_types.IndexerError.Decode("${label} is not a 32-byte hex value: ${s}")
-    }
-    let bs = try { abi.decode_hex_bytes(s)? } catch {
-        std.Malformed { .. } => fail pkg_types.IndexerError.Decode("Invalid hex for ${label}: ${s}"),
-    }
-    if bs.len() != 32u64 {
-        fail pkg_types.IndexerError.Decode("${label} must be 32 bytes: ${s}")
-    }
-    read_u256_be(bs, 0u64, label)?
-}
-
-pub fn parse_hex_u256_any(s: str, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
-    try { uint.U256.parse_hex(s)? } catch {
-        std.Malformed { .. } => fail pkg_types.IndexerError.Decode("Invalid hex uint256 for ${label}: ${s}"),
-        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("Hex uint256 overflow for ${label}: ${s}"),
-    }
-}
-
-pub fn parse_hex_u64_any(s: str, label: str) -> u64 fails { pkg_types.IndexerError } {
-    let v = parse_hex_u256_any(s, label)?
-    try { v.to_u64_checked()? } catch {
-        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("Hex u64 overflow for ${label}: ${s}"),
-    }
 }
 
 pub fn parse_hex_bytes_strict(s: str, label: str) -> Vec<u8> fails { pkg_types.IndexerError } {

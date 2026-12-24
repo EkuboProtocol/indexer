@@ -242,8 +242,6 @@ pub linear struct Conn {
     priv rx_pos: u64,
     priv tx: Vec<u8>,
     priv tx_status: TxStatus,
-    priv backend_pid: u32,
-    priv secret_key: u32,
     priv inbox: AsyncInbox,
     priv io_timeout_ms: u64,
     priv max_pipeline_rx_bytes: u64,

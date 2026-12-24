@@ -509,7 +509,7 @@ priv fn graceful_shutdown_children(
 pub fn run_supervisor(
     env_in: pkg_types.EnvMap,
     base_dir: str,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
     // Keep `host_env` unmerged so child processes layer `.env.<type>.<network>` BEFORE `.env`!
     let host_env = env_in.clone_map()
     let sup_env = env_in.clone_map()

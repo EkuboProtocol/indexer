@@ -185,7 +185,7 @@ priv fn run_durable_monitor_daemon(
     m_env: pkg_types.EnvMap,
     prefix: str,
     cancel: std.tasks.CancelToken,
-) -> u8 needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     let policy = load_supervisor_restart_policy(m_env)
     let failures: u32 = 0u32
     while !cancel.is_cancelled() {

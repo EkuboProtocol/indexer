@@ -11,10 +11,7 @@ priv fn run_startup(mut c: Conn, cfg: Config, deadline_ns: u64) needs { std.sys.
     while true {
         let msg: BackendMsg = conn_read_non_async_deadline(mut c, deadline_ns)?
         match move msg {
-            .BackendKeyData { pid, secret_key } => {
-                c.backend_pid = pid
-                c.secret_key = secret_key
-            }
+            .BackendKeyData { .. } => {}
             .AuthOk => {
                 if scram is .Some(_) && !scram_verified {
                     c.closed = true
@@ -194,8 +191,6 @@ priv fn finish_connect(config: Config, move transport: Transport, is_tls: bool, 
         rx_pos: 0u64,
         tx: [],
         tx_status: .Idle,
-        backend_pid: 0u32,
-        secret_key: 0u32,
         inbox: new_async_inbox_with_key(
             config.max_queued_notices,
             config.max_queued_notifications,
