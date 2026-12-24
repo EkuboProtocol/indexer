@@ -253,6 +253,16 @@ pub fn validate_range_headers(
         pkg_types.require_block_in_range(headers[i].number, next, end.number)?
         next = headers[i].number + 1i64
     }
+    if !headers.is_empty() {
+        let last = headers[headers.len() - 1u64]
+        if last.number == end.number - 1i64 && end.parent_hash is .Some(parent) {
+            if last.hash != parent {
+                fail pkg_types.IndexerError.StaleSnapshot(
+                    "Block ${end.number} does not follow the block ${last.number} that its events were read from"
+                )
+            }
+        }
+    }
 }
 
 /// The next block under `before` from which indexing could continue: the stored block or the

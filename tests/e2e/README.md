@@ -22,6 +22,7 @@ Needs Bun, Docker and `openssl`. A full run takes under half a minute.
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `filters`                               | The contracts and events each of the 16 network configurations subscribes to                                            |
 | `evm-events`, `starknet-events`         | Every event type and the rows, triggers and notifications it leads to. Starknet reads more than one page.               |
+| `evm-unusual-events`                    | Valid events with uncommon values, each of which must be indexed without stopping the chain                             |
 | `evm-events-forked`                     | A fork that removes all of those events, then the original chain again                                                  |
 | `zero-seed-launch`                      | Launches, trades, fee claims and ownership transfers of a recorded local chain, on a fork and then without it           |
 | `evm-limit-orders-forked-catch-up`      | Limit orders placed before the cursor, read once and correctly after a fork                                             |

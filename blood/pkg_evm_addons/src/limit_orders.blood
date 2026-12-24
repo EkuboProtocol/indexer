@@ -44,7 +44,7 @@ priv const MASK_UINT112: uint.U256 = uint.U256.from_limbs([
 
 /// `keccak256("Transfer(address,address,uint256)")`
 pub fn limit_orders_manager_transfer_topic() -> uint.U256 {
-    event_topic0("Transfer(address,address,uint256)")
+    pkg_evm_core.topic0_of("Transfer(address,address,uint256)")
 }
 
 @derive(Eq, Show)
@@ -139,7 +139,7 @@ priv fn parse_take_log(data: [u8]) -> pkg_types.EvmLimitOrderTakeInsert fails { 
     require_valid_level(limit_lvl_i32, "take limitLevel")?
 
     let update_word = read_u256_be(data, 72u64, "PoolBalanceUpdate")?
-    let (delta0, delta1) = parse_pool_balance_update_word(update_word)
+    let (delta0, delta1) = pkg_evm_core.parse_pool_balance_update(update_word.to_be_bytes())
 
     let is_exact_out = amount_i256.is_negative()
     let increasing = is_exact_out != is_token1
@@ -266,7 +266,7 @@ priv fn parse_set_batch_log(
 
     let footer_offset = SET_BATCH_HEADER_BYTES + SET_BATCH_OP_BYTES * operations_count
     let update_word = read_u256_be(data, footer_offset, "PoolBalanceUpdate")?
-    let (delta0, delta1) = parse_pool_balance_update_word(update_word)
+    let (delta0, delta1) = pkg_evm_core.parse_pool_balance_update(update_word.to_be_bytes())
     let level_deltas = collect_operation_deltas(operations.view_of())
 
     pkg_types.EvmLimitOrderSetBatchInsert {
@@ -328,8 +328,8 @@ pub fn decode_limit_orders_manager_transfer(
             "LimitOrdersManager.Transfer expects empty data, got ${log.data.len()} bytes"
         )
     }
-    let from_addr = address_from_topic_u256_strict(log.topics[1u64], "Transfer.from")?
-    let to_addr = address_from_topic_u256_strict(log.topics[2u64], "Transfer.to")?
+    let from_addr = address_from_topic(log.topics[1u64], "Transfer.from")?
+    let to_addr = address_from_topic(log.topics[2u64], "Transfer.to")?
     let id = log.topics[3u64]
     .NonfungibleTokenTransfer {
         key,

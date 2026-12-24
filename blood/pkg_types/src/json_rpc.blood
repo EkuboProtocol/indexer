@@ -49,7 +49,7 @@ pub fn parse_json_rpc_reply(body: str) -> JsonRpcReply fails { IndexerError } {
 
 /// Requests rejected for load, size or an upstream failure, which can succeed on another try.
 priv fn is_transient_http_status(status: u16) -> bool {
-    status == 403u16 || status == 408u16 || status == 413u16 || status == 429u16 || status >= 500u16
+    status == 403u16 || status == 408u16 || status == 429u16 || status >= 500u16
 }
 
 priv fn is_transient_rpc_code(code: i64) -> bool {

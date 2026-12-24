@@ -43,7 +43,6 @@ pub struct StreamStarknetBlock {
 @derive(Eq, Show)
 pub enum DaoOp {
     NonfungibleTokenTransfer { key: EventKey, data: NonfungibleTokenTransfer }
-    PositionMintedWithReferrer { key: EventKey, data: PositionMintedWithReferrerInsert }
     PositionUpdated { key: EventKey, data: PositionUpdatedInsert }
     PositionUpdatedWithSyntheticProtocolFeesPaid { key: EventKey, data: PositionUpdatedInsert }
     PositionFeesCollected { key: EventKey, data: PositionFeesCollectedInsert }

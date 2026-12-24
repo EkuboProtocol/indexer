@@ -62,14 +62,10 @@ priv fn run_migrate_cli(
 }
 
 /// Self-contained PGO instrumentation workout exercising EVM & Starknet decoders,
-/// `compute_event_id`, JSON-RPC parsers, `BlockStreamState`, and price-sync/monitor logic.
+/// JSON-RPC parsers, `BlockStreamState`, and price-sync/monitor logic.
 pub fn run_pgo_self_train() -> u8 {
     let acc: i64 = 0i64
     for iter in 0i64..250i64 {
-        if (try { abi.compute_event_id(21_000_000i64 + iter, 12i32, 7i32)? }) is .Ok(eid) {
-            acc = acc ^ eid
-        }
-
         // Exercise JSON-RPC block & log parsing
         let blk_json = "{\"number\":\"0x1406f40\",\"hash\":\"0x1111111111111111111111111111111111111111111111111111111111111111\",\"parentHash\":\"0x2222222222222222222222222222222222222222222222222222222222222222\",\"timestamp\":\"0x67000000\",\"baseFeePerGas\":\"0x3b9aca00\"}"
         if (try { pkg_evm_core.parse_block_result(blk_json)? }) is .Ok(.Some(h)) {

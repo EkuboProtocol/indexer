@@ -754,6 +754,31 @@ test "zero seed launch pins and resolver guards" {
 // 3. MEVCapture v2.1 tests
 // ---------------------------------------------------------------------------
 
+priv fn encode_mev_capture_v21_config(config: pkg_types.MevCaptureV21ConfigData) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8u64 * 32u64)
+    push_u64_word(mut out, config.half_life.to_u64())
+    push_u64_word(mut out, config.slope_k.to_u64())
+    push_u64_word(mut out, config.segment_exp.to_u64())
+    push_u64_word(mut out, config.segment_width_multiplier.to_u64())
+    push_u64_word(mut out, config.j_lin.to_u64())
+    push_u256_word(mut out, config.max_fee)
+    push_u64_word(mut out, config.clamp_ticks.to_u64())
+    push_u64_word(mut out, config.m_gate.to_u64())
+    out
+}
+
+priv fn encode_mev_capture_v21_anchor(anchor: pkg_types.MevCaptureV21AnchorData) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(7u64 * 32u64)
+    push_u64_word(mut out, anchor.last_update_time.to_u64())
+    push_u64_word(mut out, anchor.l_ref_time.to_u64())
+    push_u64_word(mut out, anchor.last_pos_time.to_u64())
+    push_u64_word(mut out, anchor.l_ref_bits.to_u64())
+    push_u64_word(mut out, anchor.snap_bits.to_u64())
+    push_u64_word(mut out, anchor.l_ref_raise_time.to_u64())
+    push_u256_word(mut out, abi.I256.from_i64(anchor.anchor_x16).raw)
+    out
+}
+
 test "mev capture v21 anchor vectors round trip strictly" {
     let doc = provide { std.sys.Host } { read_json_fixture(MEV_ANCHORS_REL)? }
     let rows = j_list(doc.get("anchorUpdates")?)

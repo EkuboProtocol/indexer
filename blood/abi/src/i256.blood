@@ -191,30 +191,6 @@ pub fn to_signed_i64(val: u64, bits: u32) -> i64 {
     }
 }
 
-pub const EVENT_ID_BLOCK_LIMIT: i64 = 4_294_967_296i64
-pub const EVENT_ID_INDEX_LIMIT: i64 = 65_536i64
-pub const EVENT_ID_BASE: i64 = -9_223_372_036_854_775_807i64
-
-/// Equals PostgreSQL `compute_event_id(p_block_number int8, p_transaction_index int4, p_event_index int4)`
-/// from `migrations/00001_chain_tables/index.sql` (note PostgreSQL `block_big * 2^32::int8` also requires `block_big < 2^31`).
-pub fn compute_event_id(block_number: i64, transaction_index: i32, event_index: i32) -> i64 fails { MathError } {
-    let tx_big: i64 = transaction_index.to_i64()
-    let ev_big: i64 = event_index.to_i64()
-    if block_number < 0i64 || block_number >= 2_147_483_648i64 {
-        fail MathError.Overflow
-    }
-    if tx_big < 0i64 || tx_big >= EVENT_ID_INDEX_LIMIT {
-        fail MathError.Overflow
-    }
-    if ev_big < 0i64 || ev_big >= EVENT_ID_INDEX_LIMIT {
-        fail MathError.Overflow
-    }
-    let prod: i64 = (block_number * EVENT_ID_BLOCK_LIMIT)
-        + (tx_big * EVENT_ID_INDEX_LIMIT)
-        + ev_big
-    EVENT_ID_BASE + prod
-}
-
 /// Decodes an optional `0x`/`0X`-prefixed even-length hex string into raw bytes.
 pub fn decode_hex_bytes(s: str) -> Vec<u8> fails { std.Malformed } {
     let has_prefix = s.len() >= 2u64 && s.byte(0u64) == '0' && (s.byte(1u64) == 'x' || s.byte(1u64) == 'X')

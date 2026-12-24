@@ -27,28 +27,3 @@ test "i256 arithmetic and to_signed_i256" {
     let p = I256.parse_dec("-340282366920938463463374607431768211456")?
     assert p.to_dec_str() == "-340282366920938463463374607431768211456"
 }
-
-test "compute_event_id bit-exact sql parity" {
-    // block 0, tx 0, ev 0 -> -9223372036854775807
-    assert compute_event_id(0i64, 0i32, 0i32)? == -9_223_372_036_854_775_807i64
-    // block 1, tx 2, ev 3 -> -9223372036854775807 + 4294967296 + 131072 + 3 = -9223372032559677436
-    assert compute_event_id(1i64, 2i32, 3i32)? == -9_223_372_032_559_677_436i64
-    // block 2^31 - 1, tx 65535, ev 65535 -> 0
-    assert compute_event_id(2_147_483_647i64, 65535i32, 65535i32)? == 0i64
-    // block >= 2^31 overflows PostgreSQL int8 * 2^32::int8
-    assert (try compute_event_id(2_147_483_648i64, 0i32, 0i32)).is_err()
-    // block 25_000_000 (typical Eth mainnet), tx 42, ev 117
-    let id_a = compute_event_id(25_000_000i64, 42i32, 117i32)?
-    let id_b = compute_event_id(25_000_000i64, 42i32, 118i32)?
-    let id_c = compute_event_id(25_000_000i64, 43i32, 0i32)?
-    let id_d = compute_event_id(25_000_001i64, 0i32, 0i32)?
-    assert id_a < id_b
-    assert id_b < id_c
-    assert id_c < id_d
-
-    // Out-of-bounds indices fail closed
-    assert (try compute_event_id(-1i64, 0i32, 0i32)).is_err()
-    assert (try compute_event_id(0i64, 65536i32, 0i32)).is_err()
-    assert (try compute_event_id(0i64, 0i32, 65536i32)).is_err()
-    assert (try compute_event_id(0i64, -1i32, 0i32)).is_err()
-}

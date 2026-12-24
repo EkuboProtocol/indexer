@@ -220,6 +220,20 @@ test "rpc record validation and representable index" {
     }
     assert(bad_idx)
 
+    // A log index may carry into the bits of the transaction index, but not past 32 bits.
+    let log_indices: [(i64, i32, bool); 5] = [
+        (0i64, 0i32, true),
+        (70_000i64, 3i32, true),
+        (65_535i64, 65_535i32, true),
+        (65_536i64, 65_535i32, false),
+        (-1i64, 0i32, false),
+    ]
+    for i in 0u64..log_indices.len() {
+        let (log_index, transaction_index, fits) = log_indices[i]
+        let checked = try { pkg_types.require_representable_log_index(log_index, transaction_index, 10i64)? }
+        assert((checked is .Ok(_)) == fits)
+    }
+
     let seen_tok = Set.new<str>()
     let tok_ok = try {
         pkg_types.check_continuation_token(.None, mut seen_tok)?
@@ -291,6 +305,21 @@ test "the cursor is checked by hash, not height, and by the parent when the head
     assert(cursor_hash_named_by(st, mk_head(101i64, 101u64, 0i64)) == .Some(u256_of(100u64)))
     // Further ahead the parent says nothing about the cursor, so it has to be read
     assert(cursor_hash_named_by(st, mk_head(102i64, 102u64, 0i64)) is .None)
+}
+
+test "the end of a range must follow the events read right beneath it" {
+    let end = mk_head(105i64, 105u64, 0i64)
+    let cases: [(i64, u64, bool); 4] = [
+        (104i64, 104u64, true),
+        (104i64, 999u64, false),
+        (103i64, 999u64, true),
+        (106i64, 106u64, false),
+    ]
+    for i in 0u64..cases.len() {
+        let (number, hash, valid) = cases[i]
+        let checked = try { validate_range_headers([mk_head(number, hash, 0i64)], 101i64, end)? }
+        assert((checked is .Ok(_)) == valid)
+    }
 }
 
 test "block stream poll interval backoff" {

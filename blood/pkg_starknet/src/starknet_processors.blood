@@ -132,6 +132,7 @@ pub fn build_ordinary_filters(cfg: StarknetEventProcessorConfig) -> Vec<Starknet
     ]
 }
 
+/// The last collection by the Positions contract, which may withhold part of it next.
 @derive(Copy, Eq, Show)
 pub struct PendingPositionFeesCollected {
     pub block_number: i64
@@ -157,13 +158,11 @@ priv fn is_protocol_fee_withholding(
     pending_opt: Option<PendingPositionFeesCollected>,
     parsed: SavedBalanceEvent,
     key: pkg_types.EventKey,
-    positions_address: uint.U256,
 ) -> Option<PendingPositionFeesCollected> {
     let .Some(pending) = pending_opt else { return .None }
     if pending.block_number == key.block_number &&
        pending.transaction_index == key.transaction_index &&
        pending.transaction_hash == key.transaction_hash &&
-       parsed.key.owner == positions_address &&
        parsed.key.owner == pending.event.position_key.owner &&
        parsed.key.salt == PROTOCOL_FEES_SALT {
         .Some(pending)
@@ -175,6 +174,11 @@ priv fn is_protocol_fee_withholding(
 /// True for a non-zero amount no greater than what was collected.
 priv fn is_part_of(amount: uint.U256, collected: abi.I256) -> bool {
     !amount.is_zero() && !abi.I256.unsigned_abs(collected).lt(amount)
+}
+
+/// Core collects the fees of a position without checking its bounds, which can be any `i129`.
+priv fn bounds_can_exist(b: Bounds) -> bool {
+    (try { bounds_to_descriptor(b)? }) is .Ok(_)
 }
 
 priv fn bounds_to_descriptor(b: Bounds) -> pkg_types.BoundsDescriptor fails { pkg_types.IndexerError } {
@@ -251,6 +255,9 @@ pub fn process_starknet_event(
         }
         4u32 => {
             let (parsed, _nxt) = parse_position_fees_collected_event(data, 0u64)?
+            if parsed.delta.amount0.is_zero() && parsed.delta.amount1.is_zero() && !bounds_can_exist(parsed.position_key.bounds) {
+                return []
+            }
             ops.push(pkg_types.DaoOp.PositionFeesCollected {
                 key,
                 data: pkg_types.PositionFeesCollectedInsert {
@@ -264,12 +271,14 @@ pub fn process_starknet_event(
                     amount1: parsed.delta.amount1.wrapping_neg(),
                 },
             })
-            state.pending_position_fees_collected = .Some(PendingPositionFeesCollected {
-                block_number: key.block_number,
-                transaction_index: key.transaction_index,
-                transaction_hash: key.transaction_hash,
-                event: parsed,
-            })
+            if parsed.position_key.owner == state.config.positions_address {
+                state.pending_position_fees_collected = .Some(PendingPositionFeesCollected {
+                    block_number: key.block_number,
+                    transaction_index: key.transaction_index,
+                    transaction_hash: key.transaction_hash,
+                    event: parsed,
+                })
+            }
         }
         5u32 => {
             let (parsed, _nxt) = parse_swapped_event(data, 0u64)?
@@ -340,7 +349,6 @@ pub fn process_starknet_event(
                 state.pending_position_fees_collected,
                 parsed,
                 key,
-                state.config.positions_address,
             ) is .Some(pending) {
                 // Positions saves each token's fee at most once per collection, and never zero.
                 // Anyone else may save to the same key later in the transaction, so what was

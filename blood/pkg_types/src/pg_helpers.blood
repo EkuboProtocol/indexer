@@ -360,8 +360,13 @@ pub fn param_opt_timestamptz_ms(epoch_ms: Option<i64>) -> pg.Param {
     }
 }
 
+/// The last second of the year 9999.
+priv const MAX_TIMESTAMP_SEC: u64 = 253_402_300_799u64
+
+/// A time an event carries. Contracts accept any `uint64` where the time makes no difference, such
+/// as in the key of an order that does not exist, so times past the year 9999 are stored as its end.
 pub fn param_timestamptz_sec(epoch_sec: u64) -> pg.Param {
-    param_timestamptz_ms((epoch_sec * 1000u64).to_i64())
+    param_timestamptz_ms(std.num.min<u64>(epoch_sec, MAX_TIMESTAMP_SEC).to_i64() * 1000i64)
 }
 
 pub fn param_text_array(items: [str]) -> pg.Param {

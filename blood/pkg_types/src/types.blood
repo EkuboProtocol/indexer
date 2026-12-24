@@ -137,12 +137,6 @@ pub struct NonfungibleTokenTransfer {
 }
 
 @derive(Copy, Eq, Show)
-pub struct PositionMintedWithReferrerInsert {
-    pub token_id: uint.U256
-    pub referrer: uint.U256
-}
-
-@derive(Copy, Eq, Show)
 pub struct BoundsDescriptor {
     pub lower: i32
     pub upper: i32

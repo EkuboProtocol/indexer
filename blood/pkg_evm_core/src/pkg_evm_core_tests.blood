@@ -538,9 +538,9 @@ test "log stream discovers addresses before matching same transaction logs" {
     let mixed = try { group_logs_by_block(bad_logs, filters, Set.new<abi.Address20>())? }
     assert mixed is .Err(_)
 
-    // Index >= 65536 must fail closed
+    // An index that an event ID cannot hold must fail closed
     let bad_idx: Vec<RawEvmLog> = [
-        make_raw_log(10i64, 65_536i64, factory, [created], uint.U256.from_u64(10u64)),
+        make_raw_log(10i64, 4_294_967_296i64, factory, [created], uint.U256.from_u64(10u64)),
     ]
     let ovf = try { group_logs_by_block(bad_idx, filters, Set.new<abi.Address20>())? }
     assert ovf is .Err(_)

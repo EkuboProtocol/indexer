@@ -989,6 +989,30 @@ test "only the fee Positions withholds counts as withheld" {
     }
 }
 
+test "collecting from a position whose bounds cannot exist stores nothing" {
+    let state = StarknetEventProcessorState.new(test_processor_config())
+    // Lower bound, amount and what comes of it: an operation, nothing or an error.
+    let cases: [(str, str, Option<u64>); 3] = [
+        ("0x3c", "0x0", .Some(1u64)),
+        ("0x10000000000000000000000000", "0x0", .Some(0u64)),
+        ("0x10000000000000000000000000", "0x5", .None),
+    ]
+    for i in 0u64..cases.len() {
+        let (lower, amount, expected) = cases[i]
+        let read = try {
+            process_starknet_event(mut state, test_event_key(0i32, 0i32), 4u32, u_vec([
+                "0x300", "0x400", "0x3e8", "0x3c", "0x0",
+                "0x77", "0x999", lower.clone(), "0x0", "0x78", "0x0",
+                amount.clone(), "0x1", "0x0", "0x1",
+            ]))?.len()
+        }
+        match read {
+            .Ok(count) => { assert(expected == .Some(count)) }
+            .Err(_) => { assert(expected is .None) }
+        }
+    }
+}
+
 test "an event without its block or its position is refused, never dropped or guessed" {
     let block = "\"block_hash\":\"0x1\",\"block_number\":5"
     let position = "\"transaction_index\":0,\"event_index\":3"

@@ -647,7 +647,7 @@ pub fn decode_abi_i256(word: [u8; 32]) -> abi.I256 {
 }
 
 /// Checks canonical two's-complement sign extension in the upper bytes of a 32-byte word.
-priv fn check_signed_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
+pub fn check_signed_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
     let pad_bytes = 32u64 - byte_width
     let sign_byte = word[pad_bytes]
     let expected_pad: u8 = if (sign_byte & 0x80u8) != 0u8 { 0xffu8 } else { 0u8 }
@@ -658,7 +658,8 @@ priv fn check_signed_word_canonical(word: [u8; 32], byte_width: u64, label: str)
     }
 }
 
-priv fn check_unsigned_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
+/// Checks that the padding above an unsigned integer is zero.
+pub fn check_unsigned_word_canonical(word: [u8; 32], byte_width: u64, label: str) fails { pkg_types.IndexerError } {
     let pad_bytes = 32u64 - byte_width
     for i in 0u64..pad_bytes {
         if word[i] != 0u8 {

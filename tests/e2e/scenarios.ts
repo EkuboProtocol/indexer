@@ -1,12 +1,13 @@
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Sql } from "postgres";
-import { numberToHex, type Hex } from "viem";
+import { keccak256, numberToHex, toBytes, type Hex } from "viem";
 import {
   loadLaunches,
   loadLive,
   loadScenarios,
   type EvmBlock,
+  type RawLog,
   type SeedPoolKey,
   type StarknetFixture,
 } from "./fixtures";
@@ -340,6 +341,119 @@ async function limitOrdersForkBeneathStart(scene: Scene) {
       },
     );
   });
+}
+
+const topic = (signature: string) => keccak256(toBytes(signature));
+
+/** A log with some of the 32-byte words of its data replaced. */
+function withWords(log: RawLog, words: Record<number, bigint>): RawLog {
+  const all = log.data.slice(2).match(/.{64}/g)!;
+  for (const [i, word] of Object.entries(words))
+    all[Number(i)] = numberToHex(word, { size: 32 }).slice(2);
+  return { ...log, data: `0x${all.join("")}` };
+}
+
+/**
+ * Events that contracts allow but no real position or order makes: an order
+ * key with any time, fees of a pool that does not exist, a launch passed on by
+ * its owner while being paid, and a log so late in its block that its index
+ * needs more than 16 bits. None may stop the chain.
+ */
+async function evmUnusualEvents(scene: Scene) {
+  const { chainId, finalizedBlock: tip } = a;
+  const logs = [...a.blocks.values()].flatMap((block) => block.logs);
+  const recorded = (signature: string, emitter?: string) =>
+    logs.find(
+      (log) =>
+        log.topics[0] === topic(signature) &&
+        (!emitter || log.address.toLowerCase() === emitter.toLowerCase()),
+    )!;
+  const latest = 2n ** 64n - 1n;
+  const collected = recorded(
+    "PositionFeesCollected(address,bytes32,bytes32,uint128,uint128)",
+    a.env.CORE_V3_ADDRESS,
+  );
+  const accumulated = recorded(
+    "FeesAccumulated(bytes32,uint128,uint128)",
+    a.env.CORE_V3_ADDRESS,
+  );
+  const withdrawn = recorded(
+    "OrderProceedsWithdrawn(address,bytes32,(address,address,bytes32),uint128)",
+    a.env.TWAMM_V3_ADDRESS,
+  );
+  const withdrawnV2 = recorded(
+    "OrderProceedsWithdrawn(address,bytes32,(address,address,uint64,uint256,uint256),uint128)",
+    a.env.TWAMM_ADDRESS,
+  );
+  const config = BigInt(`0x${withdrawn.data.slice(2 + 4 * 64, 2 + 5 * 64)}`);
+  const launch = a.env.ZERO_SEED_LAUNCH_ADDRESS;
+  const claimed = recorded(
+    "CreatorFeesClaimed(bytes32,address,uint128,uint128)",
+    launch,
+  );
+  const paid = recorded(
+    "LaunchFeesClaimed(bytes32,address,address,uint128,uint128)",
+  );
+  const passedOn = logs.findLast(
+    (log) =>
+      log.topics[0] === topic("LaunchOwnerChanged(bytes32,address,address)"),
+  )!;
+  const [ownerTopic, launchTopic, , owner] = passedOn.topics;
+  const nextOwner = numberToHex(0xcafe, { size: 32 });
+  const [paidTopic, , , recipient] = paid.topics;
+  const unusual: RawLog[] = [
+    withWords(collected, { 1: 0xdeadn, 3: 0n, 4: 0n }),
+    withWords(accumulated, { 0: 0xdeadn }),
+    withWords(withdrawn, {
+      4: ((config >> 128n) << 128n) | (2n ** 128n - 1n),
+      5: 0n,
+    }),
+    withWords(withdrawnV2, { 5: latest, 6: latest, 7: 0n }),
+    claimed,
+    { ...passedOn, topics: [ownerTopic, launchTopic, owner, nextOwner] },
+    { ...paid, topics: [paidTopic, launchTopic, owner, recipient] },
+    collected,
+  ];
+  const late = unusual.length - 1;
+
+  const blocks = emptyAfter(a.blocks, tip, tip + 1);
+  const block = blocks.get(tip + 1)!;
+  block.logs = unusual.map((log, i) => ({
+    ...log,
+    blockHash: block.hash,
+    blockNumber: numberToHex(block.number),
+    blockTimestamp: numberToHex(block.timestamp),
+    transactionIndex: numberToHex(i === late ? 3 : 2),
+    logIndex: numberToHex(i === late ? 70_000 : i),
+  }));
+  const view = evmView(chainId, blocks, tip + 1, tip);
+  view.call = (key) => a.ethCalls.get(key);
+  await scene.index(
+    "evm",
+    { ...a.env, EVM_RPC_URL: scene.evm("/unusual", () => view) },
+    { chainId, head: tip + 1 },
+  );
+
+  const at = scene.sql`block_number = ${tip + 1}`;
+  const stored = await scene.sql`
+    SELECT (SELECT count(*)::int FROM position_fees_collected WHERE ${at}) AS collected,
+           (SELECT count(*)::int FROM fees_accumulated WHERE ${at}) AS accumulated,
+           (SELECT count(*)::int FROM twamm_proceeds_withdrawals
+            WHERE ${at} AND end_time = '9999-12-31T23:59:59Z') AS withdrawn,
+           (SELECT event_id = compute_event_id(${tip + 1}, 4, 70000 - 65536)
+            FROM position_fees_collected WHERE ${at}) AS carried,
+           (SELECT count(*)::int FROM zero_seed_launch_fees_paid WHERE ${at}) AS paid`;
+  const expected = {
+    collected: 1,
+    accumulated: 0,
+    withdrawn: 2,
+    carried: true,
+    paid: 1,
+  };
+  check(
+    JSON.stringify(stored[0]) === JSON.stringify(expected),
+    `Unusual events were stored as ${JSON.stringify(stored[0])}`,
+  );
 }
 
 const beforeReorg = () =>
@@ -909,6 +1023,7 @@ export const SCENARIOS: Record<string, (scene: Scene) => Promise<unknown>> = {
   "zero-seed-launch": launches,
   "evm-limit-orders-forked-catch-up": limitOrdersForkedCatchUp,
   "evm-limit-orders-fork-beneath-start": limitOrdersForkBeneathStart,
+  "evm-unusual-events": evmUnusualEvents,
   "evm-reset": evmReset,
   "evm-reorg": evmReorg,
   "evm-outage": evmOutage,

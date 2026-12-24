@@ -91,7 +91,7 @@ pub fn group_logs_by_block(
         }
         let block_number = log.block_number
         let tx_idx = pkg_types.require_representable_index(log.transaction_index, block_number, "the transaction index")?
-        let log_idx = pkg_types.require_representable_index(log.log_index, block_number, "the block-wide log index")?
+        let log_idx = pkg_types.require_representable_log_index(log.log_index, tx_idx, block_number)?
         pkg_types.record_event_identity(mut seen, block_number, log.block_hash, "${log_idx}")?
 
         let at: u64 = match block_index.get_view(block_number) {

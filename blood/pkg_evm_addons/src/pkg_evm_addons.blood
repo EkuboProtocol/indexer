@@ -1,90 +1,17 @@
-/// Shared ABI word codecs, pool-key helpers, event topic/selector derivation,
-/// filter descriptors, and JSON-RPC HTTP helpers for `pkg_evm_addons`.
+/// Shared ABI word readers and writers, function selectors, and `eth_call` for `pkg_evm_addons`.
 namespace pkg_evm_addons
 
-/// Decoded V2/V3 pool key configuration.
-@derive(Copy, Eq, Show)
-pub enum V2PoolKeyConfig {
-    Concentrated {
-        fee: u64
-        tick_spacing: i32
-        extension: abi.Address20
-    }
-    Stableswap {
-        fee: u64
-        center_tick: i32
-        amplification_factor: i32
-        extension: abi.Address20
-    }
-}
-
-pub fn V2PoolKeyConfig.extension(c: V2PoolKeyConfig) -> abi.Address20 {
-    match c {
-        .Concentrated { extension, .. } => extension,
-        .Stableswap { extension, .. } => extension,
-    }
-}
-
-pub fn V2PoolKeyConfig.fee(c: V2PoolKeyConfig) -> u64 {
-    match c {
-        .Concentrated { fee, .. } => fee,
-        .Stableswap { fee, .. } => fee,
-    }
-}
-
-/// Decoded EVM position ID (`salt`, `lower`, `upper`) matching `parsePositionId`.
-@derive(Copy, Eq, Show)
-pub struct ParsedPositionId {
-    pub salt: uint.U256
-    pub lower: i32
-    pub upper: i32
-}
-
-// ---------------------------------------------------------------------------
-// Keccak256 event topics & function selectors
-// ---------------------------------------------------------------------------
-
-pub fn event_topic0(signature: str) -> uint.U256 {
-    let bs: [u8] = signature
-    let digest = std.crypto.keccak256(bs)
-    uint.U256.from_be_bytes(digest)
-}
-
 pub fn function_selector(signature: str) -> [u8; 4] {
-    let bs: [u8] = signature
-    let digest = std.crypto.keccak256(bs)
+    let digest = std.crypto.keccak256(signature)
     [digest[0u64], digest[1u64], digest[2u64], digest[3u64]]
 }
-
-// ---------------------------------------------------------------------------
-// Byte / hex / word helpers
-// ---------------------------------------------------------------------------
 
 pub fn hex_word_64(v: uint.U256) -> str {
     abi.format_fixed_hex_32(v.to_be_bytes())
 }
 
-pub fn address_from_topic_u256(topic: uint.U256) -> abi.Address20 {
-    let be = topic.to_be_bytes()
-    let arr: [u8; 20] = [0u8; 20]
-    for i in 0u64..20u64 {
-        arr[i] = be[12u64 + i]
-    }
-    abi.Address20 { bytes: arr }
-}
-
-pub fn address_from_topic_u256_strict(topic: uint.U256, label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
-    let be = topic.to_be_bytes()
-    for i in 0u64..12u64 {
-        if be[i] != 0u8 {
-            fail pkg_types.IndexerError.Decode("${label}: address has non-zero upper bytes")
-        }
-    }
-    let arr: [u8; 20] = [0u8; 20]
-    for i in 0u64..20u64 {
-        arr[i] = be[12u64 + i]
-    }
-    abi.Address20 { bytes: arr }
+pub fn address_from_topic(topic: uint.U256, label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
+    pkg_evm_core.decode_abi_address(topic.to_be_bytes(), label)?
 }
 
 pub fn parse_hex_bytes_strict(s: str, label: str) -> Vec<u8> fails { pkg_types.IndexerError } {
@@ -99,15 +26,16 @@ pub fn parse_hex_bytes_strict(s: str, label: str) -> Vec<u8> fails { pkg_types.I
     }
 }
 
-pub fn read_u256_be(data: [u8], offset: u64, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+/// Reads the 32-byte word at `offset`.
+priv fn word_at(data: [u8], offset: u64, label: str) -> [u8; 32] fails { pkg_types.IndexerError } {
     if offset > data.len() || data.len() - offset < 32u64 {
         fail pkg_types.IndexerError.Decode("${label}: truncated 32-byte word at offset ${offset}")
     }
-    let arr: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 {
-        arr[i] = data[offset + i]
-    }
-    uint.U256.from_be_bytes(arr)
+    pkg_evm_core.read_word_32(data, offset)?
+}
+
+pub fn read_u256_be(data: [u8], offset: u64, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    uint.U256.from_be_bytes(word_at(data, offset, label)?)
 }
 
 pub fn read_address_20(data: [u8], offset: u64, label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
@@ -122,112 +50,52 @@ pub fn read_address_20(data: [u8], offset: u64, label: str) -> abi.Address20 fai
 }
 
 pub fn read_address_word_strict(data: [u8], offset: u64, label: str) -> abi.Address20 fails { pkg_types.IndexerError } {
-    let w = read_u256_be(data, offset, label)?
-    address_from_topic_u256_strict(w, label)?
+    pkg_evm_core.decode_abi_address(word_at(data, offset, label)?, label)?
+}
+
+/// Reads an unsigned integer of `byte_width` bytes, at most 8, whose padding must be zero.
+priv fn read_small_uint(data: [u8], offset: u64, byte_width: u64, label: str) -> u64 fails { pkg_types.IndexerError } {
+    let word = word_at(data, offset, label)?
+    pkg_evm_core.check_unsigned_word_canonical(word, byte_width, label)?
+    uint.U256.from_be_bytes(word).limbs[0u64]
 }
 
 pub fn read_u8_word_strict(data: [u8], offset: u64, label: str) -> u8 fails { pkg_types.IndexerError } {
-    let w = read_u256_be(data, offset, label)?
-    let be = w.to_be_bytes()
-    for i in 0u64..31u64 {
-        if be[i] != 0u8 {
-            fail pkg_types.IndexerError.Decode("${label}: non-canonical uint8 word (dirty upper bits)")
-        }
-    }
-    be[31u64]
+    read_small_uint(data, offset, 1u64, label)?.to_u8()
 }
 
 pub fn read_u32_word_strict(data: [u8], offset: u64, label: str) -> u32 fails { pkg_types.IndexerError } {
-    let w = read_u256_be(data, offset, label)?
-    let be = w.to_be_bytes()
-    for i in 0u64..28u64 {
-        if be[i] != 0u8 {
-            fail pkg_types.IndexerError.Decode("${label}: non-canonical uint32 word (dirty upper bits)")
-        }
-    }
-    let v: u32 = (be[28u64].to_u32() << 24u32)
-        | (be[29u64].to_u32() << 16u32)
-        | (be[30u64].to_u32() << 8u32)
-        | be[31u64].to_u32()
-    v
+    read_small_uint(data, offset, 4u64, label)?.to_u32()
 }
 
 pub fn read_u64_word_strict(data: [u8], offset: u64, label: str) -> u64 fails { pkg_types.IndexerError } {
-    let w = read_u256_be(data, offset, label)?
-    let be = w.to_be_bytes()
-    for i in 0u64..24u64 {
-        if be[i] != 0u8 {
-            fail pkg_types.IndexerError.Decode("${label}: non-canonical uint64 word (dirty upper bits)")
-        }
-    }
-    try { w.to_u64_checked()? } catch {
-        std.Overflow { .. } => fail pkg_types.IndexerError.Decode("${label}: uint64 overflow"),
-    }
+    read_small_uint(data, offset, 8u64, label)?
 }
 
-pub fn read_u128_word_strict(data: [u8], offset: u64, label: str) -> uint.U128 fails { pkg_types.IndexerError } {
-    let w = read_u256_be(data, offset, label)?
-    let be = w.to_be_bytes()
-    for i in 0u64..16u64 {
-        if be[i] != 0u8 {
-            fail pkg_types.IndexerError.Decode("${label}: non-canonical uint128 word (dirty upper bits)")
-        }
-    }
-    w.low_u128()
+pub fn read_u128_word_strict(data: [u8], offset: u64, label: str) -> uint.U256 fails { pkg_types.IndexerError } {
+    pkg_evm_core.decode_abi_u128(word_at(data, offset, label)?, label)?
 }
 
 pub fn read_bool_word_strict(data: [u8], offset: u64, label: str) -> bool fails { pkg_types.IndexerError } {
     let b = read_u8_word_strict(data, offset, label)?
-    if b == 0u8 {
-        false
-    } else if b == 1u8 {
-        true
-    } else {
+    if b > 1u8 {
         fail pkg_types.IndexerError.Decode("${label}: non-canonical bool word (${b})")
     }
+    b == 1u8
 }
 
 pub fn read_i32_word_strict(data: [u8], offset: u64, label: str) -> i32 fails { pkg_types.IndexerError } {
-    let w = read_u256_be(data, offset, label)?
-    let be = w.to_be_bytes()
-    let neg = (be[28u64] & 0x80u8) != 0u8
-    let pad: u8 = if neg { 0xffu8 } else { 0u8 }
-    for i in 0u64..28u64 {
-        if be[i] != pad {
-            fail pkg_types.IndexerError.Decode("${label}: non-canonical int32 word (bad sign extension)")
-        }
-    }
-    let raw_u32: u64 = (be[28u64].to_u64() << 24u64)
-        | (be[29u64].to_u64() << 16u64)
-        | (be[30u64].to_u64() << 8u64)
-        | be[31u64].to_u64()
-    abi.to_signed_i64(raw_u32, 32u32).to_i32()
+    pkg_evm_core.decode_abi_i32(word_at(data, offset, label)?, label)?
 }
 
 pub fn read_i64_word_strict(data: [u8], offset: u64, label: str) -> i64 fails { pkg_types.IndexerError } {
-    let w = read_u256_be(data, offset, label)?
-    let be = w.to_be_bytes()
-    let neg = (be[24u64] & 0x80u8) != 0u8
-    let pad: u8 = if neg { 0xffu8 } else { 0u8 }
-    for i in 0u64..24u64 {
-        if be[i] != pad {
-            fail pkg_types.IndexerError.Decode("${label}: non-canonical int64 word (bad sign extension)")
-        }
-    }
-    abi.to_signed_i64(w.limbs[0u64], 64u32)
+    let word = word_at(data, offset, label)?
+    pkg_evm_core.check_signed_word_canonical(word, 8u64, label)?
+    abi.to_signed_i64(uint.U256.from_be_bytes(word).limbs[0u64], 64u32)
 }
 
 pub fn read_i128_word_strict(data: [u8], offset: u64, label: str) -> abi.I256 fails { pkg_types.IndexerError } {
-    let w = read_u256_be(data, offset, label)?
-    let be = w.to_be_bytes()
-    let neg = (be[16u64] & 0x80u8) != 0u8
-    let pad: u8 = if neg { 0xffu8 } else { 0u8 }
-    for i in 0u64..16u64 {
-        if be[i] != pad {
-            fail pkg_types.IndexerError.Decode("${label}: non-canonical int128 word (bad sign extension)")
-        }
-    }
-    abi.to_signed_i256(w, 128u32)
+    pkg_evm_core.decode_abi_i128(word_at(data, offset, label)?, label)?
 }
 
 pub fn push_u256_word(mut out: Vec<u8>, v: uint.U256) {
@@ -241,23 +109,6 @@ pub fn push_u64_word(mut out: Vec<u8>, v: u64) {
     push_u256_word(mut out, uint.U256.from_u64(v))
 }
 
-@overflow(wrap)
-pub fn push_i64_word(mut out: Vec<u8>, v: i64) {
-    let pad: u8 = if v < 0i64 { 0xffu8 } else { 0u8 }
-    for _ in 0u64..24u64 {
-        out.push(pad)
-    }
-    let u: u64 = v.to_u64()
-    out.push(((u >> 56u64) & 0xffu64).to_u8())
-    out.push(((u >> 48u64) & 0xffu64).to_u8())
-    out.push(((u >> 40u64) & 0xffu64).to_u8())
-    out.push(((u >> 32u64) & 0xffu64).to_u8())
-    out.push(((u >> 24u64) & 0xffu64).to_u8())
-    out.push(((u >> 16u64) & 0xffu64).to_u8())
-    out.push(((u >> 8u64) & 0xffu64).to_u8())
-    out.push((u & 0xffu64).to_u8())
-}
-
 pub fn push_address_word(mut out: Vec<u8>, addr: abi.Address20) {
     for _ in 0u64..12u64 {
         out.push(0u8)
@@ -269,57 +120,6 @@ pub fn push_address_word(mut out: Vec<u8>, addr: abi.Address20) {
 
 pub fn push_bool_word(mut out: Vec<u8>, v: bool) {
     push_u64_word(mut out, if v { 1u64 } else { 0u64 })
-}
-
-// ---------------------------------------------------------------------------
-// Pool key / balance update / position id helpers
-// ---------------------------------------------------------------------------
-
-pub fn parse_pool_balance_update_word(word: uint.U256) -> (abi.I256, abi.I256) {
-    let delta1_raw = uint.U256.from_u128(word.low_u128())
-    let delta0_raw = word.shr(128u64)
-    (abi.to_signed_i256(delta0_raw, 128u32), abi.to_signed_i256(delta1_raw, 128u32))
-}
-
-pub fn parse_position_id_word(word: uint.U256) -> ParsedPositionId {
-    let upper_raw = word.limbs[0u64] & 0xffffffffu64
-    let lower_raw = (word.limbs[0u64] >> 32u64) & 0xffffffffu64
-    let salt = word.shr(64u64)
-    ParsedPositionId {
-        salt,
-        lower: abi.to_signed_i64(lower_raw, 32u32).to_i32(),
-        upper: abi.to_signed_i64(upper_raw, 32u32).to_i32(),
-    }
-}
-
-pub fn parse_v2_pool_key_config(config: uint.U256) -> V2PoolKeyConfig {
-    let ext_u256 = config.shr(96u64)
-    let extension = address_from_topic_u256(ext_u256)
-    let fee = (config.shr(32u64)).limbs[0u64]
-    let type_config = config.limbs[0u64] & 0xffffffffu64
-    let is_concentrated = (type_config & 0x80000000u64) != 0u64
-    if is_concentrated {
-        let tick_spacing = (type_config & 0x7fffffffu64).to_i32()
-        V2PoolKeyConfig.Concentrated { fee, tick_spacing, extension }
-    } else {
-        let amplification_factor = ((type_config >> 24u64) & 0x7fu64).to_i32()
-        let center_tick_24 = abi.to_signed_i64(type_config & 0xffffffu64, 24u32).to_i32()
-        V2PoolKeyConfig.Stableswap {
-            fee,
-            center_tick: center_tick_24 * 16i32,
-            amplification_factor,
-            extension,
-        }
-    }
-}
-
-pub fn to_pool_id(token0: abi.Address20, token1: abi.Address20, config: uint.U256) -> uint.U256 {
-    let buf: Vec<u8> = Vec.with_capacity(96u64)
-    push_address_word(mut buf, token0)
-    push_address_word(mut buf, token1)
-    push_u256_word(mut buf, config)
-    let digest = std.crypto.keccak256(buf.view_of())
-    uint.U256.from_be_bytes(digest)
 }
 
 /// Executes `eth_call` pinned to `{ "blockHash": block_hash_hex, "requireCanonical": true }`.
