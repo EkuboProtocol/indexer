@@ -163,11 +163,9 @@ still write a durable cursor and head, without inserting empty `blocks` rows.
 
 ### RPC endpoint consistency contract
 
-`EVM_RPC_URL` and `STARKNET_RPC_URL` take an ordered, comma-separated list of
-HTTP(S) endpoints, primary first; one URL is the common case and behaves exactly
-as a list of one. **Each entry must satisfy the
-contract below on its own**: the list is read one endpoint at a time, never
-spread across a read. Failed requests retry against the same endpoint. A read that still fails emits nothing: the stream
+`EVM_RPC_URL` and `STARKNET_RPC_URL` each take exactly one HTTP(S) endpoint; a
+comma-separated list is refused at start. A second provider cannot make the index
+more complete: a range is only as good as the one endpoint that served it. Failed requests are retried. A read that still fails emits nothing: the stream
 logs `provider read failed; backing off`, waits (doubling from the poll interval
 to `MAX_POLL_INTERVAL_MS`) and re-plans from a fresh head. After a failed range
 read, the re-plan ends no later than the lowest end that failed in the streak,
@@ -180,32 +178,9 @@ restarts per chain, each re-requesting the refused range (EKU-502). Startup
 reads (the chain ID and the stored cursor) are retried the same way, so a total
 outage does not become a restart loop either.
 
-With more than one endpoint, `blood/ekubo_indexer/src/chain_rpc.blood` sends every request to
-the current one, and changes it only at the top of a stream loop turn, before
-the plan. Plan, range read, stored-history recovery and the finality check
-therefore always share one endpoint. Picking an endpoint per request could fence one provider's logs with another's head (the A -> B -> A case
-below). To the stream, a switch between turns is a changed view between turns,
-which the cursor check already handles.
-
-- It leaves the current endpoint after a failed read, after five answers in a row that
-  contradict each other, or when that endpoint's
-  head is more than `RPC_STALE_HEAD_SECONDS` (default 120) behind the wall clock
-  -- a provider can freeze `latest` without any error (Unichain, 2026-09-30).
-- It returns to the first endpoint after `RPC_FAILBACK_MINUTES` (default 15).
-- Every switch is probed first, in both directions: the candidate must report
-  the right chain ID, a `latest` block at or above the cursor, a head no older
-  than `RPC_STALE_HEAD_SECONDS`, and, when leaving a stale head, a head ahead of
-  it. A chain halt, where every endpoint is stale, therefore does not flip
-  endpoints, and a failback to a primary still frozen below the cursor does not
-  happen. A candidate that fails its probe waits `RPC_PROBE_INTERVAL_SECONDS`
-  (default 30) before the next one.
-- Each endpoint's chain ID is verified before its first use. A wrong chain ID is
-  fatal wherever it is found; an endpoint that does not answer is only skipped,
-  so a secondary's outage cannot stop a worker whose primary is healthy.
-- `SUSPECT_LOG_COUNT` takes one value, or one per endpoint in the same order,
-  since result caps are per provider.
-- Every switch and rejected probe is logged (`switched RPC endpoint`, `RPC
-  endpoint not healthier; staying`) with the endpoint's origin only.
+The endpoint's chain ID is verified before its first use, and a wrong one is fatal. A
+provider can freeze `latest` without any error (Unichain, 2026-09-30). The worker then
+waits, and the [head freshness monitor](#head-freshness-monitor) alerts.
 
 Endpoint URLs carry the provider key, so the logger redacts them from every line
 it writes (`redact_secrets` in `blood/pkg_types/src/env_config.blood`): configured `EVM_RPC_URL` / `STARKNET_RPC_URL`
@@ -218,7 +193,7 @@ Specifically, if `eth_getLogs(fromBlock, toBlock)` is sandwiched between header
 reads for `toBlock` and both headers have the same hash, the entire range result
 must correspond to that ending block's ancestry. This includes blocks with no
 matching logs. Returning a transient different branch between matching header
-reads (A -> B -> A) violates this assumption. A single URL alone cannot enforce
+reads (A -> B -> A) violates this assumption. The worker cannot enforce
 this contract; do not put an uncoordinated multi-provider proxy behind it.
 Starknet requires the equivalent consistency for its paginated event reads.
 
@@ -254,10 +229,10 @@ unsupported indices fail before processing instead of producing wrong IDs.
 Duplicate event positions, mixed hashes for one block, events outside the requested
 range, and unhashed events in a numbered Starknet range are rejected. Starknet
 pagination rejects repeated or invalid continuation tokens. Malformed JSON-RPC
-envelopes, including mismatched response IDs, fail the read and can trigger retry or failover.
+envelopes, including mismatched response IDs, fail the read, which is then tried again.
 
-`SUSPECT_LOG_COUNT` defaults to 10,000. EVM responses with exactly that many logs
-are split and re-read; a single block still hitting the configured cap is refused
+EVM responses with exactly 10,000 logs (`SUSPECT_LOG_COUNT` in
+`blood/pkg_evm_core/src/log_stream.blood`) are split and re-read; a single block still hitting the configured cap is refused
 because completeness cannot be established. Provider range errors retain their
 cause and name `GET_LOGS_RANGE_SIZE` as the configuration knob. Starknet also
 bounds pages per range. Configure the range and cap for the provider in use.
@@ -382,9 +357,12 @@ Older entries name TypeScript files and `scripts/*.ts` that no longer exist. Com
   tables of the Starknet Launchy hand-over. Coverage now starts by itself when a chain is
   indexed from below block 15,224,896, and existing coverage keeps advancing.
   `LAUNCHY_STARTUP_PLAN` and `LAUNCHY_STARTUP_SHA256` are ignored if set.
-- `STARKNET_RPC_URL` accepts a comma-separated list with failover, like `EVM_RPC_URL`.
+- **Each chain has exactly one RPC endpoint.** `EVM_RPC_URL` no longer accepts a list, and
+  the public second endpoints of Ink and Elysium are gone from `.do/app.yaml`. Remove any
+  second URL before deploying, or the supervisor refuses to start. `RPC_STALE_HEAD_SECONDS`,
+  `RPC_FAILBACK_MINUTES`, `RPC_PROBE_INTERVAL_SECONDS` and `SUSPECT_LOG_COUNT` are gone.
 
-No operator action is needed to deploy. The previous image runs on the new schema as long
+No other operator action is needed to deploy. The previous image runs on the new schema as long
 as Launchy coverage is ready, which it is in production.
 
 ### 2026-12-24 Each block range is read once, and the TypeScript indexer is removed (no schema change)

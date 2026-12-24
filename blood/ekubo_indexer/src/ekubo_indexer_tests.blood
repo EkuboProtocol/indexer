@@ -135,17 +135,8 @@ test "a contract version with only some addresses set is refused" {
     assert(load_evm_address_group(env, names)? is .Some(_))
 }
 
-priv fn test_rpc(failback_ms: i64, now_ms: i64) -> ChainRpc {
-    ChainRpc {
-        network_type: .Evm,
-        chain_id: 4663i64,
-        endpoints: [
-            RpcEndpoint { label: "http://a.test", url: "http://a.test/a", suspect_log_count: 10_000u64 },
-            RpcEndpoint { label: "http://b.test", url: "http://b.test/b", suspect_log_count: 25_000u64 },
-        ],
-        switched_at_ms: now_ms,
-        failback_ms,
-    }
+priv fn test_rpc() -> ChainRpc {
+    ChainRpc { network_type: .Evm, chain_id: 4663i64, label: "http://a.test", url: "http://a.test/a" }
 }
 
 priv fn head_json(number: i64, seconds: i64) -> str {
@@ -158,51 +149,21 @@ priv fn head_json(number: i64, seconds: i64) -> str {
 }
 
 test "an endpoint on another chain is refused before anything it says is used" {
-    let rpc = test_rpc(1_000i64, 0i64)
+    let rpc = test_rpc()
     let refused = provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/a", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x1\"}")
         try { rpc.block(.Latest)? }
     }
     assert(refused is .Err(.Config(_)))
-    assert(!rpc.endpoints[0u64].verified)
+    assert(!rpc.verified)
 }
 
 test "a numbered read must return that block" {
-    let rpc = test_rpc(1_000i64, 0i64)
-    rpc.endpoints[0u64].verified = true
+    let rpc = test_rpc()
+    rpc.verified = true
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         http.ClientStubCtrl.on_post("/a", 200u16, head_json(100i64, 1i64))
         assert(rpc.block(.Number(100i64))?.number == 100i64)
         assert((try { rpc.block(.Number(101i64))? }) is .Err(.Rpc(_)))
-    }
-}
-
-test "the worker leaves a stale endpoint and returns only to one at the cursor" {
-    let now_ms: i64 = 10_000_000i64
-    let fresh = now_ms / 1_000i64 - 5i64
-    let rpc = test_rpc(1_000i64, now_ms)
-    // The stub answers by path, so it cannot serve both a chain ID and a block.
-    rpc.endpoints[0u64].verified = true
-    rpc.endpoints[1u64].verified = true
-    let stale: pkg_types.ChainHead = pkg_types.ChainHead {
-        number: 100i64,
-        hash_hex: "0x64",
-        hash: uint.U256.from_u64(100u64),
-        timestamp_ms: now_ms - 200_000i64,
-    }
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        http.ClientStubCtrl.on_post("/a", 200u16, head_json(100i64, fresh))
-        http.ClientStubCtrl.on_post("/b", 200u16, head_json(200i64, fresh))
-        assert(rpc.switch_if_due(100i64, false, .Some(stale), now_ms)?)
-        assert(rpc.label() == "http://b.test" && rpc.suspect_log_count() == 25_000u64)
-        // The first endpoint is behind the cursor
-        assert(!rpc.switch_if_due(150i64, false, .None, now_ms + 2_000i64)?)
-        // Asked again only after the probe interval
-        assert(!rpc.switch_if_due(90i64, false, .None, now_ms + 3_000i64)?)
-        assert(rpc.switch_if_due(90i64, false, .None, now_ms + 40_000i64)?)
-        assert(rpc.label() == "http://a.test")
-        // A failed read moves on at once
-        assert(rpc.switch_if_due(100i64, true, .None, now_ms + 41_000i64)?)
-        assert(rpc.label() == "http://b.test")
     }
 }

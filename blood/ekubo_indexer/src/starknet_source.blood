@@ -24,7 +24,7 @@ pub fn write_starknet_block_events(
     rpc_url: str,
     indexing: StarknetIndexing,
     block: pkg_types.StreamStarknetBlock,
-) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> u64 needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let state = pkg_starknet.StarknetEventProcessorState.new(indexing.config)
     let (ops, events) = pkg_starknet.process_block_events(mut state, block)?
     if pkg_starknet.block_has_launchy_events(block) {

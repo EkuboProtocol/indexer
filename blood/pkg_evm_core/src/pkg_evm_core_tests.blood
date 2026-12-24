@@ -796,24 +796,7 @@ test "v3 positions protocol fee withholding and ve33 vote weight applied" {
     assert deduped[1u64].address == other_addr
 }
 
-test "tls 1.2 curl fallback config escaping trailer parsing and error helpers" {
-    assert pkg_types.escape_curl_config_quoted("https://example.test/v1/abc\"def\\ghi\n") == "https://example.test/v1/abc\\\"def\\\\ghi\\n"
-    let parsed = pkg_types.parse_curl_status_trailer("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x38\"}\n__HTTP_STATUS__:200")
-    let .Some((code, body)) = parsed else { assert false; return }
-    assert code == 200u16
-    assert body == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x38\"}"
-
-    // Non-ASCII multibyte UTF-8 characters (`límite`, `…`, `日本語`, 4-byte emoji) right before the trailer MUST NOT trap!
-    let utf8_body = "{\"error\":\"límite excedido … 日本語 🚀\"}"
-    let parsed_utf8 = pkg_types.parse_curl_status_trailer("${utf8_body}\n__HTTP_STATUS__:429")
-    let .Some((u_code, u_body)) = parsed_utf8 else { assert false; return }
-    assert u_code == 429u16
-    assert u_body == utf8_body
-
-    assert pkg_types.parse_curl_status_trailer("no trailer límite … 🚀") is .None
-    assert pkg_types.is_tls12_server_hello_err("tls closed: Error.Alert { code: 0, at: Phase.ServerHello }") == true
-    assert pkg_types.is_tls12_server_hello_err("Error.Protocol { rule: ..., at: Phase.ServerHello }") == true
-    assert pkg_types.is_tls12_server_hello_err("connection refused") == false
+test "error previews are short and valid UTF-8" {
     assert pkg_types.sanitize_http_error_preview("  {\n  \"error\": \"Too Many Requests límite …\" \t }\n", 80u64) == "{ \"error\": \"Too Many Requests límite …\" }"
     // Truncating across multibyte UTF-8 boundaries must retreat to a valid codepoint boundary
     let trunc_utf8 = pkg_types.sanitize_http_error_preview("límite … 🚀🚀🚀🚀🚀🚀🚀", 14u64)

@@ -241,7 +241,7 @@ pub fn build_chain_worker_env(
     entry: pkg_types.ChainSupervisorEntry,
 ) -> pkg_types.EnvMap {
     let cenv = pkg_types.EnvMap.empty()
-    let system_and_shared_keys: [str; 24] = [
+    let system_and_shared_keys: [str; 20] = [
         "PATH",
         "HOME",
         "TMPDIR",
@@ -257,10 +257,6 @@ pub fn build_chain_worker_env(
         "POLL_INTERVAL_MS",
         "MAX_POLL_INTERVAL_MS",
         "QUIET_POLLS_BEFORE_BACKOFF",
-        "RPC_STALE_HEAD_SECONDS",
-        "RPC_FAILBACK_MINUTES",
-        "RPC_PROBE_INTERVAL_SECONDS",
-        "SUSPECT_LOG_COUNT",
         "GET_LOGS_RANGE_SIZE",
         "UI_MULTIPLIER_REFRESH_INTERVAL_SECONDS",
         "UI_MULTIPLIER_ABSENT_REPROBE_SECONDS",
@@ -324,7 +320,7 @@ pub fn build_supervised_worker_specs(
 pub fn preflight_validate_supervisor_specs(
     specs: [SupervisedWorkerSpec],
     base_dir: str,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) needs { std.sys.Fs, std.sys.Stdio } fails { pkg_types.IndexerError } {
     let seen_names = Map.new<str, bool>()
     for i in 0u64..specs.len() {
         let spec = specs[i]

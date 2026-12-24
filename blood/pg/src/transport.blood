@@ -711,7 +711,7 @@ priv fn tls_close(move t: TlsTransport, failed: bool) needs { std.sys.Net, std.s
     }
 }
 
-priv fn transport_try_write_terminate(mut tr: Transport, data: [u8]) needs { std.sys.Net, std.sys.Poll } {
+priv fn transport_try_write_terminate(mut tr: Transport, data: [u8]) needs { std.sys.Net } {
     if data.len() == 0u64 { return }
     let cur: Transport = move tr
     match cur {

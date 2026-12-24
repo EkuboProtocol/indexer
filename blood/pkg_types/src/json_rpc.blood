@@ -75,12 +75,11 @@ pub fn http_status_error(status: u16, url: str, body: str) -> IndexerError {
     }
 }
 
-/// Status, `Retry-After` seconds and body of one POST. An endpoint that only speaks TLS 1.2 is
-/// asked again through curl.
+/// Status, `Retry-After` seconds and body of one POST.
 priv fn post_json_once(
     url: str,
     body: str,
-) -> (u16, u64, str) needs { http.Client, std.sys.Fs, std.sys.Process } fails { IndexerError } {
+) -> (u16, u64, str) needs { http.Client } fails { IndexerError } {
     let label = rpc_origin_label(url)
     let req = try {
         http.ClientRequest.post(url)
@@ -97,13 +96,7 @@ priv fn post_json_once(
         e => fail IndexerError.Rpc("Invalid request to ${label}: ${e}"),
     }
     match (try http.Client.execute(req)) {
-        .Err(e) => {
-            if !is_tls12_server_hello_err("${e}") {
-                fail IndexerError.Rpc("Request to ${label} failed: ${e}")
-            }
-            let (status, text) = curl_tls12_json_post(url, body, label, JSON_RPC_TIMEOUT_MS)?
-            (status, 0u64, text)
-        }
+        .Err(e) => fail IndexerError.Rpc("Request to ${label} failed: ${e}"),
         .Ok(resp) => {
             let retry_after = resp.retry_after_secs() ?? 0u64
             let text = try { std.text.from_utf8(resp.body)? } catch {
@@ -120,7 +113,7 @@ pub fn json_rpc_request(
     url: str,
     method: str,
     params_json: str,
-) -> JsonRpcReply needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { IndexerError } {
+) -> JsonRpcReply needs { http.Client, std.sys.Clock } fails { IndexerError } {
     let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params_json}}"
     let attempt: u64 = 1u64
     while true {
@@ -167,7 +160,7 @@ pub fn json_rpc_result(
     url: str,
     method: str,
     params_json: str,
-) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { IndexerError } {
+) -> str needs { http.Client, std.sys.Clock } fails { IndexerError } {
     match json_rpc_request(url, method, params_json)? {
         .Result(raw) => raw,
         .Error { code, message } => fail json_rpc_error(method, code, message),
@@ -182,28 +175,19 @@ pub fn json_rpc_str(raw: str, method: str) -> str fails { IndexerError } {
     }
 }
 
-/// Reads a comma-separated list of HTTP(S) RPC URLs. Errors never repeat a URL, which can hold a key.
-pub fn require_rpc_urls(value: Option<str>, name: str) -> Vec<str> fails { IndexerError } {
-    let raw = value ?? ""
-    if trim_ws(raw).is_empty() {
+/// Reads exactly one HTTP(S) RPC URL. Errors never repeat it, because it can hold a key.
+pub fn require_rpc_url(value: Option<str>, name: str) -> str fails { IndexerError } {
+    let url = trim_ws(value ?? "")
+    if url.is_empty() {
         fail IndexerError.Config("Missing ${name}")
     }
-    let parts = raw.split(",")
-    let urls: Vec<str> = []
-    for i in 0u64..parts.len() {
-        let url = trim_ws(parts[i])
-        if url.is_empty() {
-            fail IndexerError.Config("${name} must not contain an empty entry")
-        }
-        let has_space = url.contains(" ") || url.contains("\t") || url.contains("\r") || url.contains("\n")
-        let is_http = url.starts_with("http://") || url.starts_with("https://")
-        if has_space || !is_http || (url_origin(url) is .None) {
-            fail IndexerError.Config("${name} must contain valid HTTP(S) RPC URLs")
-        }
-        if urls.contains(url) {
-            fail IndexerError.Config("${name} lists an endpoint twice")
-        }
-        urls.push(move url)
+    if url.contains(",") {
+        fail IndexerError.Config("${name} takes exactly one URL, not a list")
     }
-    urls
+    let has_space = url.contains(" ") || url.contains("\t") || url.contains("\r") || url.contains("\n")
+    let is_http = url.starts_with("http://") || url.starts_with("https://")
+    if has_space || !is_http || (url_origin(url) is .None) {
+        fail IndexerError.Config("${name} must be a valid HTTP(S) RPC URL")
+    }
+    url
 }

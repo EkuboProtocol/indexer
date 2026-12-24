@@ -383,25 +383,28 @@ async function evmReset(scene: Scene) {
   return differences(first.tables, second.tables);
 }
 
-/** The first endpoint fails every read that includes block 201. */
-async function evmFailover(scene: Scene) {
+/** The endpoint refuses log reads that reach block 201 for a while. */
+async function evmOutage(scene: Scene) {
   const view = evmView(c.chainId, c.blocks, 202, c.finalized);
   let failures = 0;
-  const first = scene.server.rpc("/c1", (request) => {
+  const url = scene.server.rpc("/c", (request) => {
     const [filter] = (request.params ?? []) as { toBlock?: string }[];
-    if (request.method === "eth_getLogs" && Number(filter.toBlock) >= 201) {
+    if (
+      failures < 12 &&
+      request.method === "eth_getLogs" &&
+      Number(filter.toBlock) >= 201
+    ) {
       failures++;
       return new Response("unavailable", { status: 503 });
     }
     return answerEvm(view, request);
   });
-  const second = scene.evm("/c2", () => view);
   const result = await scene.index(
     "evm",
-    { ...c.env, EVM_RPC_URL: `${first},${second}` },
+    { ...c.env, EVM_RPC_URL: url },
     { chainId: c.chainId, head: 202, finalized: 201 },
   );
-  check(failures > 0, "The first endpoint was never asked for block 201");
+  check(failures === 12, "The endpoint was not asked again for block 201");
   return result;
 }
 
@@ -908,7 +911,7 @@ export const SCENARIOS: Record<string, (scene: Scene) => Promise<unknown>> = {
   "evm-limit-orders-fork-beneath-start": limitOrdersForkBeneathStart,
   "evm-reset": evmReset,
   "evm-reorg": evmReorg,
-  "evm-failover": evmFailover,
+  "evm-outage": evmOutage,
   "evm-crash": crash,
   "evm-finality-on-another-fork": finalityOnAnotherFork,
   "starknet-events": starknetEvents,

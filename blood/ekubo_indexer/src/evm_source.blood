@@ -320,7 +320,7 @@ pub fn record_mev_capture_v21_block_state(
     block_hash: uint.U256,
     block_hash_hex: str,
     registered_pools: [pkg_types.MevCaptureV21PoolRef],
-) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let touched = pkg_db_stream.dao_get_mev_capture_v21_pools_touched_in_block(
         mut conn,
         chain_id,
@@ -413,7 +413,7 @@ pub fn write_evm_block_events(
     bundle: EvmIndexingBundle,
     block: pkg_types.StreamEvmBlock,
     register_mev_pools: bool,
-) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> u64 needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let registered: Vec<pkg_types.MevCaptureV21PoolRef> = []
     let .Some(ext) = bundle.mev_capture_v21_extension else {
         return apply_evm_block_ops(mut conn, chain_id, bundle, block)?

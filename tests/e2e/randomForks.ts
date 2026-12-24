@@ -1,11 +1,11 @@
 /**
  * Runs the worker against a chain that keeps reorganizing.
  *
- * Two endpoints serve random, sometimes stale views of it, fail, and return
+ * Its endpoint serves random, sometimes stale views of it, fails, and returns
  * null blocks, while the worker is killed at random. Once the chain settles,
  * the database must hold exactly the events of the chain that won.
  *
- * The endpoints keep the two promises the engine relies on, described in
+ * The endpoint keeps the two promises the engine relies on, described in
  * docs/INDEXING-ENGINE-CORRECTNESS.md: a successful log read is complete, and a
  * view that was replaced during a read does not come back in the same read.
  */
@@ -205,23 +205,19 @@ export async function runRandomForks(
   const source = new ForkingChain(random, fixture);
   let calm = false;
   let requests = 0;
-  const urls = [0, 1].map((i) => {
-    const answer = endpoint(source, random, () => calm, fixture.chainId);
-    return server.rpc(`/forks/${seed}/${i}`, (request) => {
-      requests++;
-      return answer(request);
-    });
+  const answer = endpoint(source, random, () => calm, fixture.chainId);
+  const url = server.rpc(`/forks/${seed}`, (request) => {
+    requests++;
+    return answer(request);
   });
   const env = {
     ...fixture.env,
     LOG_LEVEL: "warn",
     PG_CONNECTION_STRING: databaseUrl,
-    EVM_RPC_URL: urls.slice(0, random.between(1, 2)).join(),
+    EVM_RPC_URL: url,
     GET_LOGS_RANGE_SIZE: String(random.between(1, 20)),
     POLL_INTERVAL_MS: "10",
     MAX_POLL_INTERVAL_MS: "40",
-    RPC_STALE_HEAD_SECONDS: "1000000000",
-    RPC_PROBE_INTERVAL_SECONDS: "1",
   };
   const start = () => new Worker([binary, "evm"], env);
 

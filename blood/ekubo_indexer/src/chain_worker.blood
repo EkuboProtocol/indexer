@@ -41,7 +41,7 @@ pub fn load_worker_config(
     host_env: pkg_types.EnvMap,
     base_dir: str,
     network_type: pkg_types.NetworkType,
-) -> WorkerConfig needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) -> WorkerConfig needs { std.sys.Fs, std.sys.Stdio } fails { pkg_types.IndexerError } {
     let env = host_env.clone_map()
     pkg_types.require_deployed_rpc_url(network_type, env)?
     pkg_types.load_config(mut env, base_dir, .Some(network_type))
@@ -53,7 +53,7 @@ pub fn load_worker_config(
     }
     let chain_id = pkg_types.parse_chain_id(env.get("CHAIN_ID") ?? "")?
     let starting_block = pkg_types.env_non_negative_i64(env, "STARTING_CURSOR_BLOCK_NUMBER", 0i64)?
-    let rpc = load_chain_rpc(env, network_type, chain_id, pkg_price_monitor.now_epoch_ms())?
+    let rpc = load_chain_rpc(env, network_type, chain_id)?
     let range_blocks = pkg_types.env_positive_i64(env, "GET_LOGS_RANGE_SIZE", match network_type {
         .Evm => 1_000i64,
         .Starknet => 500i64,
@@ -62,9 +62,7 @@ pub fn load_worker_config(
     let ui_multiplier: Option<pkg_evm_addons.UiMultiplierConfig> = .None
     let contracts: ChainContracts = match network_type {
         .Evm => {
-            for i in 0u64..rpc.endpoints.len() {
-                pkg_evm_core.assert_alchemy_log_range([rpc.endpoints[i].url.clone()], range_blocks, "GET_LOGS_RANGE_SIZE")?
-            }
+            pkg_evm_core.assert_alchemy_log_range([rpc.url.clone()], range_blocks, "GET_LOGS_RANGE_SIZE")?
             let override_block: Option<i64> = match env.get_non_empty("LIMIT_ORDERS_DEPLOY_BLOCK") {
                 .None => .None,
                 .Some(_) => .Some(pkg_types.env_non_negative_i64(env, "LIMIT_ORDERS_DEPLOY_BLOCK", 0i64)?),
@@ -149,7 +147,7 @@ priv fn run_ui_multiplier_refresher(
     cfg: WorkerConfig,
     wtag: str,
     stop: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(ui) = cfg.ui_multiplier else { return }
     let absent_probed = Map.new<str, i64>()
     while !stop.is_cancelled() {
@@ -159,7 +157,7 @@ priv fn run_ui_multiplier_refresher(
                 pkg_evm_addons.run_ui_multiplier_refresh_cycle_cancellable(
                     mut conn,
                     cfg.chain_id,
-                    cfg.rpc.endpoints[0u64].url,
+                    cfg.rpc.url,
                     ui,
                     mut absent_probed,
                     pkg_price_monitor.now_epoch_ms(),
@@ -199,11 +197,11 @@ priv fn index_chain(
     wtag: str,
     watchdog: NoBlocksWatchdog,
     cancel: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let (cursor, fresh) = pkg_db_stream.open_cursor(mut conn, cfg.chain_id, cfg.starting_block)?
     log_worker_info(
         wtag,
-        "Starting ${cfg.network_type.as_str()} indexer at cursor block ${cursor.order_key} (fresh=${fresh}, rpc=${cfg.rpc.label()})",
+        "Starting ${cfg.network_type.as_str()} indexer at cursor block ${cursor.order_key} (fresh=${fresh}, rpc=${cfg.rpc.label})",
         cfg.env,
     )
     check_history_started_early_enough(mut conn, cfg, cursor.order_key, wtag)?
@@ -272,12 +270,8 @@ priv fn ChainWorker.step(
     mut w: ChainWorker,
     mut conn: pg.Conn,
     watchdog: NoBlocksWatchdog,
-) -> i64 needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) -> i64 needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let opts = w.cfg.stream
-    if w.rpc.switch_if_due(w.state.cursor.order_key, w.state.last_read_failed, w.state.last_head, pkg_price_monitor.now_epoch_ms())? {
-        pkg_db_stream.on_endpoint_switched(mut w.state)
-        log_worker_warn(w.wtag, "Switched RPC endpoint to ${w.rpc.label()} at cursor block ${w.state.cursor.order_key}", w.cfg.env)
-    }
     if w.state.cursor.unique_key is .None {
         w.recover(mut conn)?
         return 0i64
@@ -288,7 +282,6 @@ priv fn ChainWorker.step(
     }
 
     let head = w.rpc.block(.Latest)?
-    w.state.last_head = .Some(head.clone_val())
     if pkg_db_stream.at_head(w.state, head) {
         pkg_db_stream.record_progress(mut w.state)
         w.refresh_finality(mut conn)?
@@ -388,7 +381,7 @@ priv fn ChainWorker.load_discovered(
 priv fn ChainWorker.recover(
     mut w: ChainWorker,
     mut conn: pg.Conn,
-) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
     let cursor = w.state.cursor
     if cursor.unique_key is .Some(hash) {
         // One answer of a replica on another fork must not delete anything.
@@ -430,7 +423,7 @@ priv fn ChainWorker.recover(
 priv fn ChainWorker.refresh_finality(
     mut w: ChainWorker,
     mut conn: pg.Conn,
-) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
     if !pkg_db_stream.finality_refresh_due(mut w.state, w.cfg.stream, pkg_price_monitor.now_epoch_ms()) {
         return
     }
@@ -458,16 +451,15 @@ priv fn ChainWorker.read_range(
     range: pkg_db_stream.StreamWindow,
     end: pkg_types.ChainHead,
     mut discovered: Set<abi.Address20>,
-) -> Vec<ChainBlock> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> Vec<ChainBlock> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let out: Vec<ChainBlock> = []
     match w.cfg.contracts {
         .Evm(bundle) => {
             let blocks = pkg_evm_core.read_evm_range(
-                w.rpc.url(),
+                w.rpc.url,
                 bundle.processors.view_of(),
                 range.from,
                 range.to,
-                w.rpc.suspect_log_count(),
                 mut discovered,
             )?
             for i in 0u64..blocks.len() {
@@ -476,7 +468,7 @@ priv fn ChainWorker.read_range(
         }
         .Starknet(indexing) => {
             let blocks = pkg_starknet.read_starknet_range(
-                w.rpc.url(),
+                w.rpc.url,
                 indexing.filters.view_of(),
                 range.from,
                 range.to,
@@ -496,7 +488,7 @@ priv fn ChainWorker.complete_headers(
     w: ChainWorker,
     blocks: [ChainBlock],
     end: pkg_types.ChainHead,
-) -> Vec<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) -> Vec<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let named: Vec<pkg_types.ChainHead> = Vec.with_capacity(blocks.len())
     let untimed: Vec<i64> = []
     for i in 0u64..blocks.len() {
@@ -537,7 +529,7 @@ priv fn ChainWorker.write_block(
     watchdog: NoBlocksWatchdog,
     header: pkg_types.ChainHead,
     block: Option<ChainBlock>,
-) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
     let started_ms = pkg_price_monitor.now_epoch_ms()
     let chain_id = w.cfg.chain_id
     let previous = w.state.cursor
@@ -550,7 +542,7 @@ priv fn ChainWorker.write_block(
             .Evm(bundle) => {
                 if block is .Some(.Evm(b)) {
                     pkg_db_stream.dao_insert_block(mut conn, chain_id, head, get_evm_planned_events(b))?
-                    events = write_evm_block_events(mut conn, chain_id, w.rpc.url(), bundle, b, !w.mev_pools_registered)?
+                    events = write_evm_block_events(mut conn, chain_id, w.rpc.url, bundle, b, !w.mev_pools_registered)?
                 }
                 pkg_evm_addons.write_limit_orders_sync_state(
                     mut conn,
@@ -562,7 +554,7 @@ priv fn ChainWorker.write_block(
             .Starknet(indexing) => {
                 if block is .Some(.Starknet(b)) {
                     pkg_db_stream.dao_insert_block(mut conn, chain_id, head, pkg_starknet.get_planned_events(b).to_i32())?
-                    events = write_starknet_block_events(mut conn, chain_id, w.rpc.url(), indexing, b)?
+                    events = write_starknet_block_events(mut conn, chain_id, w.rpc.url, indexing, b)?
                 }
                 if indexing.launchy_enabled {
                     advance_launchy(mut conn, chain_id, previous, head)?
@@ -606,7 +598,7 @@ priv fn ChainWorker.catch_up_limit_orders(
     mut w: ChainWorker,
     mut conn: pg.Conn,
     watchdog: NoBlocksWatchdog,
-) -> bool needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) -> bool needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let .Evm(bundle) = w.cfg.contracts else { return false }
     let chain_id = w.cfg.chain_id
     let cursor = w.state.cursor
@@ -643,11 +635,10 @@ priv fn ChainWorker.catch_up_limit_orders(
     }
     let discovered = Set.new<abi.Address20>()
     let found = pkg_evm_core.read_evm_range(
-        w.rpc.url(),
+        w.rpc.url,
         missing.processors.view_of(),
         plan.chunk_start,
         to,
-        w.rpc.suspect_log_count(),
         mut discovered,
     )?
     let blocks: Vec<ChainBlock> = []

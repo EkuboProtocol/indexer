@@ -2,6 +2,8 @@
 namespace pkg_evm_core
 
 pub const MAX_ADDRESSES_PER_GET_LOGS: u64 = 1_000u64
+/// A response of exactly this size may have been cut off.
+pub const SUSPECT_LOG_COUNT: u64 = 10_000u64
 
 priv fn named_address(
     log: RawEvmLog,
@@ -131,21 +133,20 @@ pub fn group_logs_by_block(
     blocks
 }
 
-/// When `logs.len() == suspect_log_count`, sequentially bisects `[from, mid]` and `[mid + 1, to]`;
-/// if `from == to` still hits `suspect_log_count`, fails closed rather than accepting truncated logs.
+/// When `logs.len() == SUSPECT_LOG_COUNT`, sequentially bisects `[from, mid]` and `[mid + 1, to]`;
+/// if `from == to` still hits `SUSPECT_LOG_COUNT`, fails closed rather than accepting truncated logs.
 pub fn fetch_logs_checked(
     url: str,
     from_block: i64,
     to_block: i64,
     addresses: [abi.Address20],
-    suspect_log_count: u64,
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let logs = try { evm_eth_get_logs(url, from_block, to_block, addresses)? } catch {
         err => fail pkg_types.IndexerError.Rpc(
             "eth_getLogs failed for blocks ${from_block}..${to_block} (${to_block - from_block + 1i64} blocks, ${addresses.len()} addresses): ${err}"
         ),
     }
-    if logs.len() != suspect_log_count {
+    if logs.len() != SUSPECT_LOG_COUNT {
         // Each accepted leaf must respect its own bounds before concatenation.
         for i in 0u64..logs.len() {
             pkg_types.require_block_in_range(logs[i].block_number, from_block, to_block)?
@@ -161,8 +162,8 @@ pub fn fetch_logs_checked(
         )
     }
     let middle: i64 = from_block + ((to_block - from_block) / 2i64)
-    let left = fetch_logs_checked(url, from_block, middle, addresses, suspect_log_count)?
-    let right = fetch_logs_checked(url, middle + 1i64, to_block, addresses, suspect_log_count)?
+    let left = fetch_logs_checked(url, from_block, middle, addresses)?
+    let right = fetch_logs_checked(url, middle + 1i64, to_block, addresses)?
     let combined: Vec<RawEvmLog> = Vec.with_capacity(left.len() + right.len())
     for i in 0u64..left.len() {
         combined.push(left[i].clone())
@@ -179,8 +180,7 @@ pub fn fetch_logs_for_addresses(
     from_block: i64,
     to_block: i64,
     addresses: [abi.Address20],
-    suspect_log_count: u64,
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let out: Vec<RawEvmLog> = []
     let start: u64 = 0u64
     while start < addresses.len() {
@@ -189,7 +189,7 @@ pub fn fetch_logs_for_addresses(
         for j in start..end {
             chunk.push(addresses[j])
         }
-        let batch = fetch_logs_checked(url, from_block, to_block, chunk, suspect_log_count)?
+        let batch = fetch_logs_checked(url, from_block, to_block, chunk)?
         for j in 0u64..batch.len() {
             out.push(batch[j].clone())
         }
@@ -206,9 +206,8 @@ pub fn read_evm_range(
     processors: [EvmProcessor],
     from_block: i64,
     to_block: i64,
-    suspect_log_count: u64,
     mut discovered: Set<abi.Address20>,
-) -> Vec<pkg_types.StreamEvmBlock> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> Vec<pkg_types.StreamEvmBlock> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let named: Vec<abi.Address20> = []
     for i in 0u64..processors.len() {
         if processors[i].discovered_by is .None {
@@ -220,7 +219,7 @@ pub fn read_evm_range(
     for i in 0u64..known.len() {
         addresses.push(known[i])
     }
-    let logs = fetch_logs_for_addresses(url, from_block, to_block, addresses, suspect_log_count)?
+    let logs = fetch_logs_for_addresses(url, from_block, to_block, addresses)?
     if discovery_source(processors) is .Some(source) {
         let fresh: Vec<abi.Address20> = []
         let fresh_from = to_block
@@ -233,7 +232,7 @@ pub fn read_evm_range(
                 }
             }
         }
-        let more = fetch_logs_for_addresses(url, fresh_from, to_block, fresh, suspect_log_count)?
+        let more = fetch_logs_for_addresses(url, fresh_from, to_block, fresh)?
         for i in 0u64..more.len() {
             logs.push(more[i].clone())
         }

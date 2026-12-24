@@ -315,7 +315,7 @@ pub fn parse_logs_result(raw: str) -> Vec<RawEvmLog> fails { pkg_types.IndexerEr
 // Requests
 // ---------------------------------------------------------------------------
 
-pub fn evm_eth_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+pub fn evm_eth_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let raw = pkg_types.json_rpc_result(url, "eth_chainId", "[]")?
     parse_rpc_i64_hex(pkg_types.json_rpc_str(raw, "eth_chainId")?)?
 }
@@ -324,7 +324,7 @@ pub fn evm_eth_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock, std
 pub fn evm_get_block(
     url: str,
     tag: pkg_types.BlockTag,
-) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let tag_text: str = match tag {
         .Latest => "latest",
         .Finalized => "finalized",
@@ -338,7 +338,7 @@ pub fn evm_eth_get_logs(
     from_block: i64,
     to_block: i64,
     addresses: [abi.Address20],
-) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> Vec<RawEvmLog> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let from_hex = format_rpc_block_hex(from_block)?
     let to_hex = format_rpc_block_hex(to_block)?
     let params: str = "[{\"fromBlock\":\"${from_hex}\",\"toBlock\":\"${to_hex}\",\"address\":["

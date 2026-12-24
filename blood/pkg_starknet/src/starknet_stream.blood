@@ -309,7 +309,7 @@ priv fn get_events_params_json(
 // ---------------------------------------------------------------------------
 
 /// Queries `starknet_chainId` and returns the positive `i64` chain ID.
-pub fn starknet_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+pub fn starknet_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let raw = pkg_types.json_rpc_result(url, "starknet_chainId", "[]")?
     pkg_types.parse_chain_id(pkg_types.json_rpc_str(raw, "starknet_chainId")?)?
 }
@@ -318,7 +318,7 @@ pub fn starknet_chain_id(url: str) -> i64 needs { http.Client, std.sys.Clock, st
 pub fn starknet_get_block(
     url: str,
     tag: pkg_types.BlockTag,
-) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.ChainHead> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let method = "starknet_getBlockWithTxHashes"
     let params = match tag {
         .Latest => "[\"latest\"]",
@@ -341,7 +341,7 @@ pub fn starknet_get_class_hash_at(
     url: str,
     block_hash_hex: str,
     contract_address: uint.U256,
-) -> uint.U256 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> uint.U256 needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let method = "starknet_getClassHashAt"
     let params = "[{\"block_hash\":\"${block_hash_hex}\"},\"${abi.format_hex_u256(contract_address)}\"]"
     let raw = pkg_types.json_rpc_result(url, method, params)?
@@ -356,7 +356,7 @@ pub fn read_starknet_range(
     from_block: i64,
     to_block: i64,
     end_hash_hex: str,
-) -> Vec<pkg_types.StreamStarknetBlock> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> Vec<pkg_types.StreamStarknetBlock> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let method = "starknet_getEvents"
     let selectors = selector_prefilter(filters)
     let events: Vec<EmittedEvent> = []

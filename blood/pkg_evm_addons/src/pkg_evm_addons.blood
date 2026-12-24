@@ -328,7 +328,7 @@ pub fn rpc_eth_call_at_block_hash(
     to: abi.Address20,
     calldata: [u8],
     block_hash_hex: str,
-) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let to_hex = to.to_hex_lower()
     let data_hex = abi.encode_hex_prefixed(calldata)
     let params = "[{\"to\":\"${to_hex}\",\"data\":\"${data_hex}\"},{\"blockHash\":\"${block_hash_hex}\",\"requireCanonical\":true}]"

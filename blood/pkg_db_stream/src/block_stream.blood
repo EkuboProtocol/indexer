@@ -2,9 +2,6 @@
 namespace pkg_db_stream
 
 pub const MAX_STALE_SNAPSHOTS: u64 = 30u64
-/// A provider that contradicts itself this often in a row counts as failing, so that another one
-/// can take over.
-pub const STALE_SNAPSHOTS_BEFORE_FAILOVER: u64 = 5u64
 
 @derive(Copy, Eq, Show)
 pub struct BlockStreamOptions {
@@ -38,8 +35,6 @@ pub struct BlockStreamState {
     pub stale_snapshots: u64
     pub failed_reads: u64
     pub failing_since_ms: Option<i64>
-    pub last_read_failed: bool
-    pub last_head: Option<pkg_types.ChainHead>
     /// The range being read, so that a failure can shorten the next one.
     pub reading: Option<StreamWindow>
     pub range_cap: Option<i64>
@@ -75,8 +70,6 @@ pub fn init_stream_state(
         stale_snapshots: 0u64,
         failed_reads: 0u64,
         failing_since_ms: .None,
-        last_read_failed: false,
-        last_head: .None,
         reading: .None,
         range_cap: .None,
     }
@@ -217,7 +210,6 @@ pub fn backoff_after_read_failure(
         fail pkg_types.IndexerError.Timeout("Provider outage budget exceeded: ${err_msg}")
     }
     state.failed_reads += 1u64
-    state.last_read_failed = true
     let exp = if state.failed_reads > 1u64 { (state.failed_reads - 1u64).to_i64() } else { 0i64 }
     let delay = saturating_pow2_mul(opts.poll_interval_ms, exp, opts.max_poll_interval_ms)
     if delay < opts.poll_interval_ms { opts.poll_interval_ms } else { delay }
@@ -234,9 +226,6 @@ pub fn shorten_failed_range(mut state: BlockStreamState) {
 /// Increments stale snapshot streak; returns `true` if retry is permitted.
 pub fn record_stale_snapshot(mut state: BlockStreamState) -> bool {
     state.stale_snapshots += 1u64
-    if state.stale_snapshots >= STALE_SNAPSHOTS_BEFORE_FAILOVER {
-        state.last_read_failed = true
-    }
     state.stale_snapshots <= MAX_STALE_SNAPSHOTS
 }
 
@@ -246,15 +235,7 @@ pub fn record_progress(mut state: BlockStreamState) {
     state.stale_snapshots = 0u64
     state.failed_reads = 0u64
     state.failing_since_ms = .None
-    state.last_read_failed = false
     state.range_cap = .None
-}
-
-/// Forgets what the previous endpoint reported. The failure streak and the shorter range stay: two
-/// endpoints that refuse the same range would otherwise take turns at it forever.
-pub fn on_endpoint_switched(mut state: BlockStreamState) {
-    state.last_head = .None
-    state.last_read_failed = false
 }
 
 // ---------------------------------------------------------------------------

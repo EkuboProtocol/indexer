@@ -684,7 +684,7 @@ pub fn ChainlinkCatalogCache.get_or_fetch(
     }
 }
 
-priv fn rpc_call_json_result(rpc_url: str, method: str, params_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+priv fn rpc_call_json_result(rpc_url: str, method: str, params_json: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
     let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params_json}}"
     let body = post_json_text("cl1", "rpc ${method}", rpc_url, payload, PRICE_HTTP_TIMEOUT_MS)?
     let cur = std.json.Cursor.new(body)
@@ -710,7 +710,7 @@ pub fn fetch_chainlink_token_prices_via_rpc(
     chain_id: i64,
     config: ChainlinkChainConfig,
     mut verified_cache: Map<str, bool>,
-) -> (Vec<(abi.Address20, ChainlinkPriceObservation)>, Map<str, bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> (Vec<(abi.Address20, ChainlinkPriceObservation)>, Map<str, bool>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     if config.feeds.is_empty() {
         return ([], verified_cache.clone())
     }
@@ -872,7 +872,7 @@ pub fn run_chainlink_job(
     mut catalog_cache: ChainlinkCatalogCache,
     mut round_tracker: ChainlinkRoundTracker,
     mut verified_cache: Map<str, bool>,
-) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     let feeds_by_tok = Map.new<str, ChainlinkFeedConfig>()
     let feed_keys: Vec<str> = []
     for i in 0u64..cfg.feeds.len() {
@@ -1946,7 +1946,7 @@ pub fn redact_price_sync_text(text: str, cl_urls: [str], env: pkg_types.EnvMap) 
 /// + optional CoinGecko credits check. Absorbs per-job failures with logged errors.
 pub fn run_price_sync_once(
     env: pkg_types.EnvMap,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
     let cfg = load_price_sync_config(env)?
     let cl_urls = collect_chainlink_rpc_urls(cfg)
     let metas = create_price_sync_job_metas(cfg)
@@ -2243,7 +2243,7 @@ priv fn run_quoter_worker(
 pub fn run_price_sync_daemon(
     env: pkg_types.EnvMap,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { PriceSyncError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { PriceSyncError } {
     let cfg = load_price_sync_config(env)?
     let cl_urls = collect_chainlink_rpc_urls(cfg)
     let metas = create_price_sync_job_metas(cfg)

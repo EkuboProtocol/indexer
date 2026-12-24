@@ -533,7 +533,7 @@ pub fn decode_launchy_block(
     chain_id: i64,
     block: pkg_types.StreamStarknetBlock,
     rpc_url: str,
-) -> Vec<pkg_types.DaoOp> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Vec<pkg_types.DaoOp> needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let block_number = block.header.number
     let sels = launchy_selectors()
     let classes = Map.new<str, uint.U256>()

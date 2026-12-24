@@ -1,5 +1,5 @@
-/// A chain's RPC endpoints, used strictly one at a time (EKU-502) so that everything a range is
-/// checked against comes from the provider that served it.
+/// A chain's one RPC endpoint. Everything a range is checked against has to come from the provider
+/// that served it, so there is no second one to fall back to.
 namespace ekubo_indexer
 
 /// A lagging replica answers `null` for a block it does not have yet. Asking again costs much less
@@ -9,112 +9,47 @@ pub const NULL_BLOCK_RETRY_DELAY_MS: u64 = 600u64
 pub const HEADER_READS_AT_ONCE: u64 = 8u64
 
 @derive(Eq, Show)
-pub struct RpcEndpoint {
-    /// Safe to log: origin only, never the path or query that hold a key.
-    pub label: str
-    pub url: str
-    /// A log response of exactly this size may have been cut off (EVM).
-    pub suspect_log_count: u64
-    /// Whether the endpoint has been seen to serve the right chain.
-    pub verified: bool = false
-    pub next_probe_ms: i64 = 0i64
-}
-
-@derive(Eq, Show)
 pub struct ChainRpc {
     pub network_type: pkg_types.NetworkType
     pub chain_id: i64
-    pub endpoints: Vec<RpcEndpoint>
-    pub index: u64 = 0u64
-    pub switched_at_ms: i64
-    pub stale_head_ms: i64 = 120_000i64
-    pub failback_ms: i64 = 900_000i64
-    pub probe_interval_ms: i64 = 30_000i64
+    pub url: str
+    /// Safe to log: origin only, never the path or query that hold a key.
+    pub label: str
+    /// Whether the endpoint has been seen to serve the right chain.
+    pub verified: bool = false
 }
 
-/// The endpoint list of the environment, checked but not yet contacted.
+/// The configured endpoint, checked but not yet contacted.
 pub fn load_chain_rpc(
     env: pkg_types.EnvMap,
     network_type: pkg_types.NetworkType,
     chain_id: i64,
-    now_ms: i64,
 ) -> ChainRpc fails { pkg_types.IndexerError } {
     let name = match network_type {
         .Evm => "EVM_RPC_URL",
         .Starknet => "STARKNET_RPC_URL",
     }
-    let urls = pkg_types.require_rpc_urls(env.get(name), name)?
-    let limits = parse_suspect_log_counts(env.get("SUSPECT_LOG_COUNT"), urls.len())?
-    let endpoints: Vec<RpcEndpoint> = Vec.with_capacity(urls.len())
-    for i in 0u64..urls.len() {
-        endpoints.push(RpcEndpoint {
-            label: pkg_types.rpc_origin_label(urls[i]),
-            url: urls[i].clone(),
-            suspect_log_count: limits[i],
-        })
-    }
-    ChainRpc {
-        network_type,
-        chain_id,
-        endpoints,
-        switched_at_ms: now_ms,
-        stale_head_ms: pkg_types.env_positive_i64(env, "RPC_STALE_HEAD_SECONDS", 120i64)? * 1_000i64,
-        failback_ms: pkg_types.env_positive_i64(env, "RPC_FAILBACK_MINUTES", 15i64)? * 60_000i64,
-        probe_interval_ms: pkg_types.env_positive_i64(env, "RPC_PROBE_INTERVAL_SECONDS", 30i64)? * 1_000i64,
-    }
+    let url = pkg_types.require_rpc_url(env.get(name), name)?
+    ChainRpc { network_type, chain_id, label: pkg_types.rpc_origin_label(url), url }
 }
 
-/// One limit for all endpoints, or one per endpoint in the same order.
-priv fn parse_suspect_log_counts(value: Option<str>, endpoint_count: u64) -> Vec<u64> fails { pkg_types.IndexerError } {
-    let raw = value ?? ""
-    let parts = (if raw.is_empty() { "10000" } else { raw }).split(",")
-    if parts.len() != 1u64 && parts.len() != endpoint_count {
-        fail pkg_types.IndexerError.Config(
-            "SUSPECT_LOG_COUNT must have one value or one per RPC URL (${endpoint_count}), got ${parts.len()}"
-        )
-    }
-    let out: Vec<u64> = Vec.with_capacity(endpoint_count)
-    for i in 0u64..endpoint_count {
-        let v = try { std.num.parse_i64(pkg_types.trim_ws(parts[if parts.len() == 1u64 { 0u64 } else { i }]))? } catch { _e => 0i64 }
-        if v <= 0i64 {
-            fail pkg_types.IndexerError.Config("SUSPECT_LOG_COUNT entries must be positive integers, got ${raw}")
-        }
-        out.push(v.to_u64())
-    }
-    out
-}
-
-pub fn ChainRpc.url(rpc: ChainRpc) -> str { rpc.endpoints[rpc.index].url.clone() }
-pub fn ChainRpc.label(rpc: ChainRpc) -> str { rpc.endpoints[rpc.index].label.clone() }
-pub fn ChainRpc.suspect_log_count(rpc: ChainRpc) -> u64 { rpc.endpoints[rpc.index].suspect_log_count }
-
-/// Reads a block header from the current endpoint. A numbered read returns that number or fails.
+/// Reads a block header. A numbered read returns that number or fails. The endpoint has to prove
+/// its chain before anything it says is used.
 pub fn ChainRpc.block(
     mut rpc: ChainRpc,
     tag: pkg_types.BlockTag,
-) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    rpc.block_from(rpc.index, tag)?
-}
-
-/// An endpoint has to prove its chain before anything it says is used.
-priv fn ChainRpc.block_from(
-    mut rpc: ChainRpc,
-    i: u64,
-    tag: pkg_types.BlockTag,
-) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    let url = rpc.endpoints[i].url.clone()
-    let label = rpc.endpoints[i].label.clone()
-    if !rpc.endpoints[i].verified {
+) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+    if !rpc.verified {
         let served = match rpc.network_type {
-            .Evm => pkg_evm_core.evm_eth_chain_id(url)?,
-            .Starknet => pkg_starknet.starknet_chain_id(url)?,
+            .Evm => pkg_evm_core.evm_eth_chain_id(rpc.url)?,
+            .Starknet => pkg_starknet.starknet_chain_id(rpc.url)?,
         }
         if served != rpc.chain_id {
-            fail pkg_types.IndexerError.Config("RPC endpoint ${label} serves chain ID ${served}, expected ${rpc.chain_id}")
+            fail pkg_types.IndexerError.Config("RPC endpoint ${rpc.label} serves chain ID ${served}, expected ${rpc.chain_id}")
         }
-        rpc.endpoints[i].verified = true
+        rpc.verified = true
     }
-    read_block(rpc.network_type, url, label, tag)?
+    read_block(rpc.network_type, rpc.url, rpc.label, tag)?
 }
 
 priv fn read_block(
@@ -122,7 +57,7 @@ priv fn read_block(
     url: str,
     label: str,
     tag: pkg_types.BlockTag,
-) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
+) -> pkg_types.ChainHead needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     // Only a numbered block that was seen before is worth waiting for.
     let retries = if tag is .Number(_) { NULL_BLOCK_RETRIES } else { 0u64 }
     for attempt in 0u64..(retries + 1u64) {
@@ -144,13 +79,13 @@ priv fn read_block(
     fail pkg_types.IndexerError.Rpc("${label} does not have block ${tag}")
 }
 
-/// Reads the headers of `numbers`, a few at a time, from the current endpoint.
+/// Reads the headers of `numbers`, a few at a time.
 pub fn ChainRpc.headers(
     rpc: ChainRpc,
     numbers: [i64],
-) -> Vec<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { pkg_types.IndexerError } {
-    let url = rpc.url()
-    let label = rpc.label()
+) -> Vec<pkg_types.ChainHead> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let url = rpc.url.clone()
+    let label = rpc.label.clone()
     let network_type = rpc.network_type
     let out: Vec<pkg_types.ChainHead> = Vec.with_capacity(numbers.len())
     while out.len() < numbers.len() {
@@ -175,64 +110,4 @@ pub fn ChainRpc.headers(
         }
     }
     out
-}
-
-/// Whether endpoint `i` can take over: reachable, on the right chain, fresh, not behind the
-/// cursor, and past `must_pass` when the current endpoint got stuck there.
-priv fn ChainRpc.can_take_over(
-    mut rpc: ChainRpc,
-    i: u64,
-    cursor_block: i64,
-    must_pass: Option<i64>,
-    now_ms: i64,
-) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    if now_ms < rpc.endpoints[i].next_probe_ms {
-        return false
-    }
-    rpc.endpoints[i].next_probe_ms = now_ms + rpc.probe_interval_ms
-    let head = try { rpc.block_from(i, .Latest)? } catch {
-        // Serving another chain is a configuration mistake, not an outage.
-        e => if e is .Config(_) { fail e } else { return false }
-    }
-    let floor = match must_pass {
-        .Some(stuck) => std.num.max<i64>(cursor_block, stuck + 1i64),
-        .None => cursor_block,
-    }
-    head.number >= floor && now_ms - head.timestamp_ms <= rpc.stale_head_ms
-}
-
-/// Moves to another endpoint when the current one fails or its head is stale, and back to the
-/// first once it has recovered. Call it only between reads. Returns whether it moved.
-pub fn ChainRpc.switch_if_due(
-    mut rpc: ChainRpc,
-    cursor_block: i64,
-    last_read_failed: bool,
-    last_head: Option<pkg_types.ChainHead>,
-    now_ms: i64,
-) -> bool needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    let target: Option<u64> = .None
-    if rpc.index != 0u64 && now_ms - rpc.switched_at_ms >= rpc.failback_ms {
-        if rpc.can_take_over(0u64, cursor_block, .None, now_ms)? {
-            target = .Some(0u64)
-        }
-    }
-    let stuck_at: Option<i64> = match last_head {
-        .Some(h) => if now_ms - h.timestamp_ms > rpc.stale_head_ms { .Some(h.number) } else { .None },
-        .None => .None,
-    }
-    if (target is .None) && (last_read_failed || (stuck_at is .Some(_))) {
-        let must_pass = if last_read_failed { Option<i64>.None } else { stuck_at }
-        for i in 0u64..rpc.endpoints.len() {
-            if i != rpc.index && rpc.can_take_over(i, cursor_block, must_pass, now_ms)? {
-                target = .Some(i)
-                break
-            }
-        }
-    }
-    let .Some(i) = target else { return false }
-    rpc.index = i
-    rpc.switched_at_ms = now_ms
-    // Failing over again right away must not have to wait for a probe interval.
-    rpc.endpoints[i].next_probe_ms = 0i64
-    true
 }

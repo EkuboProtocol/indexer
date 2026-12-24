@@ -324,9 +324,6 @@ test "block stream outage backoff stale snapshots and recovery helpers" {
     st.reading = .Some(StreamWindow { from: 51i64, to: 90i64 })
     shorten_failed_range(mut st)
     assert(st.range_cap == .Some(70i64))
-    on_endpoint_switched(mut st)
-    assert(st.range_cap == .Some(70i64))
-    assert(!st.last_read_failed)
     assert(st.failed_reads == 3u64)
 
     // Outage budget exceeded fails Timeout
@@ -343,9 +340,8 @@ test "block stream outage backoff stale snapshots and recovery helpers" {
     assert(st.failing_since_ms is .None)
 
     // Stale snapshots allowed up to MAX_STALE_SNAPSHOTS
-    for i in 0u64..MAX_STALE_SNAPSHOTS {
+    for _i in 0u64..MAX_STALE_SNAPSHOTS {
         assert(record_stale_snapshot(mut st))
-        assert(st.last_read_failed == (i + 1u64 >= STALE_SNAPSHOTS_BEFORE_FAILOVER))
     }
     assert(!record_stale_snapshot(mut st))
     record_progress(mut st)
