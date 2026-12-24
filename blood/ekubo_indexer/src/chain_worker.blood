@@ -189,6 +189,8 @@ struct ChainWorker {
     discovered: Set<abi.Address20>
     limit_orders_behind: bool
     mev_pools_registered: bool = false
+    /// The head last seen while behind it. Good enough to plan ranges that end beneath it.
+    distant_head: Option<pkg_types.ChainHead> = .None
 }
 
 priv fn index_chain(
@@ -281,7 +283,11 @@ priv fn ChainWorker.step(
         return 0i64
     }
 
-    let head = w.rpc.block(.Latest)?
+    let head = match w.distant_head {
+        .Some(seen) => seen.clone_val(),
+        .None => w.rpc.block(.Latest)?,
+    }
+    w.distant_head = .None
     if pkg_db_stream.at_head(w.state, head) {
         pkg_db_stream.record_progress(mut w.state)
         w.refresh_finality(mut conn)?
@@ -297,6 +303,13 @@ priv fn ChainWorker.step(
         return pkg_db_stream.poll_interval_for(w.state, opts)
     }
 
+    if w.cfg.contracts is .Starknet(_) {
+        // Launchy coverage starts at the end of a range and falls with that block in a rollback.
+        // Ending one exactly here makes any rollback that deep start it again.
+        if range.from <= pkg_starknet.LAUNCHY_START && pkg_starknet.LAUNCHY_START < range.to {
+            range.to = pkg_starknet.LAUNCHY_START
+        }
+    }
     w.state.reading = .Some(range)
     let end = if range.to == head.number { head } else { w.rpc.block(.Number(range.to))? }
     let discovered = w.discovered.clone()
@@ -330,6 +343,9 @@ priv fn ChainWorker.step(
     w.discovered = move discovered
 
     if range.to < head.number {
+        if range.to + opts.max_log_range_blocks < head.number {
+            w.distant_head = .Some(head)
+        }
         return 0i64
     }
     w.refresh_finality(mut conn)?

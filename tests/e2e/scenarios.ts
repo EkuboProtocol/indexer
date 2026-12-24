@@ -652,7 +652,10 @@ async function starknetEventsForked(scene: Scene) {
   return { emptied, changedByReturn: differences(original, restored) };
 }
 
-/** Passing Launchy's first block, even with nothing in it, starts its coverage. */
+/**
+ * Passing Launchy's first block, even with nothing in it, starts its coverage.
+ * A fork of the next blocks, down to a finalized one, must not end it.
+ */
 async function starknetLaunchyFromStart(scene: Scene) {
   const launchyStart = 15224896;
   const head = launchyStart + 2;
@@ -660,24 +663,46 @@ async function starknetLaunchyFromStart(scene: Scene) {
   const blocks = new Map(
     Array.from({ length: 6 }, (_, i) => head - i).map((number) => [
       number,
-      {
-        ...recorded,
-        block_number: number,
-        block_hash: numberToHex(number),
-        parent_hash: numberToHex(number - 1),
-      },
+      { ...recorded, block_number: number },
     ]),
   );
-  const view = starknetView({ ...d, blocks, finalizedBlock: head });
-  view.events = [];
+  const viewOf = (fork: number) => {
+    const hash = (n: number) => numberToHex(n === head ? n + fork : n);
+    const view = starknetView({
+      ...d,
+      blocks: new Map(
+        [...blocks].map(([n, block]) => [
+          n,
+          { ...block, block_hash: hash(n), parent_hash: hash(n - 1) },
+        ]),
+      ),
+      finalizedBlock: head,
+    });
+    view.events = [];
+    return view;
+  };
+  let view = viewOf(0);
   await scene.index(
     "starknet",
     {
       ...d.env,
       STARTING_CURSOR_BLOCK_NUMBER: String(launchyStart - 2),
-      STARKNET_RPC_URL: scene.starknet("/d", view),
+      STARKNET_RPC_URL: scene.server.rpc("/d", (request) =>
+        request.params?.[0] === "l1_accepted"
+          ? { result: view.block(head - 1) }
+          : answerStarknet(view, request),
+      ),
     },
-    { chainId: d.chainId, head },
+    { chainId: d.chainId, head, finalized: head - 1 },
+    async (worker) => {
+      view = viewOf(2 ** 30);
+      await worker.until("the other fork", () =>
+        scene.sql`SELECT 1 FROM indexer_cursor
+          WHERE unique_key = ${String(BigInt((view.block(head) as { block_hash: Hex }).block_hash))}`.then(
+          (rows) => rows.length === 1,
+        ),
+      );
+    },
   );
   return [
     ...(await scene.sql`
