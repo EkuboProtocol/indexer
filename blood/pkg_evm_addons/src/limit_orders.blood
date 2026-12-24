@@ -412,13 +412,14 @@ pub fn limit_orders_deploy_block_for_chain(chain_id: i64) -> Option<i64> {
 }
 
 pub fn configured_limit_orders_emitters(cfg: LimitOrdersProcessorConfig) -> Vec<abi.Address20> {
-    let .Some(lo) = cfg.limit_orders_address else {
-        return []
+    let out: Vec<abi.Address20> = []
+    if cfg.limit_orders_address is .Some(orders) {
+        out.push(orders)
     }
-    match cfg.limit_orders_manager_address {
-        .Some(mgr) => [lo, mgr],
-        .None => [lo],
+    if cfg.limit_orders_manager_address is .Some(manager) {
+        out.push(manager)
     }
+    out
 }
 
 pub fn resolve_limit_orders_deploy_block(

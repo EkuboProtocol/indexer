@@ -427,6 +427,12 @@ test "limit orders manager transfer collision and catch up planning" {
     }
     let filters = limit_orders_processors(good_cfg)?
     assert filters.len() == 2u64
+    assert configured_limit_orders_emitters(good_cfg) == [lo, mgr]
+    let manager_only = LimitOrdersProcessorConfig {
+        limit_orders_address: .None,
+        limit_orders_manager_address: .Some(mgr),
+    }
+    assert configured_limit_orders_emitters(manager_only) == [mgr]
     assert filters[0u64].strict
     assert filters[0u64].topics.is_empty()
     assert !filters[1u64].strict

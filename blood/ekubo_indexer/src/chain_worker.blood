@@ -290,7 +290,7 @@ priv fn ChainWorker.step(
     let head = w.rpc.block(.Latest)?
     w.state.last_head = .Some(head.clone_val())
     if pkg_db_stream.at_head(w.state, head) {
-        pkg_db_stream.record_good_read(mut w.state)
+        pkg_db_stream.record_progress(mut w.state)
         w.refresh_finality(mut conn)?
         w.state.quiet_polls += 1i64
         return pkg_db_stream.poll_interval_for(w.state, opts)
@@ -310,7 +310,8 @@ priv fn ChainWorker.step(
     let blocks = w.read_range(range, end, mut discovered)?
     let headers = w.complete_headers(blocks.view_of(), end)?
     pkg_db_stream.validate_range_headers(headers.view_of(), range.from, end)?
-    let cursor_hash = match pkg_db_stream.cursor_hash_named_by(w.state, end) {
+    let first = if headers.is_empty() { end } else { headers[0u64] }
+    let cursor_hash = match pkg_db_stream.cursor_hash_named_by(w.state, first) {
         .Some(parent) => parent,
         .None => w.rpc.block(.Number(w.state.cursor.order_key))?.hash,
     }
@@ -322,7 +323,6 @@ priv fn ChainWorker.step(
         return opts.poll_interval_ms
     }
     w.state.reading = .None
-    pkg_db_stream.record_good_read(mut w.state)
 
     // Every block with events, then the end of the range, so that the cursor covers all of it.
     for i in 0u64..blocks.len() {
@@ -413,9 +413,14 @@ priv fn ChainWorker.recover(
         if cursor.unique_key is .Some(_) {
             log_worker_warn(w.wtag, "Block ${cursor.order_key} was replaced; rolling back to block ${landing.number}", w.cfg.env)
         }
-        let landed = pkg_db_stream.rollback_cursor(mut conn, w.cfg.chain_id, cursor, landing, w.cfg.max_reorg_depth)?
+        // Nothing stored proves that history read beneath the starting block is on this chain.
+        let unproven = candidate.unique_key is .None
+        let landed = pkg_db_stream.rollback_cursor(mut conn, w.cfg.chain_id, cursor, landing, unproven, w.cfg.max_reorg_depth)?
         pkg_db_stream.rollback_to(mut w.state, landed)
         w.mev_pools_registered = false
+        if unproven {
+            w.limit_orders_behind = w.cfg.network_type == .Evm
+        }
         w.load_discovered(mut conn)?
         return
     }
@@ -534,7 +539,6 @@ priv fn ChainWorker.write_block(
     block: Option<ChainBlock>,
 ) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let started_ms = pkg_price_monitor.now_epoch_ms()
-    watchdog.touch(started_ms)
     let chain_id = w.cfg.chain_id
     let previous = w.state.cursor
     let cursor = pkg_types.IndexerCursor { order_key: header.number, unique_key: .Some(header.hash) }
@@ -578,6 +582,8 @@ priv fn ChainWorker.write_block(
     }
     pkg_types.pg_commit(mut conn)?
     w.state.cursor = cursor
+    pkg_db_stream.record_progress(mut w.state)
+    watchdog.touch(pkg_price_monitor.now_epoch_ms())
     if block is .Some(_) {
         w.mev_pools_registered = true
     }
@@ -653,8 +659,6 @@ priv fn ChainWorker.catch_up_limit_orders(
         fail pkg_types.IndexerError.StaleSnapshot("Cursor block ${cursor.order_key} was replaced during the LimitOrders catch-up")
     }
     w.state.reading = .None
-    pkg_db_stream.record_good_read(mut w.state)
-    watchdog.touch(pkg_price_monitor.now_epoch_ms())
 
     pkg_types.pg_begin(mut conn)?
     try {
@@ -673,5 +677,7 @@ priv fn ChainWorker.catch_up_limit_orders(
         }
     }
     pkg_types.pg_commit(mut conn)?
+    pkg_db_stream.record_progress(mut w.state)
+    watchdog.touch(pkg_price_monitor.now_epoch_ms())
     true
 }

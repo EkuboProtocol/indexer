@@ -25,6 +25,7 @@ Needs Bun, Docker and `openssl`. A full run takes under half a minute.
 | `evm-events-forked`                     | A fork that removes all of those events, then the original chain again                                                 |
 | `zero-seed-launch`                      | Launches, trades, fee claims and ownership transfers of a recorded local chain, on a fork and then without it          |
 | `evm-limit-orders-forked-catch-up`      | Limit orders placed before the cursor, read once and correctly after a fork                                            |
+| `evm-limit-orders-fork-beneath-start`   | A fork beneath the starting block, after which limit order history is read again                                       |
 | `evm-reorg`                             | An empty tip, then a two-block reorg                                                                                   |
 | `evm-reset`                             | Re-indexing after `reset_indexer_cursor`                                                                               |
 | `evm-failover`                          | An endpoint that fails partway through a range                                                                         |

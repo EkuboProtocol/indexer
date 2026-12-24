@@ -165,12 +165,14 @@ pub fn open_cursor(
 
 /// Deletes everything above `landing` and moves the cursor there. The landing header is written
 /// too: consumers, and Launchy coverage, only trust a cursor whose head is known. A cursor without
-/// a hash has indexed nothing yet, so taking its first hash announces no head.
+/// a hash has indexed nothing yet, so taking its first hash announces no head. `forget_catch_up`
+/// makes limit order history beneath the cursor be read again.
 pub fn rollback_cursor(
     mut conn: pg.Conn,
     chain_id: i64,
     cursor: pkg_types.IndexerCursor,
     landing: pkg_types.ChainHead,
+    forget_catch_up: bool,
     max_reorg_depth: Option<i64>,
 ) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let landed = pkg_types.IndexerCursor { order_key: landing.number, unique_key: .Some(landing.hash) }
@@ -180,6 +182,14 @@ pub fn rollback_cursor(
     try {
         dao_delete_old_block_numbers(mut conn, chain_id, landing.number + 1i64)?
         dao_write_cursor(mut conn, chain_id, landed, cursor, head)?
+        if forget_catch_up {
+            let _ = dao_exec_checked(
+                mut conn,
+                "DELETE FROM limit_order_sync_state WHERE chain_id = $1",
+                [pkg_types.param_i64(chain_id)],
+                "forgetLimitOrderCatchUp",
+            )?
+        }
     } catch {
         e => {
             pkg_types.pg_rollback_quiet(mut conn)

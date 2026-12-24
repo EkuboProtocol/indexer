@@ -1517,7 +1517,7 @@ pub fn dao_zero_seed_launch_catch_up_problem(
         pkg_types.param_numeric_u256(core_address),
         pkg_types.param_numeric_u256(extension),
     ]
-    let sql = "SELECT EXISTS (SELECT 1 FROM extension_registrations WHERE chain_id = $1 AND emitter = $2 AND pool_extension = $3) AS registered, (SELECT COUNT(*) FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $2 AND pk.pool_extension = $3 AND NOT EXISTS (SELECT 1 FROM zero_seed_launch_pool_keys z WHERE z.pool_key_id = pk.pool_key_id)) AS missing"
+    let sql = "SELECT EXISTS (SELECT 1 FROM extension_registrations WHERE chain_id = $1 AND emitter = $2 AND pool_extension = $3) AS registered, (SELECT COUNT(*) FROM pool_keys pk WHERE pk.chain_id = $1 AND pk.core_address = $2 AND pk.pool_extension = $3 AND EXISTS (SELECT 1 FROM pool_states s WHERE s.pool_key_id = pk.pool_key_id) AND NOT EXISTS (SELECT 1 FROM zero_seed_launch_pool_keys z WHERE z.pool_key_id = pk.pool_key_id)) AS missing"
     let res = dao_query_checked(mut conn, sql, params, "zeroSeedLaunchCatchUpProblem")?
     if res.rows.is_empty() {
         return .Some("Failed to check ZeroSeedLaunch registration state")

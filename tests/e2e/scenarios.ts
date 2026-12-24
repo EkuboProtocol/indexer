@@ -305,6 +305,43 @@ async function limitOrdersForkedCatchUp(scene: Scene) {
   check(problems.length === 0, `Stored blocks differ: ${problems.join("; ")}`);
 }
 
+/**
+ * A fork that reaches beneath the starting block of a database without stored
+ * blocks. Limit order history read there belongs to the old chain, so it has to
+ * be read again.
+ */
+async function limitOrdersForkBeneathStart(scene: Scene) {
+  const { chainId, startingCursor: base, finalizedBlock: tip } = a;
+  const start = base + 2;
+  const deployed = base - 1;
+  const root = { ...a.blocks.get(deployed)!, number: deployed - 1, logs: [] };
+  const empty = emptyAfter(new Map([[root.number, root]]), root.number, tip);
+  let view = evmView(chainId, empty, tip, 0);
+  const {
+    MEV_CAPTURE_V21_V3_ADDRESS: _,
+    ZERO_SEED_LAUNCH_ADDRESS: __,
+    ZERO_SEED_LAUNCH_RUNTIME_CODEHASH: ___,
+    ...rest
+  } = a.env;
+  const env = {
+    ...rest,
+    STARTING_CURSOR_BLOCK_NUMBER: String(start),
+    LIMIT_ORDERS_DEPLOY_BLOCK: String(deployed),
+    EVM_RPC_URL: scene.evm("/orders", () => view),
+  };
+  await scene.index("evm", env, { chainId, head: tip }, async (worker) => {
+    view = evmView(chainId, emptyAfter(a.blocks, start, tip), tip, 0);
+    await worker.until(
+      "the limit orders of the replacement chain",
+      async () => {
+        const stored = await scene.sql`SELECT 1 FROM blocks
+        WHERE block_number = ${start} AND block_hash = ${String(BigInt(a.blocks.get(start)!.hash))}`;
+        return stored.length === 1;
+      },
+    );
+  });
+}
+
 const beforeReorg = () =>
   evmView(b.chainId, b.step1Blocks, 103, b.step1Finalized);
 const afterReorg = (finalized = b.step2Finalized) =>
@@ -868,6 +905,7 @@ export const SCENARIOS: Record<string, (scene: Scene) => Promise<unknown>> = {
   "evm-events-forked": evmEventsForked,
   "zero-seed-launch": launches,
   "evm-limit-orders-forked-catch-up": limitOrdersForkedCatchUp,
+  "evm-limit-orders-fork-beneath-start": limitOrdersForkBeneathStart,
   "evm-reset": evmReset,
   "evm-reorg": evmReorg,
   "evm-failover": evmFailover,

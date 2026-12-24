@@ -187,7 +187,8 @@ therefore always share one endpoint. Picking an endpoint per request could fence
 below). To the stream, a switch between turns is a changed view between turns,
 which the cursor check already handles.
 
-- It leaves the current endpoint after a failed read, or when that endpoint's
+- It leaves the current endpoint after a failed read, after five answers in a row that
+  contradict each other, or when that endpoint's
   head is more than `RPC_STALE_HEAD_SECONDS` (default 120) behind the wall clock
   -- a provider can freeze `latest` without any error (Unichain, 2026-09-30).
 - It returns to the first endpoint after `RPC_FAILBACK_MINUTES` (default 15).
