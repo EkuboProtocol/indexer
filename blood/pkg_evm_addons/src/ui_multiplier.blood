@@ -46,15 +46,6 @@ pub enum UiMultiplierRead {
     Unreadable
 }
 
-@derive(Copy, Eq, Show)
-pub struct UiMultiplierRefreshSummary {
-    pub tokens: u64
-    pub read: u64
-    pub with_multiplier: u64
-    pub removed: u64
-    pub unreadable: u64
-}
-
 @derive(Eq, Show)
 pub struct StoredMultiplierRow {
     pub chain_id: i64
@@ -447,7 +438,7 @@ pub fn run_ui_multiplier_refresh_cycle_cancellable(
     mut absent_probed_at: Map<str, i64>,
     now_ms: i64,
     cancel: Option<std.tasks.CancelToken>,
-) -> UiMultiplierRefreshSummary needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let token_res = try {
         conn.query(
             "SELECT token_address::TEXT AS token_address FROM erc20_tokens WHERE chain_id = $1",
@@ -536,14 +527,6 @@ pub fn run_ui_multiplier_refresh_cycle_cancellable(
             pkg_types.pg_rollback_quiet(mut conn)
             fail e
         }
-    }
-
-    UiMultiplierRefreshSummary {
-        tokens: tokens.len(),
-        read: to_read.len(),
-        with_multiplier: classified.present.len(),
-        removed: classified.removed.len(),
-        unreadable: classified.unreadable,
     }
 }
 

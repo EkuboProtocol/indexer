@@ -14,8 +14,7 @@
 /// - Full in-process restart durability: validates static chain config on startup preflight,
 ///   monitors child PIDs continuously, resets failure streaks after `HEALTHY_UPTIME_RESET_MS` (`30s`),
 ///   applies `RESTART_DELAY_SECONDS` with bounded exponential crash-loop backoff (capped at `60s`),
-///   supports `NO_RESTART=1` and bounded `INDEXER_MAX_BLOCKS` runs, and forwards `SIGTERM`/`SIGINT`
-///   to all live children (escalating to `SIGKILL` via `IoChild.abort` after `SUPERVISOR_SHUTDOWN_TIMEOUT_MS`).
+///   and forwards `SIGTERM`/`SIGINT` to all live children (escalating to `SIGKILL` via `IoChild.abort` after `SUPERVISOR_SHUTDOWN_TIMEOUT_MS`).
 namespace ekubo_indexer
 
 pub const DEFAULT_RESTART_DELAY_SECONDS: i64 = 5i64
@@ -34,21 +33,18 @@ pub struct SupervisorRestartPolicy {
     pub healthy_uptime_ms: i64
     pub shutdown_timeout_ms: i64
     pub spawn_stagger_ms: i64
-    pub no_restart: bool
 }
 
 @derive(Eq, Show, Copy)
-pub enum WorkerExitDecision {
-    StopClean
-    StopFailed { exit_code: u8 }
-    Restart { next_failures: u32, delay_ms: i64 }
+pub struct RestartDecision {
+    pub next_failures: u32
+    pub delay_ms: i64
 }
 
 pub struct SupervisedWorkerSpec {
     pub name: str
     pub network_type: pkg_types.NetworkType
     pub subcommand: str
-    pub has_max_blocks: bool
     pub env_map: pkg_types.EnvMap
     pub env_entries: Vec<str>
     pub extra_env_keys: Vec<str>
@@ -89,6 +85,36 @@ pub fn NoBlocksWatchdog.elapsed_ms(w: NoBlocksWatchdog, now_ms: i64) -> i64 {
         return 0i64
     }
     std.num.max<i64>(0i64, now_ms - last)
+}
+
+/// Waits for the chain's advisory lock, logging every 30s while another instance holds it.
+/// Returns false when cancelled first.
+pub fn acquire_chain_lock(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    wtag: str,
+    cancel: std.tasks.CancelToken,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+    let started_ns = std.sys.Clock.now()
+    let next_log_ms: u64 = pkg_db_stream.ADVISORY_LOCK_LOG_INTERVAL_MS
+    let delay_ms: u64 = pkg_db_stream.ADVISORY_LOCK_INITIAL_DELAY_MS
+    while !cancel.is_cancelled() {
+        if pkg_db_stream.dao_try_acquire_lock(mut conn, chain_id)? {
+            return true
+        }
+        let waited_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+        if waited_ms >= next_log_ms {
+            next_log_ms = waited_ms + pkg_db_stream.ADVISORY_LOCK_LOG_INTERVAL_MS
+            std.sys.Stdio.eprintln(
+                "[${wtag}] Waiting for the indexer lock for chain ID ${chain_id}; another instance still holds it (waited ${waited_ms}ms)"
+            )
+        }
+        if pkg_price_monitor.wait_cancel_or_ms(cancel, delay_ms.to_i64()) {
+            break
+        }
+        delay_ms = pkg_db_stream.advisory_lock_next_delay_ms(delay_ms)
+    }
+    false
 }
 
 pub fn log_worker_info(wtag: str, msg: str, env: pkg_types.EnvMap) needs { std.sys.Stdio } {
@@ -146,33 +172,9 @@ pub fn runner_worker_tag(env: pkg_types.EnvMap, chain_id: i64) -> str {
 priv struct WorkerSlotMeta {
     pub pid: u32
     pub running: bool
-    pub stopped: bool
     pub started_mono_ms: i64
     pub next_spawn_mono_ms: i64
     pub consecutive_failures: u32
-    pub total_spawns: u64
-    pub last_exit_code: u8
-}
-
-pub fn parse_bool_env_flag(env: pkg_types.EnvMap, key: str, default_val: bool) -> bool {
-    let .Some(raw) = env.get_non_empty(key) else {
-        return default_val
-    }
-    if std.text.eq_ignore_ascii_case(raw, "0")
-        || std.text.eq_ignore_ascii_case(raw, "false")
-        || std.text.eq_ignore_ascii_case(raw, "no")
-        || std.text.eq_ignore_ascii_case(raw, "off")
-    {
-        return false
-    }
-    if std.text.eq_ignore_ascii_case(raw, "1")
-        || std.text.eq_ignore_ascii_case(raw, "true")
-        || std.text.eq_ignore_ascii_case(raw, "yes")
-        || std.text.eq_ignore_ascii_case(raw, "on")
-    {
-        return true
-    }
-    default_val
 }
 
 pub fn load_supervisor_restart_policy(env: pkg_types.EnvMap) -> SupervisorRestartPolicy {
@@ -186,7 +188,6 @@ pub fn load_supervisor_restart_policy(env: pkg_types.EnvMap) -> SupervisorRestar
         ?? DEFAULT_SHUTDOWN_TIMEOUT_MS
     let spawn_stagger_ms = pkg_types.env_non_negative_i64(env, "SUPERVISOR_SPAWN_STAGGER_MS", DEFAULT_SPAWN_STAGGER_MS)
         ?? DEFAULT_SPAWN_STAGGER_MS
-    let no_restart = parse_bool_env_flag(env, "NO_RESTART", false)
     SupervisorRestartPolicy {
         base_delay_ms,
         min_crash_delay_ms: MIN_CRASH_LOOP_DELAY_MS,
@@ -194,18 +195,6 @@ pub fn load_supervisor_restart_policy(env: pkg_types.EnvMap) -> SupervisorRestar
         healthy_uptime_ms: HEALTHY_UPTIME_RESET_MS,
         shutdown_timeout_ms,
         spawn_stagger_ms,
-        no_restart,
-    }
-}
-
-pub fn exit_to_status_code(exit: std.sys.Exit) -> u8 {
-    match exit {
-        .Code { code } => code,
-        .Signal { number } => {
-            let sum: u32 = 128u32 + number.to_u32()
-            if sum > 255u32 { 255u8 } else { sum.to_u8() }
-        }
-        .Unknown => 1u8,
     }
 }
 
@@ -217,26 +206,14 @@ pub fn format_exit_status(exit: std.sys.Exit) -> str {
     }
 }
 
-/// Computes the deterministic in-process restart decision for an exited child OS process.
+/// How long to wait before restarting an exited child, whatever its exit status.
 /// - Resets consecutive failure streak if the child stayed healthy for `>= policy.healthy_uptime_ms`.
-/// - Honors `INDEXER_MAX_BLOCKS` (`has_max_blocks`) clean `0` completion and `NO_RESTART=1`.
 /// - Scales repeated crash-loop delays exponentially (`base * 2^(failures-1)`) capped at `policy.max_delay_ms`.
 pub fn compute_restart_decision(
-    exit: std.sys.Exit,
     uptime_ms: i64,
     prev_failures: u32,
-    has_max_blocks: bool,
     policy: SupervisorRestartPolicy,
-) -> WorkerExitDecision {
-    if (exit is .Code { code: 0u8 }) && has_max_blocks {
-        return .StopClean
-    }
-    if policy.no_restart {
-        if exit is .Code { code: 0u8 } {
-            return .StopClean
-        }
-        return .StopFailed { exit_code: exit_to_status_code(exit) }
-    }
+) -> RestartDecision {
     let was_healthy = uptime_ms >= policy.healthy_uptime_ms
     let next_failures: u32 = if was_healthy { 1u32 } else { prev_failures + 1u32 }
     let eff_base: i64 = if was_healthy {
@@ -254,7 +231,7 @@ pub fn compute_restart_decision(
     let mult: i64 = (1u64 << exp_shift).to_i64()
     let raw_delay: i64 = eff_base * mult
     let capped_delay = std.num.min<i64>(policy.max_delay_ms, raw_delay)
-    .Restart {
+    RestartDecision {
         next_failures,
         delay_ms: std.num.max<i64>(0i64, capped_delay),
     }
@@ -269,7 +246,7 @@ pub fn build_chain_worker_env(
     entry: pkg_types.ChainSupervisorEntry,
 ) -> pkg_types.EnvMap {
     let cenv = pkg_types.EnvMap.empty()
-    let system_and_shared_keys: [str; 27] = [
+    let system_and_shared_keys: [str; 26] = [
         "PATH",
         "HOME",
         "TMPDIR",
@@ -293,7 +270,6 @@ pub fn build_chain_worker_env(
         "UI_MULTIPLIER_REFRESH_INTERVAL_SECONDS",
         "UI_MULTIPLIER_ABSENT_REPROBE_SECONDS",
         "MULTICALL3_ADDRESS",
-        "INDEXER_MAX_BLOCKS",
         "INDEXER_BASE_DIR",
         "LAUNCHY_STARTUP_PLAN",
         "LAUNCHY_STARTUP_SHA256",
@@ -320,11 +296,6 @@ pub fn build_chain_worker_env(
     cenv
 }
 
-priv fn env_has_positive_max_blocks(env: pkg_types.EnvMap) -> bool {
-    let limit = pkg_types.env_non_negative_i64(env, "INDEXER_MAX_BLOCKS", 0i64) ?? 0i64
-    limit > 0i64
-}
-
 pub fn build_supervised_worker_specs(
     host_env: pkg_types.EnvMap,
     entries: [pkg_types.ChainSupervisorEntry],
@@ -337,7 +308,6 @@ pub fn build_supervised_worker_specs(
             .Evm => "evm",
             .Starknet => "starknet",
         }
-        let has_max = env_has_positive_max_blocks(cenv)
         let env_entries = cenv.to_spawn_env_entries()
         let extra_env_keys: Vec<str> = Vec.with_capacity(entry.extra_envs.len())
         for j in 0u64..entry.extra_envs.len() {
@@ -347,7 +317,6 @@ pub fn build_supervised_worker_specs(
             name: entry.name.clone(),
             network_type: entry.network_type,
             subcommand: subcmd.clone(),
-            has_max_blocks: has_max,
             env_map: move cenv,
             env_entries: move env_entries,
             extra_env_keys: move extra_env_keys,
@@ -463,15 +432,6 @@ priv fn count_live_children(metas: [WorkerSlotMeta]) -> u64 {
     live
 }
 
-priv fn all_workers_stopped(metas: [WorkerSlotMeta]) -> bool {
-    for i in 0u64..metas.len() {
-        if !metas[i].stopped {
-            return false
-        }
-    }
-    true
-}
-
 priv fn graceful_shutdown_children(
     mut children: Vec<Option<std.sys.IoChild>>,
     mut metas: Vec<WorkerSlotMeta>,
@@ -503,7 +463,6 @@ priv fn graceful_shutdown_children(
                     .Ok(.Some(_exit)) => {
                         let _ = try std.sys.IoChild.close_exit(move c)
                         metas[i].running = false
-                        metas[i].stopped = true
                         metas[i].pid = 0u32
                     }
                     .Ok(.None) => {
@@ -517,13 +476,11 @@ priv fn graceful_shutdown_children(
                         )
                         std.sys.IoChild.abort(move c)
                         metas[i].running = false
-                        metas[i].stopped = true
                         metas[i].pid = 0u32
                     }
                 }
             } else {
                 metas[i].running = false
-                metas[i].stopped = true
             }
         }
         if still_running == 0u64 {
@@ -541,7 +498,6 @@ priv fn graceful_shutdown_children(
             let slot_opt = std.mem.replace<Option<std.sys.IoChild>>(mut children[i], .None)
             abort_opt_child(move slot_opt)
             metas[i].running = false
-            metas[i].stopped = true
             metas[i].pid = 0u32
         }
     }
@@ -632,12 +588,9 @@ pub fn run_supervisor(
         metas.push(WorkerSlotMeta {
             pid: 0u32,
             running: false,
-            stopped: false,
             started_mono_ms: 0i64,
             next_spawn_mono_ms: boot_mono_ms + (i.to_i64() * stagger_step),
             consecutive_failures: 0u32,
-            total_spawns: 0u64,
-            last_exit_code: 0u8,
         })
     }
 
@@ -646,7 +599,6 @@ pub fn run_supervisor(
         "ekubo-indexer supervisor (pid=${sup_pid}) managing ${entries.len()} chain process(es)\n"
     )
 
-    let final_exit_code: u8 = 0u8
     let shutting_down = false
 
     while !shutting_down {
@@ -693,41 +645,13 @@ pub fn run_supervisor(
                         let uptime_ms = std.num.max<i64>(0i64, finished_ms - metas[i].started_mono_ms)
                         metas[i].running = false
                         metas[i].pid = 0u32
-                        metas[i].last_exit_code = exit_to_status_code(exit)
 
-                        let decision = compute_restart_decision(
-                            exit,
-                            uptime_ms,
-                            metas[i].consecutive_failures,
-                            specs[i].has_max_blocks,
-                            policy,
+                        let d = compute_restart_decision(uptime_ms, metas[i].consecutive_failures, policy)
+                        metas[i].consecutive_failures = d.next_failures
+                        metas[i].next_spawn_mono_ms = finished_ms + d.delay_ms
+                        std.sys.Stdio.eprintln(
+                            "[${specs[i].name}] pid=${exited_pid} exited (${format_exit_status(exit)}) after ${uptime_ms}ms; restarting in ${d.delay_ms}ms (streak=${d.next_failures})"
                         )
-                        let exit_desc = format_exit_status(exit)
-                        match decision {
-                            .StopClean => {
-                                metas[i].stopped = true
-                                metas[i].consecutive_failures = 0u32
-                                let _ = try std.sys.Stdio.write_out(
-                                    "[${specs[i].name}] pid=${exited_pid} completed cleanly (${exit_desc}) after ${uptime_ms}ms\n"
-                                )
-                            }
-                            .StopFailed { exit_code } => {
-                                metas[i].stopped = true
-                                if final_exit_code == 0u8 {
-                                    final_exit_code = exit_code
-                                }
-                                std.sys.Stdio.eprintln(
-                                    "[${specs[i].name}] pid=${exited_pid} failed (${exit_desc}) after ${uptime_ms}ms (NO_RESTART=1)"
-                                )
-                            }
-                            .Restart { next_failures, delay_ms } => {
-                                metas[i].consecutive_failures = next_failures
-                                metas[i].next_spawn_mono_ms = finished_ms + delay_ms
-                                std.sys.Stdio.eprintln(
-                                    "[${specs[i].name}] pid=${exited_pid} exited (${exit_desc}) after ${uptime_ms}ms; restarting in ${delay_ms}ms (streak=${next_failures})"
-                                )
-                            }
-                        }
                 }
             } else {
                 metas[i].running = false
@@ -737,7 +661,7 @@ pub fn run_supervisor(
         // Spawn any worker whose launch / restart timer is due
         now_ms = mono_now_ms()
         for i in 0u64..n {
-            if metas[i].running || metas[i].stopped {
+            if metas[i].running {
                 continue
             }
             if now_ms < metas[i].next_spawn_mono_ms {
@@ -754,47 +678,23 @@ pub fn run_supervisor(
                     metas[i].pid = cpid
                     metas[i].running = true
                     metas[i].started_mono_ms = mono_now_ms()
-                    metas[i].total_spawns += 1u64
                 }
                 .Err(err) => {
                     let red = pkg_types.redact_secrets("${err}", specs[i].env_map)
-                    let decision = compute_restart_decision(
-                        .Code { code: 1u8 },
-                        0i64,
-                        metas[i].consecutive_failures,
-                        false,
-                        policy,
+                    let d = compute_restart_decision(0i64, metas[i].consecutive_failures, policy)
+                    metas[i].consecutive_failures = d.next_failures
+                    metas[i].next_spawn_mono_ms = mono_now_ms() + d.delay_ms
+                    std.sys.Stdio.eprintln(
+                        "[${specs[i].name}] failed to spawn process: ${red}; retrying in ${d.delay_ms}ms (streak=${d.next_failures})"
                     )
-                    match decision {
-                        .Restart { next_failures, delay_ms } => {
-                            metas[i].consecutive_failures = next_failures
-                            metas[i].next_spawn_mono_ms = mono_now_ms() + delay_ms
-                            std.sys.Stdio.eprintln(
-                                "[${specs[i].name}] failed to spawn process: ${red}; retrying in ${delay_ms}ms (streak=${next_failures})"
-                            )
-                        }
-                        _ => {
-                            metas[i].stopped = true
-                            if final_exit_code == 0u8 {
-                                final_exit_code = 1u8
-                            }
-                            std.sys.Stdio.eprintln(
-                                "[${specs[i].name}] failed to spawn process: ${red} (NO_RESTART=1)"
-                            )
-                        }
-                    }
                 }
             }
-        }
-
-        if all_workers_stopped(metas.view_of()) {
-            break
         }
 
         let after_ms = mono_now_ms()
         let sleep_ms: i64 = SUPERVISOR_POLL_SLICE_MS
         for i in 0u64..n {
-            if !metas[i].running && !metas[i].stopped {
+            if !metas[i].running {
                 let due_in = std.num.max<i64>(0i64, metas[i].next_spawn_mono_ms - after_ms)
                 if due_in < sleep_ms {
                     sleep_ms = due_in
@@ -829,5 +729,5 @@ pub fn run_supervisor(
         abort_opt_child(move opt)
     }
     let _ = try std.sys.Signals.close(move sig_watcher)
-    final_exit_code
+    0u8
 }

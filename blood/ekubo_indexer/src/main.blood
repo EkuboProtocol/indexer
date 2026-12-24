@@ -94,7 +94,7 @@ pub fn run_pgo_self_train() -> u8 {
 
         // Exercise BlockStreamState
         let opts = pkg_db_stream.block_stream_defaults()
-        if (try { pkg_db_stream.init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(sel) }, opts, 1_000_000i64)? }) is .Ok(st) {
+        if (try { pkg_db_stream.init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(sel) }, opts)? }) is .Ok(st) {
             if pkg_db_stream.plan_read(st, 135i64, opts) is .Some(w) {
                 acc = acc ^ (w.to - w.from)
             }
@@ -150,7 +150,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
 }
 
 /// Runs `price-sync` daemon with in-process restart durability when running in its own
-/// dedicated container (`NO_RESTART != 1`).
+/// dedicated container.
 priv fn run_durable_price_sync_daemon(
     p_env: pkg_types.EnvMap,
     prefix: str,
@@ -165,33 +165,22 @@ priv fn run_durable_price_sync_daemon(
             return 0u8
         }
         let uptime_ms = std.num.max<i64>(0i64, (std.sys.Clock.now() / 1_000_000u64).to_i64() - started_ms)
-        let exit_st: std.sys.Exit = match res {
-            .Ok(()) => .Code { code: 0u8 },
-            .Err(e) => {
-                let red = pkg_types.redact_secrets(e.format(), p_env)
-                std.sys.Stdio.eprintln("${prefix}error: price-sync daemon failed: ${red}")
-                .Code { code: 1u8 }
-            }
+        if res is .Err(e) {
+            let red = pkg_types.redact_secrets(e.format(), p_env)
+            std.sys.Stdio.eprintln("${prefix}error: price-sync daemon failed: ${red}")
         }
-        match compute_restart_decision(exit_st, uptime_ms, failures, false, policy) {
-            .StopClean => return 0u8,
-            .StopFailed { exit_code } => return exit_code,
-            .Restart { next_failures, delay_ms } => {
-                failures = next_failures
-                std.sys.Stdio.eprintln(
-                    "${prefix}restarting price-sync daemon in ${delay_ms}ms (streak=${failures})"
-                )
-                if pkg_price_monitor.wait_cancel_or_ms(cancel, delay_ms) {
-                    return 0u8
-                }
-            }
+        let d = compute_restart_decision(uptime_ms, failures, policy)
+        failures = d.next_failures
+        std.sys.Stdio.eprintln("${prefix}restarting price-sync daemon in ${d.delay_ms}ms (streak=${failures})")
+        if pkg_price_monitor.wait_cancel_or_ms(cancel, d.delay_ms) {
+            return 0u8
         }
     }
     0u8
 }
 
 /// Runs `monitor` daemon with in-process restart durability when running in its own
-/// dedicated container (`NO_RESTART != 1`).
+/// dedicated container.
 priv fn run_durable_monitor_daemon(
     m_env: pkg_types.EnvMap,
     prefix: str,
@@ -206,26 +195,15 @@ priv fn run_durable_monitor_daemon(
             return 0u8
         }
         let uptime_ms = std.num.max<i64>(0i64, (std.sys.Clock.now() / 1_000_000u64).to_i64() - started_ms)
-        let exit_st: std.sys.Exit = match res {
-            .Ok(()) => .Code { code: 0u8 },
-            .Err(e) => {
-                let red = pkg_types.redact_secrets("${e}", m_env)
-                std.sys.Stdio.eprintln("${prefix}error: monitor daemon failed: ${red}")
-                .Code { code: 1u8 }
-            }
+        if res is .Err(e) {
+            let red = pkg_types.redact_secrets("${e}", m_env)
+            std.sys.Stdio.eprintln("${prefix}error: monitor daemon failed: ${red}")
         }
-        match compute_restart_decision(exit_st, uptime_ms, failures, false, policy) {
-            .StopClean => return 0u8,
-            .StopFailed { exit_code } => return exit_code,
-            .Restart { next_failures, delay_ms } => {
-                failures = next_failures
-                std.sys.Stdio.eprintln(
-                    "${prefix}restarting monitor daemon in ${delay_ms}ms (streak=${failures})"
-                )
-                if pkg_price_monitor.wait_cancel_or_ms(cancel, delay_ms) {
-                    return 0u8
-                }
-            }
+        let d = compute_restart_decision(uptime_ms, failures, policy)
+        failures = d.next_failures
+        std.sys.Stdio.eprintln("${prefix}restarting monitor daemon in ${d.delay_ms}ms (streak=${failures})")
+        if pkg_price_monitor.wait_cancel_or_ms(cancel, d.delay_ms) {
+            return 0u8
         }
     }
     0u8

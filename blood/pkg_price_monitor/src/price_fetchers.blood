@@ -1897,27 +1897,27 @@ pub fn default_coingecko_token_specs(interval_ms: i64) -> Vec<CoinGeckoTokenJobS
 pub fn create_price_sync_job_metas(cfg: PriceSyncConfig) -> Vec<PriceSyncJobMeta> {
     let out: Vec<PriceSyncJobMeta> = []
     for i in 0u64..cfg.chainlink_config.len() {
-        out.push(PriceSyncJobMeta { chain_ids: [cfg.chainlink_config[i].chain_id], source: "cl1", interval_ms: cfg.chainlink_interval_ms, resume_from_last_run: false })
+        out.push(PriceSyncJobMeta { chain_ids: [cfg.chainlink_config[i].chain_id], source: "cl1", interval_ms: cfg.chainlink_interval_ms })
     }
     let cg_native_chains: Vec<i64> = []
     let mappings = default_coingecko_native_mappings()
     for i in 0u64..mappings.len() {
         for j in 0u64..mappings[i].chain_ids.len() { cg_native_chains.push(mappings[i].chain_ids[j]) }
     }
-    out.push(PriceSyncJobMeta { chain_ids: move cg_native_chains, source: "cgn", interval_ms: cfg.coingecko_native_interval_ms, resume_from_last_run: true })
-    out.push(PriceSyncJobMeta { chain_ids: default_native_mirror_to_chains(), source: "em1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
-    out.push(PriceSyncJobMeta { chain_ids: default_bridge_mirror_chains(), source: "bm1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+    out.push(PriceSyncJobMeta { chain_ids: move cg_native_chains, source: "cgn", interval_ms: cfg.coingecko_native_interval_ms })
+    out.push(PriceSyncJobMeta { chain_ids: default_native_mirror_to_chains(), source: "em1", interval_ms: cfg.default_interval_ms })
+    out.push(PriceSyncJobMeta { chain_ids: default_bridge_mirror_chains(), source: "bm1", interval_ms: cfg.default_interval_ms })
     let sushi = default_sushiswap_specs(cfg.default_interval_ms)
     for i in 0u64..sushi.len() {
-        out.push(PriceSyncJobMeta { chain_ids: [sushi[i].chain_id], source: "ss1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+        out.push(PriceSyncJobMeta { chain_ids: [sushi[i].chain_id], source: "ss1", interval_ms: cfg.default_interval_ms })
     }
     let quoters = default_quoter_specs(cfg.default_interval_ms)
     for i in 0u64..quoters.len() {
-        out.push(PriceSyncJobMeta { chain_ids: [quoters[i].chain_id], source: "qp1", interval_ms: cfg.default_interval_ms, resume_from_last_run: false })
+        out.push(PriceSyncJobMeta { chain_ids: [quoters[i].chain_id], source: "qp1", interval_ms: cfg.default_interval_ms })
     }
     let cg_toks = default_coingecko_token_specs(cfg.coingecko_interval_ms)
     for i in 0u64..cg_toks.len() {
-        out.push(PriceSyncJobMeta { chain_ids: [cg_toks[i].chain_id], source: "cg1", interval_ms: cfg.coingecko_interval_ms, resume_from_last_run: true })
+        out.push(PriceSyncJobMeta { chain_ids: [cg_toks[i].chain_id], source: "cg1", interval_ms: cfg.coingecko_interval_ms })
     }
     out
 }
@@ -2236,7 +2236,7 @@ priv fn run_quoter_worker(
     std.sync.Shared.release_mutex<QuoterQueueState>(move queue)
 }
 
-/// Runs the long-lived price-sync daemon respecting `resume_from_last_run`,
+/// Runs the long-lived price-sync daemon, with CoinGecko jobs resuming from their last stored price,
 /// per-job isolation, `LaunchSpacer` rate limiting, 1s expiration refresh,
 /// hourly CoinGecko credits check, and automatic per-loop PostgreSQL reconnection.
 /// Uses `cancel.wait_timeout` for zero idle CPU.

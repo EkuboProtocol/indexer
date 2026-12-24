@@ -36,7 +36,7 @@ test "build evm indexing v3 filters and reject malformed partial v2 address" {
     }
 }
 
-test "supervisor restart policy backoff, healthy reset, NO_RESTART, and max_blocks" {
+test "a crashing worker backs off and a healthy run resets the delay" {
     let policy = SupervisorRestartPolicy {
         base_delay_ms: 1_000i64,
         min_crash_delay_ms: 250i64,
@@ -44,43 +44,22 @@ test "supervisor restart policy backoff, healthy reset, NO_RESTART, and max_bloc
         healthy_uptime_ms: 30_000i64,
         shutdown_timeout_ms: 8_000i64,
         spawn_stagger_ms: 50i64,
-        no_restart: false,
     }
 
     // Rapid crash loop (< 30s uptime) backs off exponentially up to 60s
-    let d1 = compute_restart_decision(.Code { code: 1u8 }, 500i64, 0u32, false, policy)
-    assert(d1 == .Restart { next_failures: 1u32, delay_ms: 1_000i64 })
-    let d2 = compute_restart_decision(.Code { code: 1u8 }, 500i64, 1u32, false, policy)
-    assert(d2 == .Restart { next_failures: 2u32, delay_ms: 2_000i64 })
-    let d3 = compute_restart_decision(.Signal { number: 9u8 }, 500i64, 2u32, false, policy)
-    assert(d3 == .Restart { next_failures: 3u32, delay_ms: 4_000i64 })
-    let d7 = compute_restart_decision(.Code { code: 1u8 }, 500i64, 8u32, false, policy)
-    assert(d7 == .Restart { next_failures: 9u32, delay_ms: 60_000i64 })
+    let d1 = compute_restart_decision(500i64, 0u32, policy)
+    assert(d1 == RestartDecision { next_failures: 1u32, delay_ms: 1_000i64 })
+    let d2 = compute_restart_decision(500i64, 1u32, policy)
+    assert(d2 == RestartDecision { next_failures: 2u32, delay_ms: 2_000i64 })
+    let d3 = compute_restart_decision(500i64, 2u32, policy)
+    assert(d3 == RestartDecision { next_failures: 3u32, delay_ms: 4_000i64 })
+    let d7 = compute_restart_decision(500i64, 8u32, policy)
+    assert(d7 == RestartDecision { next_failures: 9u32, delay_ms: 60_000i64 })
 
     // Healthy run (>= 30s uptime) resets consecutive failure streak back to 1 and base_delay_ms
-    let d_reset = compute_restart_decision(.Code { code: 1u8 }, 45_000i64, 6u32, false, policy)
-    assert(d_reset == .Restart { next_failures: 1u32, delay_ms: 1_000i64 })
+    let d_reset = compute_restart_decision(45_000i64, 6u32, policy)
+    assert(d_reset == RestartDecision { next_failures: 1u32, delay_ms: 1_000i64 })
 
-    // Unexpected exit 0 in daemon mode (without INDEXER_MAX_BLOCKS) still restarts!
-    let d_zero_daemon = compute_restart_decision(.Code { code: 0u8 }, 10_000i64, 0u32, false, policy)
-    assert(d_zero_daemon == .Restart { next_failures: 1u32, delay_ms: 1_000i64 })
-
-    // Bounded INDEXER_MAX_BLOCKS clean exit 0 stops cleanly
-    let d_max_blocks = compute_restart_decision(.Code { code: 0u8 }, 2_000i64, 0u32, true, policy)
-    assert(d_max_blocks == .StopClean)
-
-    // NO_RESTART=1 stops on both 0 and non-zero
-    let nr_policy = SupervisorRestartPolicy {
-        base_delay_ms: 1_000i64,
-        min_crash_delay_ms: 250i64,
-        max_delay_ms: 60_000i64,
-        healthy_uptime_ms: 30_000i64,
-        shutdown_timeout_ms: 8_000i64,
-        spawn_stagger_ms: 50i64,
-        no_restart: true,
-    }
-    assert(compute_restart_decision(.Code { code: 0u8 }, 100i64, 0u32, false, nr_policy) == .StopClean)
-    assert(compute_restart_decision(.Signal { number: 9u8 }, 100i64, 0u32, false, nr_policy) == .StopFailed { exit_code: 137u8 })
 }
 
 test "build_chain_worker_env preserves .env cascade precedence and preflight rejects duplicate names" {

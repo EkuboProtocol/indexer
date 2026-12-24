@@ -568,7 +568,6 @@ pub struct PriceSyncJobMeta {
     pub chain_ids: Vec<i64>
     pub source: str
     pub interval_ms: i64
-    pub resume_from_last_run: bool = false
 }
 
 pub fn price_sync_job_id(chain_ids: [i64], source: str) -> str {

@@ -1152,7 +1152,6 @@ pub struct LimitOrdersFetchedChunk {
     pub plan: LimitOrdersChunkPlan
     pub blocks: Vec<pkg_types.StreamEvmBlock>
     pub ops: Vec<pkg_types.DaoOp>
-    pub events_processed: u64
 }
 
 pub fn fetch_and_decode_limit_orders_chunk(
@@ -1182,7 +1181,6 @@ pub fn fetch_and_decode_limit_orders_chunk(
     )?
     let stream_blocks = group_raw_logs_by_block(raw_logs.view_of(), active_filters.view_of())?
     let ops: Vec<pkg_types.DaoOp> = []
-    let events_processed: u64 = 0u64
     for bi in 0u64..stream_blocks.len() {
         let bnum = stream_blocks[bi].header.number
         let sh = load_stored_block_hash_db(mut conn, chain_id, bnum)?
@@ -1205,7 +1203,6 @@ pub fn fetch_and_decode_limit_orders_chunk(
                         decode_limit_orders_manager_transfer(key, lg)?
                     }
                     ops.push(move op)
-                    events_processed += 1u64
                 }
             }
         }
@@ -1214,7 +1211,6 @@ pub fn fetch_and_decode_limit_orders_chunk(
         plan: plan.clone(),
         blocks: move stream_blocks,
         ops: move ops,
-        events_processed,
     }
 }
 

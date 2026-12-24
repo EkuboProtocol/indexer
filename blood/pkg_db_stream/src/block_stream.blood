@@ -10,7 +10,6 @@ pub struct BlockStreamOptions {
     pub quiet_polls_before_backoff: i64 = 30i64
     pub max_log_range_blocks: i64 = 1_000i64
     pub finalized_refresh_interval_ms: i64 = 300_000i64
-    pub heartbeat_interval_ms: i64 = 10_000i64
     pub provider_outage_budget_ms: i64 = 600_000i64
 }
 
@@ -31,7 +30,6 @@ pub struct BlockStreamState {
     /// The highest block known to be both final and an ancestor of the cursor.
     pub finalized: Option<pkg_types.IndexerCursor>
     pub last_finalized_refresh_ms: i64
-    pub last_heartbeat_ms: i64
     pub quiet_polls: i64
     pub stale_snapshots: u64
     pub failed_reads: u64
@@ -51,14 +49,12 @@ priv fn validate_positive_opt(name: str, v: i64) fails { pkg_types.IndexerError 
 pub fn init_stream_state(
     starting_cursor: pkg_types.IndexerCursor,
     opts: BlockStreamOptions,
-    now_ms: i64,
 ) -> BlockStreamState fails { pkg_types.IndexerError } {
     validate_positive_opt("pollIntervalMs", opts.poll_interval_ms)?
     validate_positive_opt("maxPollIntervalMs", opts.max_poll_interval_ms)?
     validate_positive_opt("quietPollsBeforeBackoff", opts.quiet_polls_before_backoff)?
     validate_positive_opt("maxLogRangeBlocks", opts.max_log_range_blocks)?
     validate_positive_opt("finalizedRefreshIntervalMs", opts.finalized_refresh_interval_ms)?
-    validate_positive_opt("heartbeatIntervalMs", opts.heartbeat_interval_ms)?
     validate_positive_opt("providerOutageBudgetMs", opts.provider_outage_budget_ms)?
 
     if starting_cursor.order_key < 0i64 {
@@ -69,7 +65,6 @@ pub fn init_stream_state(
         cursor_hash: starting_cursor.unique_key,
         finalized: .None,
         last_finalized_refresh_ms: 0i64,
-        last_heartbeat_ms: now_ms,
         quiet_polls: 0i64,
         stale_snapshots: 0u64,
         failed_reads: 0u64,
@@ -206,25 +201,13 @@ pub fn accept_finalized(
     .Some(finalized)
 }
 
-pub fn heartbeat_if_due(mut state: BlockStreamState, opts: BlockStreamOptions, now_ms: i64) -> bool {
-    if now_ms - state.last_heartbeat_ms < opts.heartbeat_interval_ms {
-        return false
-    }
-    state.last_heartbeat_ms = now_ms
-    true
-}
-
 /// Records a failed read and returns how long to wait before the next one.
 pub fn backoff_after_read_failure(
     mut state: BlockStreamState,
     opts: BlockStreamOptions,
-    is_stale_snapshot: bool,
     now_ms: i64,
     err_msg: str,
 ) -> i64 fails { pkg_types.IndexerError } {
-    if is_stale_snapshot {
-        fail pkg_types.IndexerError.StaleSnapshot(err_msg.clone())
-    }
     let since = match state.failing_since_ms {
         .Some(t) => t,
         .None => {
@@ -242,10 +225,11 @@ pub fn backoff_after_read_failure(
     if delay < opts.poll_interval_ms { opts.poll_interval_ms } else { delay }
 }
 
-pub fn record_range_failure_cap(mut state: BlockStreamState, plan_to: i64) {
-    state.range_cap = match state.range_cap {
-        .None => .Some(plan_to),
-        .Some(cur) => if plan_to < cur { .Some(plan_to) } else { .Some(cur) },
+/// Halves the next range, down to one block, so a range the provider keeps refusing (too many
+/// logs, too slow) still gets read in parts. A successful read restores the full range.
+pub fn record_range_failure(mut state: BlockStreamState, failed: StreamWindow) {
+    if failed.to >= failed.from {
+        state.range_cap = .Some(failed.from + (failed.to - failed.from) / 2i64)
     }
 }
 

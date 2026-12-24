@@ -102,7 +102,6 @@ pub fn run_starknet_indexer(
 
     let max_reorg_depth = pkg_db_stream.parse_max_reorg_depth(env.get("MAX_REORG_DEPTH"))?
     let no_blocks_timeout_ms = pkg_types.env_non_negative_i64(env, "NO_BLOCKS_TIMEOUT_MS", 0i64)?
-    let max_blocks_limit = pkg_types.env_non_negative_i64(env, "INDEXER_MAX_BLOCKS", 0i64)?
 
     let rpc_url = pkg_db_stream.require_starknet_rpc_url(env.get("STARKNET_RPC_URL"))?
     let proc_cfg = pkg_starknet.load_starknet_processor_config(env)?
@@ -116,25 +115,7 @@ pub fn run_starknet_indexer(
     let conn = pkg_types.connect_postgres_for_env(pg_url, env, "indexer-${chain_id}")?
     let lock_acquired = false
     let run_res: Result<(), pkg_types.IndexerError> = try {
-        let lock_started_ns = std.sys.Clock.now()
-        let next_lock_log_ms: u64 = pkg_db_stream.ADVISORY_LOCK_LOG_INTERVAL_MS
-        let lock_delay: u64 = pkg_db_stream.ADVISORY_LOCK_INITIAL_DELAY_MS
-        while !lock_acquired {
-            if cancel.is_cancelled() { break }
-            if pkg_db_stream.dao_try_acquire_lock(mut conn, chain_id)? {
-                lock_acquired = true
-                break
-            }
-            let waited_ms = (std.sys.Clock.now() - lock_started_ns) / 1_000_000u64
-            if waited_ms >= next_lock_log_ms {
-                next_lock_log_ms = waited_ms + pkg_db_stream.ADVISORY_LOCK_LOG_INTERVAL_MS
-                std.sys.Stdio.eprintln(
-                    "[${wtag}] Waiting for the indexer lock for chain ID ${chain_id}; another instance still holds it (waited ${waited_ms}ms)"
-                )
-            }
-            if pkg_price_monitor.wait_cancel_or_ms(cancel, lock_delay.to_i64()) { break }
-            lock_delay = pkg_db_stream.advisory_lock_next_delay_ms(lock_delay)
-        }
+        lock_acquired = acquire_chain_lock(mut conn, chain_id, wtag, cancel)?
         if lock_acquired {
             let watchdog = NoBlocksWatchdog.new_unarmed()
             defer watchdog.release()
@@ -152,8 +133,6 @@ pub fn run_starknet_indexer(
                         chain_id,
                         starting_cursor_block,
                         max_reorg_depth,
-                        no_blocks_timeout_ms,
-                        max_blocks_limit,
                         rpc_url,
                         proc_cfg,
                         poll_interval_ms,
@@ -192,8 +171,6 @@ priv fn run_starknet_locked_loop(
     chain_id: i64,
     starting_cursor_block: i64,
     max_reorg_depth: Option<i64>,
-    no_blocks_timeout_ms: i64,
-    max_blocks_limit: i64,
     rpc_url: str,
     proc_cfg: pkg_starknet.StarknetEventProcessorConfig,
     poll_interval_ms: i64,
@@ -287,14 +264,12 @@ priv fn run_starknet_locked_loop(
         quiet_polls_before_backoff,
         max_log_range_blocks,
         finalized_refresh_interval_ms: 300_000i64,
-        heartbeat_interval_ms: 10_000i64,
         provider_outage_budget_ms: 600_000i64,
     }
 
     let proc_state = pkg_starknet.StarknetEventProcessorState.new(proc_cfg)
     let last_block_received_ms = pkg_price_monitor.now_epoch_ms()
     watchdog.touch(last_block_received_ms)
-    let blocks_indexed_count: i64 = 0i64
     let rebuild_filters = false
 
     while !cancel.is_cancelled() {
@@ -312,7 +287,7 @@ priv fn run_starknet_locked_loop(
             )?
 
             let iter_res: Result<(), pkg_types.IndexerError> = try {
-                let state = pkg_db_stream.init_stream_state(current_cursor, stream_opts, pkg_price_monitor.now_epoch_ms())?
+                let state = pkg_db_stream.init_stream_state(current_cursor, stream_opts)?
 
                 // `verifiedStart` (`checkStartingCursor`)
                 while !cancel.is_cancelled() {
@@ -328,22 +303,8 @@ priv fn run_starknet_locked_loop(
                         if blk.number != state.cursor_block {
                             fail pkg_types.IndexerError.Rpc("Could not verify the stored cursor at block ${state.cursor_block}")
                         }
-                        if current_cursor.unique_key is .Some(exp_hash) {
-                            if blk.hash == exp_hash {
-                                .None
-                            } else {
-                                let rec = sn_common_stored_cursor(
-                                    mut conn,
-                                    adapter,
-                                    chain_id,
-                                    current_cursor,
-                                    state.cursor_block + 1i64,
-                                    starting_cursor_block,
-                                    max_reorg_depth,
-                                    .None,
-                                )?
-                                .Some(rec)
-                            }
+                        if current_cursor.unique_key == .Some(blk.hash) {
+                            .None
                         } else {
                             let rec = sn_common_stored_cursor(
                                 mut conn,
@@ -416,7 +377,6 @@ priv fn run_starknet_locked_loop(
                             let delay = pkg_db_stream.backoff_after_read_failure(
                                 mut state,
                                 stream_opts,
-                                false,
                                 pkg_price_monitor.now_epoch_ms(),
                                 pkg_types.redact_secrets("${e}", env),
                             )?
@@ -432,14 +392,6 @@ priv fn run_starknet_locked_loop(
 
                 // Main Starknet stream polling loop
                 while !cancel.is_cancelled() {
-                    let now_ms = pkg_price_monitor.now_epoch_ms()
-                    if no_blocks_timeout_ms > 0i64 && (now_ms - last_block_received_ms) >= no_blocks_timeout_ms {
-                        let human = pkg_types.ms_to_human_short(no_blocks_timeout_ms, 2u64)
-                        fail pkg_types.IndexerError.Timeout("No blocks received in the last ${human}. Exiting process.")
-                    }
-
-                    let _hb = pkg_db_stream.heartbeat_if_due(mut state, stream_opts, now_ms)
-
                     let head_res: Result<Option<pkg_types.ChainHead>, pkg_types.IndexerError> = try {
                         adapter.fetch_head()?
                     }
@@ -452,7 +404,6 @@ priv fn run_starknet_locked_loop(
                             let delay = pkg_db_stream.backoff_after_read_failure(
                                 mut state,
                                 stream_opts,
-                                false,
                                 pkg_price_monitor.now_epoch_ms(),
                                 pkg_types.redact_secrets("${e}", env),
                             )?
@@ -489,9 +440,6 @@ priv fn run_starknet_locked_loop(
                             }
                         }
                         state.quiet_polls += 1i64
-                        if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {
-                            return
-                        }
                         let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
                         if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
                         continue
@@ -582,7 +530,6 @@ priv fn run_starknet_locked_loop(
                             let delay = pkg_db_stream.backoff_after_read_failure(
                                 mut state,
                                 stream_opts,
-                                false,
                                 pkg_price_monitor.now_epoch_ms(),
                                 pkg_types.redact_secrets("${e}", env),
                             )?
@@ -591,7 +538,7 @@ priv fn run_starknet_locked_loop(
                                 "Range RPC read failed for blocks ${plan_win.from}..${plan_win.to} (retrying in ${delay}ms): ${e}",
                                 env,
                             )
-                            pkg_db_stream.record_range_failure_cap(mut state, plan_win.to)
+                            pkg_db_stream.record_range_failure(mut state, plan_win)
                             if pkg_price_monitor.wait_cancel_or_ms(cancel, delay) { return }
                             continue
                         }
@@ -622,7 +569,6 @@ priv fn run_starknet_locked_loop(
                             inv_cur,
                             max_reorg_depth,
                         )?
-                        proc_state.pending_position_fees_collected = .None
                         if launchy_enabled {
                             let prev_ready = launchy_ready
                             let prev_cap = capture_boundary
@@ -654,20 +600,20 @@ priv fn run_starknet_locked_loop(
                         continue
                     }
 
-                    if !event_blocks.is_empty() {
+                    // Commit every block with events, then the end of the range, so the cursor covers it all.
+                    let had_events = !event_blocks.is_empty()
+                    let last_event_num: Option<i64> = .None
+                    if had_events {
                         state.quiet_polls = 0i64
+                        last_event_num = .Some(event_blocks[event_blocks.len() - 1u64].header.number)
                     }
-                    let last_event_num: Option<i64> = if event_blocks.is_empty() {
-                        .None
-                    } else {
-                        .Some(event_blocks[event_blocks.len() - 1u64].header.number)
+                    if pkg_db_stream.tail_empty_head(state, last_event_num, anchor) is .Some(tail) {
+                        event_blocks.push(pkg_types.StreamStarknetBlock { header: tail, logs: [] })
                     }
-                    let tail_opt = pkg_db_stream.tail_empty_head(state, last_event_num, anchor)
 
                     for fi in 0u64..event_blocks.len() {
                         let blk = event_blocks[fi].clone()
                         let planned = pkg_starknet.get_planned_events(blk).to_i32()
-                        state.last_heartbeat_ms = pkg_price_monitor.now_epoch_ms()
                         last_block_received_ms = pkg_price_monitor.now_epoch_ms()
                         watchdog.touch(last_block_received_ms)
                         let end_cur = pkg_types.IndexerCursor {
@@ -763,7 +709,6 @@ priv fn run_starknet_locked_loop(
                                 }
                                 launchy_ready = next_launchy_ready
                                 capture_healthy = next_capture_healthy
-                                blocks_indexed_count += 1i64
                                 if total_evts > 0u64 || pkg_types.should_log_debug(env) {
                                     let now_after = pkg_price_monitor.now_epoch_ms()
                                     let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
@@ -771,104 +716,6 @@ priv fn run_starknet_locked_loop(
                                     log_worker_info(
                                         wtag,
                                         "Indexed block ${blk.header.number} (evts=${total_evts}, lag=${lag_ms}ms, took=${took_ms}ms)",
-                                        env,
-                                    )
-                                }
-                            }
-                            .Err(e) => {
-                                pkg_types.pg_rollback_quiet(mut conn)
-                                fail e
-                            }
-                        }
-                    }
-
-                    if tail_opt is .Some(tail_head) {
-                        last_block_received_ms = pkg_price_monitor.now_epoch_ms()
-                        watchdog.touch(last_block_received_ms)
-                        let end_cur = pkg_types.IndexerCursor {
-                            order_key: tail_head.number,
-                            unique_key: .Some(tail_head.hash),
-                        }
-                        let head_rec = tail_head.to_block_head()
-                        let prev_cursor = current_cursor
-                        pkg_db_stream.runtime_begin_block_tx(
-                            mut conn,
-                            chain_id,
-                            prev_cursor,
-                            head_rec,
-                            0i32,
-                            max_reorg_depth,
-                        )?
-                        let next_launchy_ready = launchy_ready
-                        let next_capture_healthy = capture_healthy
-                        let tail_res: Result<pkg_types.IndexerCursor, pkg_types.IndexerError> = try {
-                            // The capture must run on empty tail blocks too
-                            // so `starknet_launchy_capture.through_block` never falls behind `indexer_cursor`!
-                            if (capture_boundary is .Some(_)) && !next_launchy_ready {
-                                let empty_blk = pkg_types.StreamStarknetBlock {
-                                    header: tail_head.clone_val(),
-                                    logs: [],
-                                }
-                                let ok_cap = if next_capture_healthy {
-                                    pkg_db_stream.dao_capture_launchy_block(
-                                        mut conn,
-                                        chain_id,
-                                        prev_cursor,
-                                        empty_blk,
-                                        pkg_starknet.ORDINARY_PROCESSOR_COUNT,
-                                    ) ?? false
-                                } else {
-                                    false
-                                }
-                                next_capture_healthy = ok_cap
-                                if !next_capture_healthy {
-                                    next_launchy_ready = pkg_db_stream.dao_has_ready_launchy_coverage_at_commit(
-                                        mut conn,
-                                        chain_id,
-                                        pkg_starknet.LAUNCHY_CORE,
-                                    )?
-                                }
-                            }
-                            if next_launchy_ready && tail_head.number >= pkg_starknet.LAUNCHY_START {
-                                pkg_db_stream.dao_advance_launchy_coverage(
-                                    mut conn,
-                                    chain_id,
-                                    prev_cursor,
-                                    tail_head.number,
-                                    tail_head.hash,
-                                )?
-                            }
-                            pkg_db_stream.runtime_commit_block_tx(
-                                mut conn,
-                                chain_id,
-                                prev_cursor,
-                                end_cur,
-                                head_rec,
-                            )?
-                        }
-                        match tail_res {
-                            .Ok(written) => {
-                                current_cursor = written
-                                if capture_healthy && !next_capture_healthy {
-                                    log_worker_warn(
-                                        wtag,
-                                        "Launchy capture stopped at empty tail block ${tail_head.number} (ready_coverage=${next_launchy_ready})",
-                                        env,
-                                    )
-                                }
-                                if next_launchy_ready != launchy_ready {
-                                    rebuild_filters = true
-                                }
-                                launchy_ready = next_launchy_ready
-                                capture_healthy = next_capture_healthy
-                                blocks_indexed_count += 1i64
-                                if pkg_types.should_log_debug(env) {
-                                    let now_after = pkg_price_monitor.now_epoch_ms()
-                                    let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
-                                    let lag_ms = std.num.max<i64>(0i64, now_after - tail_head.timestamp_ms)
-                                    log_worker_info(
-                                        wtag,
-                                        "Indexed empty tail block ${tail_head.number} (evts=0, lag=${lag_ms}ms, took=${took_ms}ms)",
                                         env,
                                     )
                                 }
@@ -893,15 +740,12 @@ priv fn run_starknet_locked_loop(
                         }
                     }
 
-                    if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {
-                        return
-                    }
                     if rebuild_filters {
                         break
                     }
 
                     if plan_win.to >= head.number {
-                        if event_blocks.is_empty() {
+                        if !had_events {
                             state.quiet_polls += 1i64
                         }
                         let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)

@@ -17,9 +17,7 @@ pub const CREDITS_MARKER: str = "COINGECKO_CREDITS"
 @derive(Copy, Eq, Show)
 pub struct MonthProjection {
     pub elapsed_ms: i64
-    pub per_day: f64
     pub projected: f64
-    pub next_reset_ms: i64
 }
 
 pub fn project_month_end_ms(used: f64, at_ms: i64) -> MonthProjection {
@@ -32,18 +30,14 @@ pub fn project_month_end_ms(used: f64, at_ms: i64) -> MonthProjection {
     if elapsed_ms <= 0i64 {
         return MonthProjection {
             elapsed_ms,
-            per_day: 1.0e308,
             projected: 1.0e308,
-            next_reset_ms: next_reset,
         }
     }
     let elapsed_f = elapsed_ms.to_f64()
     let month_len_f = (next_reset - month_start).to_f64()
     MonthProjection {
         elapsed_ms,
-        per_day: (used * 86_400_000.0) / elapsed_f,
         projected: (used * month_len_f) / elapsed_f,
-        next_reset_ms: next_reset,
     }
 }
 

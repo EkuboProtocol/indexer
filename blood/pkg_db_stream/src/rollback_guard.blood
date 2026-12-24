@@ -26,7 +26,6 @@ pub struct RollbackRefusal {
     pub to_block: Option<i64>
     pub depth: i64
     pub finalized_block: Option<i64>
-    pub failed_finalized_block: Option<i64>
     pub max_reorg_depth: Option<i64>
 }
 
@@ -71,7 +70,6 @@ pub fn parse_max_reorg_depth(raw: Option<str>) -> Option<i64> fails { pkg_types.
 /// Fails with `IndexerError.RollbackRefused` when deleting every stored block above `to`
 /// exceeds `max_reorg_depth` below `from`.
 pub fn assert_rollback_depth_allowed(
-    _chain_id: i64,
     from: pkg_types.IndexerCursor,
     to: i64,
     max_reorg_depth: Option<i64>,
@@ -88,7 +86,6 @@ pub fn assert_rollback_depth_allowed(
         to_block: .Some(to),
         depth,
         finalized_block: .None,
-        failed_finalized_block: .None,
         max_reorg_depth: .Some(limit),
     }
     fail pkg_types.IndexerError.RollbackRefused(format_rollback_refusal(refusal))
@@ -96,7 +93,6 @@ pub fn assert_rollback_depth_allowed(
 
 /// Pure check behind `assert_recovery_walk_allowed` (used directly in unit tests).
 pub fn check_recovery_walk_allowed(
-    _chain_id: i64,
     from: pkg_types.IndexerCursor,
     before: i64,
     finalized_block: Option<i64>,
@@ -115,7 +111,6 @@ pub fn check_recovery_walk_allowed(
                 to_block: .None,
                 depth,
                 finalized_block: .Some(fin),
-                failed_finalized_block: .Some(before),
                 max_reorg_depth,
             }
             fail pkg_types.IndexerError.RollbackRefused(format_rollback_refusal(refusal))
@@ -129,7 +124,6 @@ pub fn check_recovery_walk_allowed(
                 to_block: .None,
                 depth,
                 finalized_block,
-                failed_finalized_block: .None,
                 max_reorg_depth: .Some(limit),
             }
             fail pkg_types.IndexerError.RollbackRefused(format_rollback_refusal(refusal))
@@ -154,7 +148,7 @@ pub fn assert_recovery_walk_allowed(
         .Some(c) => .Some(c.order_key),
         .None => .None,
     }
-    check_recovery_walk_allowed(chain_id, from, before, finalized_block, max_reorg_depth)?
+    check_recovery_walk_allowed(from, before, finalized_block, max_reorg_depth)?
 }
 
 // ---------------------------------------------------------------------------
@@ -255,7 +249,7 @@ pub fn runtime_apply_invalidate(
     invalidated_cursor: pkg_types.IndexerCursor,
     max_reorg_depth: Option<i64>,
 ) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    assert_rollback_depth_allowed(chain_id, expected_cursor, invalidated_cursor.order_key, max_reorg_depth)?
+    assert_rollback_depth_allowed(expected_cursor, invalidated_cursor.order_key, max_reorg_depth)?
     pkg_types.pg_begin(mut conn)?
     try {
         dao_delete_old_block_numbers(mut conn, chain_id, invalidated_cursor.order_key + 1i64)?
@@ -287,7 +281,7 @@ pub fn runtime_begin_block_tx(
     num_events: i32,
     max_reorg_depth: Option<i64>,
 ) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    assert_rollback_depth_allowed(chain_id, expected_cursor, head.number - 1i64, max_reorg_depth)?
+    assert_rollback_depth_allowed(expected_cursor, head.number - 1i64, max_reorg_depth)?
     pkg_types.pg_begin(mut conn)?
     try {
         dao_delete_old_block_numbers(mut conn, chain_id, head.number)?

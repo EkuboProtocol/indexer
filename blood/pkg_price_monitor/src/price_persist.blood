@@ -153,7 +153,7 @@ pub fn refresh_expired_prices(
     }
 }
 
-/// When a `resume_from_last_run` job last stored a price.
+/// When a job last stored a price.
 pub fn last_stored_price_at(
     mut conn: pg.Conn,
     source: str,

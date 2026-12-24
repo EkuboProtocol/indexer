@@ -694,7 +694,6 @@ pub fn run_evm_indexer(
 
     let max_reorg_depth = pkg_db_stream.parse_max_reorg_depth(env.get("MAX_REORG_DEPTH"))?
     let no_blocks_timeout_ms = pkg_types.env_non_negative_i64(env, "NO_BLOCKS_TIMEOUT_MS", 0i64)?
-    let max_blocks_limit = pkg_types.env_non_negative_i64(env, "INDEXER_MAX_BLOCKS", 0i64)?
 
     let rpc_urls = pkg_evm_core.require_evm_rpc_urls(env.get("EVM_RPC_URL"))?
     let max_log_range_blocks = pkg_types.env_positive_i64(env, "GET_LOGS_RANGE_SIZE", 1_000i64)?
@@ -715,30 +714,7 @@ pub fn run_evm_indexer(
     let conn = pkg_types.connect_postgres_for_env(pg_url, env, "indexer-${chain_id}")?
     let lock_acquired = false
     let run_res: Result<(), pkg_types.IndexerError> = try {
-        // Acquire advisory lock polling until acquired or cancelled, logging every 30s while contended
-        let lock_started_ns = std.sys.Clock.now()
-        let next_lock_log_ms: u64 = pkg_db_stream.ADVISORY_LOCK_LOG_INTERVAL_MS
-        let lock_delay: u64 = pkg_db_stream.ADVISORY_LOCK_INITIAL_DELAY_MS
-        while !lock_acquired {
-            if cancel.is_cancelled() {
-                break
-            }
-            if pkg_db_stream.dao_try_acquire_lock(mut conn, chain_id)? {
-                lock_acquired = true
-                break
-            }
-            let waited_ms = (std.sys.Clock.now() - lock_started_ns) / 1_000_000u64
-            if waited_ms >= next_lock_log_ms {
-                next_lock_log_ms = waited_ms + pkg_db_stream.ADVISORY_LOCK_LOG_INTERVAL_MS
-                std.sys.Stdio.eprintln(
-                    "[${wtag}] Waiting for the indexer lock for chain ID ${chain_id}; another instance still holds it (waited ${waited_ms}ms)"
-                )
-            }
-            if pkg_price_monitor.wait_cancel_or_ms(cancel, lock_delay.to_i64()) {
-                break
-            }
-            lock_delay = pkg_db_stream.advisory_lock_next_delay_ms(lock_delay)
-        }
+        lock_acquired = acquire_chain_lock(mut conn, chain_id, wtag, cancel)?
         if lock_acquired {
             let ui_multiplier_cfg_opt = pkg_evm_addons.load_ui_multiplier_refresher_config(env)?
             let primary_rpc_url = rpc_urls[0u64].clone()
@@ -792,7 +768,7 @@ pub fn run_evm_indexer(
                             if move live_opt is .Some(ui_conn_in) {
                                 let ui_conn = move ui_conn_in
                                 let _ = try {
-                                    let _sum = pkg_evm_addons.run_ui_multiplier_refresh_cycle_cancellable(
+                                    pkg_evm_addons.run_ui_multiplier_refresh_cycle_cancellable(
                                         mut ui_conn,
                                         chain_id,
                                         primary_rpc_url,
@@ -835,8 +811,6 @@ pub fn run_evm_indexer(
                         chain_id,
                         starting_cursor_block,
                         max_reorg_depth,
-                        no_blocks_timeout_ms,
-                        max_blocks_limit,
                         max_log_range_blocks,
                         poll_interval_ms,
                         max_poll_interval_ms,
@@ -871,14 +845,25 @@ pub fn run_evm_indexer(
     }
 }
 
+priv fn load_known_discovered(
+    mut conn: pg.Conn,
+    chain_id: i64,
+    sources: [pkg_types.DiscoveredAddressSource],
+) -> pkg_evm_core.DiscoveredAddresses needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+    let known = pkg_evm_core.DiscoveredAddresses.empty()
+    for si in 0u64..sources.len() {
+        let addrs = pkg_db_stream.dao_load_discovered_addresses(mut conn, chain_id, sources[si])?
+        known.add_known_for_source(sources[si], addrs.view_of())
+    }
+    known
+}
+
 priv fn run_evm_locked_loop(
     mut conn: pg.Conn,
     env: pkg_types.EnvMap,
     chain_id: i64,
     starting_cursor_block: i64,
     max_reorg_depth: Option<i64>,
-    no_blocks_timeout_ms: i64,
-    max_blocks_limit: i64,
     max_log_range_blocks: i64,
     poll_interval_ms: i64,
     max_poll_interval_ms: i64,
@@ -931,7 +916,6 @@ priv fn run_evm_locked_loop(
         quiet_polls_before_backoff,
         max_log_range_blocks,
         finalized_refresh_interval_ms: 300_000i64,
-        heartbeat_interval_ms: 10_000i64,
         provider_outage_budget_ms: 600_000i64,
     }
 
@@ -939,19 +923,10 @@ priv fn run_evm_locked_loop(
     let mev_v21_pools_registered = false
     let last_block_received_ms = pkg_price_monitor.now_epoch_ms()
     watchdog.touch(last_block_received_ms)
-    let blocks_indexed_count: i64 = 0i64
 
     if !cancel.is_cancelled() {
             let iter_res: Result<(), pkg_types.IndexerError> = try {
-                let state = pkg_db_stream.init_stream_state(current_cursor, stream_opts, pkg_price_monitor.now_epoch_ms())?
-                // Seed known discovered addresses from DB once per stream run
-                let known_discovered = pkg_evm_core.DiscoveredAddresses.empty()
-                let disc_sources = pkg_evm_core.discovery_sources(bundle.filters.view_of())
-                for si in 0u64..disc_sources.len() {
-                    let addrs = pkg_db_stream.dao_load_discovered_addresses(mut conn, chain_id, disc_sources[si])?
-                    known_discovered.add_known_for_source(disc_sources[si], addrs.view_of())
-                }
-
+                let state = pkg_db_stream.init_stream_state(current_cursor, stream_opts)?
                 // `verifiedStart` (`checkStartingCursor`)
                 while !cancel.is_cancelled() {
                     let switched = rpc.before_tick(pkg_evm_core.TickSignal {
@@ -980,22 +955,8 @@ priv fn run_evm_locked_loop(
                         if blk.number != state.cursor_block {
                             fail pkg_types.IndexerError.Rpc("Could not verify the stored cursor at block ${state.cursor_block}")
                         }
-                        if current_cursor.unique_key is .Some(exp_hash) {
-                            if blk.hash == exp_hash {
-                                .None
-                            } else {
-                                let rec = evm_common_stored_cursor(
-                                    mut conn,
-                                    rpc,
-                                    chain_id,
-                                    current_cursor,
-                                    state.cursor_block + 1i64,
-                                    starting_cursor_block,
-                                    max_reorg_depth,
-                                    .None,
-                                )?
-                                .Some(rec)
-                            }
+                        if current_cursor.unique_key == .Some(blk.hash) {
+                            .None
                         } else {
                             let rec = evm_common_stored_cursor(
                                 mut conn,
@@ -1042,7 +1003,6 @@ priv fn run_evm_locked_loop(
                             let delay = pkg_db_stream.backoff_after_read_failure(
                                 mut state,
                                 stream_opts,
-                                false,
                                 pkg_price_monitor.now_epoch_ms(),
                                 pkg_types.redact_secrets("${e}", env),
                             )?
@@ -1056,14 +1016,13 @@ priv fn run_evm_locked_loop(
                     }
                 }
 
+                // Loaded after the check above, which can roll discoveries back.
+                let disc_sources = pkg_evm_core.discovery_sources(bundle.filters.view_of())
+                let known_discovered = load_known_discovered(mut conn, chain_id, disc_sources.view_of())?
+
                 // Main stream polling loop
                 while !cancel.is_cancelled() {
                     let now_ms = pkg_price_monitor.now_epoch_ms()
-                    if no_blocks_timeout_ms > 0i64 && (now_ms - last_block_received_ms) >= no_blocks_timeout_ms {
-                        let human = pkg_types.ms_to_human_short(no_blocks_timeout_ms, 2u64)
-                        fail pkg_types.IndexerError.Timeout("No blocks received in the last ${human}. Exiting process.")
-                    }
-
                     let switched = rpc.before_tick(pkg_evm_core.TickSignal {
                         cursor_block: state.cursor_block,
                         last_read_failed: state.last_read_failed,
@@ -1078,8 +1037,6 @@ priv fn run_evm_locked_loop(
                         )
                     }
 
-                    let _hb = pkg_db_stream.heartbeat_if_due(mut state, stream_opts, now_ms)
-
                     // `planOrWait`
                     let head_res: Result<Option<pkg_types.ChainHead>, pkg_types.IndexerError> = try {
                         rpc.eth_get_block_by_number(.Latest)?
@@ -1093,7 +1050,6 @@ priv fn run_evm_locked_loop(
                             let delay = pkg_db_stream.backoff_after_read_failure(
                                 mut state,
                                 stream_opts,
-                                false,
                                 pkg_price_monitor.now_epoch_ms(),
                                 pkg_types.redact_secrets("${e}", env),
                             )?
@@ -1130,9 +1086,6 @@ priv fn run_evm_locked_loop(
                             }
                         }
                         state.quiet_polls += 1i64
-                        if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {
-                            return
-                        }
                         let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
                         if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
                         continue
@@ -1218,7 +1171,6 @@ priv fn run_evm_locked_loop(
                             let delay = pkg_db_stream.backoff_after_read_failure(
                                 mut state,
                                 stream_opts,
-                                false,
                                 pkg_price_monitor.now_epoch_ms(),
                                 pkg_types.redact_secrets("${e}", env),
                             )?
@@ -1227,7 +1179,7 @@ priv fn run_evm_locked_loop(
                                 "Range RPC read failed for blocks ${plan_win.from}..${plan_win.to} (retrying in ${delay}ms): ${e}",
                                 env,
                             )
-                            pkg_db_stream.record_range_failure_cap(mut state, plan_win.to)
+                            pkg_db_stream.record_range_failure(mut state, plan_win)
                             if pkg_price_monitor.wait_cancel_or_ms(cancel, delay) { return }
                             continue
                         }
@@ -1259,12 +1211,7 @@ priv fn run_evm_locked_loop(
                             max_reorg_depth,
                         )?
                         // Rebuild `known_discovered` strictly from committed DB rows after rollback!
-                        let reloaded = pkg_evm_core.DiscoveredAddresses.empty()
-                        for si in 0u64..disc_sources.len() {
-                            let addrs = pkg_db_stream.dao_load_discovered_addresses(mut conn, chain_id, disc_sources[si])?
-                            reloaded.add_known_for_source(disc_sources[si], addrs.view_of())
-                        }
-                        known_discovered = move reloaded
+                        known_discovered = load_known_discovered(mut conn, chain_id, disc_sources.view_of())?
                         mev_v21_pools_registered = false
                         state.quiet_polls = 0i64
                         if pkg_price_monitor.wait_cancel_or_ms(cancel, stream_opts.poll_interval_ms) { return }
@@ -1274,21 +1221,20 @@ priv fn run_evm_locked_loop(
                     // Snapshot verified and canonical — publish staged dynamic discoveries.
                     known_discovered = move accepted_disc
 
-                    // Emit fresh blocks + optional empty tail head block
-                    if !event_blocks.is_empty() {
+                    // Commit every block with events, then the end of the range, so the cursor covers it all.
+                    let had_events = !event_blocks.is_empty()
+                    let last_event_num: Option<i64> = .None
+                    if had_events {
                         state.quiet_polls = 0i64
+                        last_event_num = .Some(event_blocks[event_blocks.len() - 1u64].header.number)
                     }
-                    let last_event_num: Option<i64> = if event_blocks.is_empty() {
-                        .None
-                    } else {
-                        .Some(event_blocks[event_blocks.len() - 1u64].header.number)
+                    if pkg_db_stream.tail_empty_head(state, last_event_num, anchor) is .Some(tail) {
+                        event_blocks.push(pkg_types.StreamEvmBlock { header: tail, logs: [] })
                     }
-                    let tail_opt = pkg_db_stream.tail_empty_head(state, last_event_num, anchor)
 
                     for fi in 0u64..event_blocks.len() {
                         let blk = event_blocks[fi].clone()
                         let planned = get_evm_planned_events(blk)
-                        state.last_heartbeat_ms = pkg_price_monitor.now_epoch_ms()
                         last_block_received_ms = pkg_price_monitor.now_epoch_ms()
                         watchdog.touch(last_block_received_ms)
                         let end_cur = pkg_types.IndexerCursor {
@@ -1379,7 +1325,6 @@ priv fn run_evm_locked_loop(
                                 current_cursor = written
                                 zsl_catch_up_checked = true
                                 mev_v21_pools_registered = next_mev_reg
-                                blocks_indexed_count += 1i64
                                 if ev_cnt > 0u64 || pkg_types.should_log_debug(env) {
                                     let now_after = pkg_price_monitor.now_epoch_ms()
                                     let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
@@ -1387,111 +1332,6 @@ priv fn run_evm_locked_loop(
                                     log_worker_info(
                                         wtag,
                                         "Indexed block ${blk.header.number} (evts=${ev_cnt}, lag=${lag_ms}ms, took=${took_ms}ms)",
-                                        env,
-                                    )
-                                }
-                            }
-                            .Err(e) => {
-                                pkg_types.pg_rollback_quiet(mut conn)
-                                fail e
-                            }
-                        }
-                    }
-
-                    if tail_opt is .Some(tail_head) {
-                        last_block_received_ms = pkg_price_monitor.now_epoch_ms()
-                        watchdog.touch(last_block_received_ms)
-                        let end_cur = pkg_types.IndexerCursor {
-                            order_key: tail_head.number,
-                            unique_key: .Some(tail_head.hash),
-                        }
-                        let head_rec = tail_head.to_block_head()
-                        pkg_db_stream.runtime_begin_block_tx(
-                            mut conn,
-                            chain_id,
-                            current_cursor,
-                            head_rec,
-                            0i32,
-                            max_reorg_depth,
-                        )?
-                        let next_mev_reg = mev_v21_pools_registered
-                        let tail_res: Result<pkg_types.IndexerCursor, pkg_types.IndexerError> = try {
-                            if !zsl_catch_up_checked {
-                                if bundle.zsl_pin is .Some(ref_pin) {
-                                    if bundle.v3_core_address is .Some(v3c) {
-                                        if pkg_db_stream.dao_zero_seed_launch_catch_up_problem(
-                                            mut conn,
-                                            chain_id,
-                                            v3c.to_u256(),
-                                            ref_pin.address.to_u256(),
-                                            ref_pin.deployment_block,
-                                            tail_head.number,
-                                        )? is .Some(problem) {
-                                            fail pkg_types.IndexerError.Validation(problem)
-                                        }
-                                    }
-                                }
-                            }
-                            let reg_pools: Vec<pkg_types.MevCaptureV21PoolRef> = []
-                            if !mev_v21_pools_registered {
-                                if bundle.mev_capture_v21_extension is .Some(v21_ext) {
-                                    if bundle.v3_core_address is .Some(v3c) {
-                                        reg_pools = pkg_db_stream.dao_register_indexed_mev_capture_v21_pools(
-                                            mut conn,
-                                            chain_id,
-                                            v21_ext.to_u256(),
-                                            v3c.to_u256(),
-                                        )?
-                                        if reg_pools.is_empty() {
-                                            next_mev_reg = true
-                                        }
-                                    }
-                                }
-                            }
-                            pkg_evm_addons.advance_limit_orders_sync_state(
-                                mut conn,
-                                chain_id,
-                                limit_orders_emitters,
-                                tail_head.number,
-                            )?
-                            if !reg_pools.is_empty() {
-                                if bundle.mev_capture_v21_extension is .Some(v21_ext) {
-                                    if bundle.v3_core_address is .Some(v3c) {
-                                        record_mev_capture_v21_block_state(
-                                            mut conn,
-                                            chain_id,
-                                            rpc.current_url(),
-                                            v21_ext,
-                                            v3c,
-                                            tail_head.number,
-                                            tail_head.hash,
-                                            tail_head.hash_hex,
-                                            reg_pools.view_of(),
-                                        )?
-                                    }
-                                }
-                            }
-                            pkg_db_stream.runtime_commit_block_tx(
-                                mut conn,
-                                chain_id,
-                                current_cursor,
-                                end_cur,
-                                head_rec,
-                            )?
-                        }
-                        match tail_res {
-                            .Ok(written) => {
-                                current_cursor = written
-                                zsl_catch_up_checked = true
-                                mev_v21_pools_registered = next_mev_reg
-                                blocks_indexed_count += 1i64
-                                if pkg_types.should_log_debug(env) {
-                                    let now_after = pkg_price_monitor.now_epoch_ms()
-                                    let took_ms = std.num.max<i64>(0i64, now_after - last_block_received_ms)
-                                    let lag_ms = std.num.max<i64>(0i64, now_after - tail_head.timestamp_ms)
-                                    log_worker_info(
-                                        wtag,
-                                        "Indexed empty tail block ${tail_head.number} (evts=0, lag=${lag_ms}ms, took=${took_ms}ms)",
                                         env,
                                     )
                                 }
@@ -1516,12 +1356,9 @@ priv fn run_evm_locked_loop(
                         }
                     }
 
-                    if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {
-                        return
-                    }
 
                     if plan_win.to >= head.number {
-                        if event_blocks.is_empty() {
+                        if !had_events {
                             state.quiet_polls += 1i64
                         }
                         let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
