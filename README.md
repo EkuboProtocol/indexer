@@ -349,7 +349,7 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 Older entries name TypeScript files and `scripts/*.ts` that no longer exist. Commit
 `008e662` is the last one on `main` that has them.
 
-### 2026-12-24 One indexing loop for EVM and Starknet (00156 and 00157)
+### 2026-12-24 One indexing loop for EVM and Starknet (00156 to 00158)
 
 - 00156 makes `governor_canceled` rows follow their block on a rollback, like every
   other event table. It first deletes rows whose block is gone.
@@ -357,6 +357,8 @@ Older entries name TypeScript files and `scripts/*.ts` that no longer exist. Com
   tables of the Starknet Launchy hand-over. Coverage now starts by itself when a chain is
   indexed from below block 15,224,896, and existing coverage keeps advancing.
   `LAUNCHY_STARTUP_PLAN` and `LAUNCHY_STARTUP_SHA256` are ignored if set.
+- 00158 lets `compute_event_id` number logs beyond the 65,536th of a block. IDs that were
+  valid before do not change.
 - **Each chain has exactly one RPC endpoint.** `EVM_RPC_URL` no longer accepts a list, and
   the public second endpoints of Ink and Elysium are gone from `.do/app.yaml`. Remove any
   second URL before deploying, or the supervisor refuses to start. `RPC_STALE_HEAD_SECONDS`,
