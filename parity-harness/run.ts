@@ -1773,10 +1773,10 @@ async function checkRestartFinality(
   cmd: string[],
   env: Record<string, string>,
 ) {
-  await sql`CREATE TABLE observed_finality (height bigint)`;
+  await sql`CREATE TABLE observed_finality (height bigint, hash numeric)`;
   await sql`CREATE FUNCTION observe_finality() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
-      INSERT INTO observed_finality VALUES (NEW.finalized_order_key);
+      INSERT INTO observed_finality VALUES (NEW.finalized_order_key, NEW.finalized_unique_key);
       RETURN NEW;
     END
   $$`;
@@ -1788,10 +1788,14 @@ async function checkRestartFinality(
   try {
     await waitFor("finality after restart", async () => {
       if (child.proc.exitCode !== null) throw new Error(await child.stderr());
-      const [row] = await sql`SELECT height::int FROM observed_finality`;
+      const [row] =
+        await sql`SELECT height::int, hash::text FROM observed_finality`;
       if (!row) return false;
-      if (row.height !== previous)
-        throw new Error(`Finality regressed to ${row.height}`);
+      const expectedHash = BigInt(h.scenarioB.step2Blocks.get(previous)!.hash);
+      if (row.height !== previous || row.hash !== expectedHash.toString())
+        throw new Error(
+          `Finalized checkpoint changed to ${row.height} at ${row.hash}`,
+        );
       return true;
     });
   } finally {

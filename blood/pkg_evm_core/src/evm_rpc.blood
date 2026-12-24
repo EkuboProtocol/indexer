@@ -1,4 +1,4 @@
-/// EVM JSON-RPC client (`eth_chainId`, `eth_getBlockByNumber`, `eth_getLogs`, `eth_call`),
+/// EVM JSON-RPC client (`eth_chainId`, `eth_getBlockByNumber`, `eth_getLogs`),
 /// `rpcEnvelope.ts` validation, `nullBlockRetry.ts`, and `streamEndpoints.ts` URL checks.
 namespace pkg_evm_core
 
@@ -51,11 +51,6 @@ pub enum EvmBlockTag {
     Latest
     Finalized
     Number(i64)
-    /// EIP-1898 block identifier (`{"blockHash": "0x...", "requireCanonical": true}`).
-    BlockHash {
-        hash_hex: str
-        require_canonical: bool
-    }
 }
 
 @derive(Copy, Eq, Show)
@@ -332,7 +327,6 @@ pub fn build_get_block_by_number_request(tag: EvmBlockTag) -> str fails { pkg_ty
             let hx = format_rpc_block_hex(n)?
             "\"${hx}\""
         }
-        .BlockHash { .. } => fail pkg_types.IndexerError.Validation("eth_getBlockByNumber does not accept a blockHash tag"),
     }
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[${tag_json},false]}"
 }
@@ -355,29 +349,6 @@ pub fn build_get_logs_request(
     }
     out.push("]}]}")
     out
-}
-
-pub fn build_eth_call_request(
-    to: abi.Address20,
-    data: [u8],
-    block_tag: EvmBlockTag,
-) -> str fails { pkg_types.IndexerError } {
-    let to_hex = to.to_hex_lower()
-    let data_hex = abi.encode_hex_prefixed(data)
-    let tag_json: str = match block_tag {
-        .Latest => "\"latest\"",
-        .Finalized => "\"finalized\"",
-        .Number(n) => {
-            let hx = format_rpc_block_hex(n)?
-            "\"${hx}\""
-        }
-        .BlockHash { hash_hex, require_canonical } => {
-            let (canon, _h) = canonical_block_hash_hex(hash_hex)?
-            let rc: str = if require_canonical { "true" } else { "false" }
-            "{\"blockHash\":\"${canon}\",\"requireCanonical\":${rc}}"
-        }
-    }
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"to\":\"${to_hex}\",\"data\":\"${data_hex}\"},${tag_json}]}"
 }
 
 // ---------------------------------------------------------------------------
@@ -593,19 +564,6 @@ pub fn parse_get_logs_response(body: str) -> Vec<RawEvmLog> fails { pkg_types.In
     logs
 }
 
-pub fn parse_eth_call_response(body: str) -> Vec<u8> fails { pkg_types.IndexerError } {
-    let res = parse_rpc_envelope(body)?
-    let hx = try { res.as_str()? } catch {
-        e => fail pkg_types.IndexerError.Rpc("eth_call result must be hex string: ${e}"),
-    }
-    if hx.len() < 2u64 || hx.byte(0u64) != '0' || (hx.byte(1u64) != 'x' && hx.byte(1u64) != 'X') {
-        fail pkg_types.IndexerError.Rpc("eth_call result must be 0x-prefixed hex")
-    }
-    try { abi.decode_hex_bytes(hx)? } catch {
-        _e => fail pkg_types.IndexerError.Rpc("eth_call returned invalid hex data"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // HTTP JSON-RPC execution (with `nullBlockRetry.ts` retry semantics)
 // ---------------------------------------------------------------------------
@@ -800,15 +758,4 @@ pub fn evm_eth_get_logs(
     let req_body = build_get_logs_request(from_block, to_block, addresses)?
     let resp_body = evm_rpc_post(url, req_body)?
     parse_get_logs_response(resp_body)?
-}
-
-pub fn evm_eth_call(
-    url: str,
-    to: abi.Address20,
-    data: [u8],
-    block_tag: EvmBlockTag,
-) -> Vec<u8> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    let req_body = build_eth_call_request(to, data, block_tag)?
-    let resp_body = evm_rpc_post(url, req_body)?
-    parse_eth_call_response(resp_body)?
 }

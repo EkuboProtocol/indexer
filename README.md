@@ -230,15 +230,15 @@ this contract; do not put an uncoordinated multi-provider proxy behind it.
 Starknet requires the equivalent consistency for its paginated event reads.
 
 Each range is fenced by its ending block hash: read the ending header, fetch all
-logs/pages and missing timestamps, verify the previous cursor, then re-read the
+logs/pages and fresh event headers, verify the previous cursor, then re-read the
 ending header. Nothing is emitted until those checks succeed. A missing or
 incorrect trailing header cannot advance the cursor. Events in the ending block
 must agree with its header. Starknet also pins the event query's `to_block` to
 that hash. Cursor verification and stored-history recovery remain necessary for
 real chain reorgs, including those that happen while the indexer is offline.
 
-EVM uses timestamps supplied with logs and fetches intermediate headers only
-when a timestamp is unavailable or invalid; fallback headers are hash-checked.
+EVM verifies the header of every fresh event-bearing block, including blocks
+whose logs carry timestamps. This catches intermediate logs from an orphaned fork.
 The ending header is reused for its timestamp and base fee. Historical base fees
 are not stored in `blocks`; the head fee remains on `indexer_cursor` for quoting.
 Starknet still completes fresh event-bearing blocks from its block API.
@@ -259,7 +259,7 @@ unsupported indices fail before processing instead of producing wrong IDs.
 Duplicate event positions, mixed hashes for one block, events outside the requested
 range, and unhashed events in a numbered Starknet range are rejected. Starknet
 pagination rejects repeated or invalid continuation tokens. Malformed JSON-RPC
-envelopes, including mismatched response IDs, are retried as transport failures.
+envelopes, including mismatched response IDs, fail the read and can trigger retry or failover.
 
 `SUSPECT_LOG_COUNT` defaults to 10,000. EVM responses with exactly that many logs
 are split and re-read; a single block still hitting the configured cap is refused
