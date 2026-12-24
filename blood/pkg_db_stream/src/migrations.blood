@@ -1,5 +1,4 @@
-/// Exact `postgres-shift` SQL migration runner (`scripts/migrate.ts` +
-/// `node_modules/postgres-shift/index.js`).
+/// SQL migration runner, compatible with the `postgres-shift` migrations table.
 namespace pkg_db_stream
 
 @derive(Eq, Show)
@@ -259,7 +258,7 @@ priv fn run_migrations_impl(
 }
 
 /// Applies all unapplied SQL migrations in `migrations_dir` inside one transaction,
-/// printing `"Migrating <id> <name>"` for each migration (matching `scripts/migrate.ts`).
+/// printing `"Migrating <id> <name>"` for each migration.
 /// Temporarily disables the per-operation worker read deadline (`io_timeout_ms = 0`) while
 /// DDL/backfill statements execute and restores the caller's `io_timeout_ms` on return.
 /// Returns the count of newly applied migrations.

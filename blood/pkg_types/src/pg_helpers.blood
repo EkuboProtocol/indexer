@@ -1,12 +1,11 @@
-/// PostgreSQL TLS connection builder (`PG_SSL_ROOT_CERT`, `src/_shared/pgTls.ts`),
-/// non-closure transaction/savepoint helpers, UTC ISO-8601 `TIMESTAMPTZ` formatting,
+/// PostgreSQL TLS connection builder, non-closure transaction/savepoint helpers, UTC ISO-8601 `TIMESTAMPTZ` formatting,
 /// and typed `pg.Param` / `QueryResult` cell codecs.
 namespace pkg_types
 
 pub const PG_SSL_ROOT_CERT_ENV: str = "PG_SSL_ROOT_CERT"
 
 /// Loads the PEM CA certificate configured in `PG_SSL_ROOT_CERT`, failing closed in production
-/// when unset (`src/_shared/pgTls.ts`).
+/// when unset.
 pub fn load_postgres_tls_pem(env: EnvMap) -> Option<str> needs { std.sys.Fs } fails { IndexerError } {
     match env.get_non_empty(PG_SSL_ROOT_CERT_ENV) {
         .None => {

@@ -3,7 +3,7 @@ namespace pkg_types
 
 pub const MAX_EVENT_INDEX: i64 = 65_536i64
 
-/// Checks `0 <= idx < 65536` matching `blockStream.ts::requireRepresentableIndex`.
+/// Checks `0 <= idx < 65536`.
 pub fn require_representable_index(
     event_index: i64,
     block_number: i64,
@@ -17,7 +17,7 @@ pub fn require_representable_index(
     event_index.to_i32()
 }
 
-/// Checks `from <= block_number <= to` matching `rpcRecords.ts::requireBlockInRange`.
+/// Checks `from <= block_number <= to`.
 pub fn require_block_in_range(
     block_number: i64,
     from_block: i64,
@@ -30,7 +30,7 @@ pub fn require_block_in_range(
     }
 }
 
-/// Records `(block_number, block_hash, event_position)` matching `rpcRecords.ts::recordEventIdentity`.
+/// Records `(block_number, block_hash, event_position)`.
 pub fn record_event_identity(
     mut seen: Map<str, uint.U256>,
     block_number: i64,

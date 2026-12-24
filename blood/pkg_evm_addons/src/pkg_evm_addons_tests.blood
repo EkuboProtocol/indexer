@@ -1,8 +1,8 @@
-/// Comprehensive parity & vector test suite for `pkg_evm_addons`:
-/// - `limitOrdersEvent.test.ts` (4 directions, dust take, live Sepolia take + 2-op collect batch, errors, catch-up planning)
-/// - `zeroSeedLaunch.test.ts` (frozen 853b608 topics, all 11 receipt logs, 56 installation vectors, packed strings, 14 pins & guards)
-/// - `mevCaptureV21.test.ts` (all anchorUpdates.json vectors, getConfig validation + dirty bytes, AnchorGateFailed strict checks, v1 collision)
-/// - `uiMultiplier.test.ts` (decodeUint256, readingFromResults, selectTokensToRead, aggregate3 round-trip, classify, config)
+/// Vector tests for `pkg_evm_addons`:
+/// - Limit orders (4 directions, dust take, live Sepolia take + 2-op collect batch, errors, catch-up planning)
+/// - ZeroSeedLaunch (frozen 853b608 topics, all 11 receipt logs, 56 installation vectors, packed strings, 14 pins & guards)
+/// - MEVCapture v2.1 (all anchorUpdates.json vectors, getConfig validation + dirty bytes, AnchorGateFailed strict checks, v1 collision)
+/// - UI multipliers (decodeUint256, readingFromResults, selectTokensToRead, aggregate3 round-trip, classify, config)
 namespace pkg_evm_addons
 
 priv const ZSL_EVENTS_REL: str =
@@ -69,7 +69,7 @@ priv fn j_list(v: std.json.Value) -> Vec<std.json.Value> {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Limit Orders tests (`src/evm/limitOrdersEvent.test.ts` + catch-up)
+// 1. Limit Orders tests
 // ---------------------------------------------------------------------------
 
 test "limit orders take all four directions and dust take" {
@@ -361,7 +361,7 @@ test "limit orders manager transfer collision and catch up planning" {
 }
 
 // ---------------------------------------------------------------------------
-// 2. ZeroSeedLaunch tests (`src/evm/zeroSeedLaunch.test.ts` + fixtures)
+// 2. ZeroSeedLaunch tests
 // ---------------------------------------------------------------------------
 
 test "zero seed launch frozen 853b608 event topics match vectors" {
@@ -631,7 +631,7 @@ test "zero seed launch pins and resolver guards" {
 }
 
 // ---------------------------------------------------------------------------
-// 3. MEVCapture v2.1 tests (`tests/evm/mevCaptureV21.test.ts` + fixtures)
+// 3. MEVCapture v2.1 tests
 // ---------------------------------------------------------------------------
 
 test "mev capture v21 anchor vectors round trip strictly" {
@@ -757,7 +757,7 @@ test "mev capture v21 config validation gate failed and address collision" {
 }
 
 // ---------------------------------------------------------------------------
-// 4. UI Multiplier tests (`src/evm/uiMultiplier.test.ts`)
+// 4. UI Multiplier tests
 // ---------------------------------------------------------------------------
 
 priv fn make_word_result(v: uint.U256) -> UiMultiplierCallResult {

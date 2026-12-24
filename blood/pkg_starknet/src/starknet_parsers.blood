@@ -1,7 +1,5 @@
 /// Starknet felt cursor parsers, Cairo ByteArray decoding, PoolKey SHA-256 hashing,
 /// `sn_keccak` selector hashing, and all Starknet Ekubo event structs.
-/// Mirrors `src/starknet/parse.ts`, `poolKeyHash.ts`, `core.ts`, `nft.ts`, `twamm.ts`,
-/// `staker.ts`, `governor.ts`, `tokenRegistry.ts`, `oracle.ts`, `limitOrders.ts`, and `spline.ts`.
 namespace pkg_starknet
 
 pub const SN_KECCAK_MASK: uint.U256 = uint.U256.from_limbs([
@@ -109,7 +107,7 @@ pub fn u256_to_u64(v: uint.U256, label: str) -> u64 fails { pkg_types.IndexerErr
 }
 
 // ---------------------------------------------------------------------------
-// Primitive felt cursor parsers (`src/starknet/parse.ts`)
+// Primitive felt cursor parsers
 // ---------------------------------------------------------------------------
 
 priv fn need_felt(data: [uint.U256], idx: u64) -> uint.U256 fails { pkg_types.IndexerError } {
@@ -148,7 +146,7 @@ pub fn parse_u256(data: [uint.U256], starting_from: u64) -> (uint.U256, u64) fai
     (val, starting_from + 2u64)
 }
 
-/// Exact parity with `parseI129`: `mag * (sign !== 0 ? -1 : 1)`.
+/// `-mag` for any nonzero sign, else `mag`.
 pub fn parse_i129(data: [uint.U256], starting_from: u64) -> (abi.I256, u64) fails { pkg_types.IndexerError } {
     let mag = need_felt(data, starting_from)?
     let sign = need_felt(data, starting_from + 1u64)?
@@ -159,7 +157,7 @@ pub fn parse_i129(data: [uint.U256], starting_from: u64) -> (abi.I256, u64) fail
     (val, starting_from + 2u64)
 }
 
-/// Exact parity with `parseBoolean`: only 0 -> false, 1 -> true, else error.
+/// Only 0 -> false, 1 -> true, else error.
 pub fn parse_boolean(data: [uint.U256], starting_from: u64) -> (bool, u64) fails { pkg_types.IndexerError } {
     let v = need_felt(data, starting_from)?
     if v.is_zero() {
@@ -171,8 +169,7 @@ pub fn parse_boolean(data: [uint.U256], starting_from: u64) -> (bool, u64) fails
     }
 }
 
-/// Exact parity with `parseUint8Array` in `src/starknet/parse.ts`:
-/// reads bytes from LSB upward (`i = 0..31`), stops at first zero byte, and reverses.
+/// Reads bytes from LSB upward (`i = 0..31`), stops at first zero byte, and reverses.
 pub fn parse_uint8_array(data: [uint.U256], starting_from: u64) -> (Vec<u8>, u64) fails { pkg_types.IndexerError } {
     let value = need_felt(data, starting_from)?
     let be: [u8; 32] = value.to_be_bytes()
@@ -193,7 +190,7 @@ pub fn parse_uint8_array(data: [uint.U256], starting_from: u64) -> (Vec<u8>, u64
     (out, starting_from + 1u64)
 }
 
-/// Exact parity with `parseByteArray` in `src/starknet/parse.ts`.
+/// Decodes a Cairo `ByteArray` into text.
 pub fn parse_byte_array(data: [uint.U256], starting_from: u64) -> (str, u64) fails { pkg_types.IndexerError } {
     let count_u256 = need_felt(data, starting_from)?
     let num_words = u256_to_u64(count_u256, "ByteArray word count")?
@@ -208,7 +205,7 @@ pub fn parse_byte_array(data: [uint.U256], starting_from: u64) -> (str, u64) fai
     }
     let (pending_bytes, _after_pending) = parse_uint8_array(data, idx)?
     buf.push_bytes(pending_bytes)
-    // `parse.ts` skips pending_word and pending_word_len (`words.next + 2`).
+    // The next field follows pending_word and pending_word_len.
     let _pending_len = need_felt(data, idx + 1u64)?
     (buf.into_str_lossy(), idx + 2u64)
 }
@@ -230,7 +227,7 @@ pub fn parse_felt_span(data: [uint.U256], starting_from: u64) -> (Vec<uint.U256>
 }
 
 // ---------------------------------------------------------------------------
-// Core types & parsers (`src/starknet/core.ts`, `poolKeyHash.ts`)
+// Core types & parsers
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -259,7 +256,6 @@ pub fn parse_pool_key(data: [uint.U256], starting_from: u64) -> (PoolKey, u64) f
     (PoolKey { token0, token1, fee, tick_spacing, extension }, i5)
 }
 
-/// Exact parity with `src/starknet/poolKeyHash.ts::computeKeyHash`:
 /// SHA-256 over 32B token0 + 32B token1 + 16B fee + 16B tick_spacing + 32B extension (128B BE).
 pub fn compute_key_hash(pool_key: PoolKey) -> uint.U256 {
     let buf: [u8; 128] = [0u8; 128]
@@ -314,7 +310,6 @@ pub fn parse_call_points(data: [uint.U256], starting_from: u64) -> (CallPoints, 
     }, i8)
 }
 
-/// Exact parity with `src/starknet/core.ts::encodeCallPoints`.
 pub fn encode_call_points(p: CallPoints) -> i32 {
     let out: i32 = 0i32
     if p.before_initialize_pool { out += 1i32 }
@@ -543,7 +538,7 @@ pub fn parse_fees_accumulated_event(data: [uint.U256], starting_from: u64) -> (F
 }
 
 // ---------------------------------------------------------------------------
-// NFT (`src/starknet/nft.ts`)
+// NFT
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -561,7 +556,7 @@ pub fn parse_transfer_event(data: [uint.U256], starting_from: u64) -> (TransferE
 }
 
 // ---------------------------------------------------------------------------
-// Token Registry (`src/starknet/tokenRegistry.ts`)
+// Token Registry
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -601,7 +596,7 @@ pub fn parse_registration_event_v3(data: [uint.U256], starting_from: u64) -> (To
 }
 
 // ---------------------------------------------------------------------------
-// TWAMM (`src/starknet/twamm.ts`)
+// TWAMM
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -685,7 +680,7 @@ pub fn parse_virtual_orders_executed(data: [uint.U256], starting_from: u64) -> (
 }
 
 // ---------------------------------------------------------------------------
-// Staker (`src/starknet/staker.ts`)
+// Staker
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -719,7 +714,7 @@ pub fn parse_withdrawn_event(data: [uint.U256], starting_from: u64) -> (Withdraw
 }
 
 // ---------------------------------------------------------------------------
-// Governor (`src/starknet/governor.ts`)
+// Governor
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -883,7 +878,7 @@ pub fn parse_governor_reconfigured(data: [uint.U256], starting_from: u64) -> (Go
 }
 
 // ---------------------------------------------------------------------------
-// Oracle (`src/starknet/oracle.ts`)
+// Oracle
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -915,7 +910,7 @@ pub fn parse_snapshot_event(data: [uint.U256], starting_from: u64) -> (SnapshotE
 }
 
 // ---------------------------------------------------------------------------
-// Limit Orders (`src/starknet/limitOrders.ts`)
+// Limit Orders
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -969,7 +964,7 @@ pub fn parse_order_closed(data: [uint.U256], starting_from: u64) -> (OrderClosed
 }
 
 // ---------------------------------------------------------------------------
-// Spline Liquidity Provider (`src/starknet/spline.ts`)
+// Spline Liquidity Provider
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)

@@ -1,0 +1,11 @@
+[
+  [
+    "Bearer monitor-secret",
+    {
+      "kind": "head-lag",
+      "ok": true,
+      "chains": ["mainnet", "opt-mainnet"],
+      "lagging": ["opt-mainnet"]
+    }
+  ]
+]

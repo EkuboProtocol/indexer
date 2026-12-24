@@ -69,7 +69,7 @@ Every chain in the snapshot should have an `indexer_cursor` row, and that block 
 **5. Apply any migrations newer than the snapshot**, since the dump reflects production at the time it was taken:
 
 ```bash
-bun run migrate
+PG_CONNECTION_STRING=postgres://localhost/postgres blood/bin/ekubo-indexer migrate
 ```
 
 ### Automated database dumps
@@ -78,7 +78,7 @@ Nightly backups run through `.github/workflows/pg-dump.yaml`, which connects to 
 
 ## Docker image
 
-Build the runtime image once. Bun executes the TypeScript sources directly, so no separate build step is required:
+Build the runtime image, which compiles and tests the Blood binary:
 
 ```bash
 docker build -t ekubo-indexer .
@@ -90,14 +90,24 @@ CI publishes the same image to GitHub Container Registry under `ghcr.io/ekubopro
 docker pull ghcr.io/ekuboprotocol/indexer:<git-sha>
 ```
 
-The resulting image can execute any of the TypeScript entrypoints. Run the network-specific indexer entrypoint directly:
+The image contains one binary, `ekubo-indexer`. Give it a command to run, for example a single chain's indexer:
 
 ```bash
 docker run --rm \
   -e NETWORK=mainnet \
+  -e PG_CONNECTION_STRING=<url> \
   -e STARKNET_RPC_URL=<url> \
-  ekubo-indexer bun src/starknet.ts
+  ekubo-indexer ekubo-indexer starknet
 ```
+
+| Command                      | What it runs                                             |
+| ---------------------------- | -------------------------------------------------------- |
+| `evm`, `starknet`            | One chain's indexer                                      |
+| `supervisor`                 | One indexer process per chain in `INDEXER_CHAINS_CONFIG` |
+| `migrate`                    | Database migrations                                      |
+| `price-sync`                 | Token prices                                             |
+| `monitor`                    | Head freshness reports                                   |
+| `dump-filters evm\|starknet` | The event filters of the current configuration, as JSON  |
 
 The image sets `NODE_ENV=production`, and in production a worker exits at
 startup unless its `EVM_RPC_URL` or `STARKNET_RPC_URL` is set in the process
@@ -106,20 +116,6 @@ key-free public URLs are only for local runs. Pass `-e NODE_ENV=development` to
 use them from the image. In production every database connection also needs
 `PG_SSL_ROOT_CERT` (for the production cluster,
 `/app/certs/digitalocean-ekubo-db-nyc1-ca.crt`).
-
-### Running scripts from the Docker image
-
-Override the command to reuse the same image for auxiliary scripts such as migrations. The default entrypoint is already `bun`, so point it to the desired TypeScript file:
-
-```bash
-docker run --rm ekubo-indexer scripts/migrate.ts
-```
-
-Match the examples in `.do/app.yaml` to run other helpers, e.g.:
-
-```bash
-docker run --rm ekubo-indexer src/price-sync/index.ts
-```
 
 Token metadata generation and database synchronization are owned by the
 [`EkuboProtocol/default-tokens`](https://github.com/EkuboProtocol/default-tokens)
@@ -159,9 +155,8 @@ Chainlink jobs are disabled when the interval is zero/unset or the config is emp
 
 ## Block streams
 
-Production EVM and Starknet workers share the Blood stream core in
-`blood/pkg_db_stream`. The TypeScript reference workers share
-`src/_shared/blockStream.ts`. See the [correctness argument and RPC evidence](docs/INDEXING-ENGINE-CORRECTNESS.md).
+EVM and Starknet workers share the stream core in `blood/pkg_db_stream`. See the
+[correctness argument and RPC evidence](docs/INDEXING-ENGINE-CORRECTNESS.md).
 The adapters read filtered
 ranges of events; only event-bearing blocks need event processing. Empty ranges
 still write a durable cursor and head, without inserting empty `blocks` rows.
@@ -185,14 +180,12 @@ restarts per chain, each re-requesting the refused range (EKU-502). Startup
 reads (the chain ID and the stored cursor) are retried the same way, so a total
 outage does not become a restart loop either.
 
-With more than one EVM endpoint, `src/evm/stickyRpc.ts` sends every request to
+With more than one EVM endpoint, `blood/pkg_evm_core/src/sticky_rpc.blood` sends every request to
 the current one, and changes it only at the top of a stream loop turn, before
-the finalized refresh and the plan. Plan, range read, reconciliation, stored-
-history recovery and the finality announcement therefore always share one
-endpoint. viem's `fallback()` is not used for this because it picks per request,
-which could fence one provider's logs with another's head (the A -> B -> A case
+the plan. Plan, range read, stored-history recovery and the finality check
+therefore always share one endpoint. Picking an endpoint per request could fence one provider's logs with another's head (the A -> B -> A case
 below). To the stream, a switch between turns is a changed view between turns,
-which the cursor check and the window diff already handle.
+which the cursor check already handles.
 
 - It leaves the current endpoint after a failed read, or when that endpoint's
   head is more than `RPC_STALE_HEAD_SECONDS` (default 120) behind the wall clock
@@ -213,9 +206,8 @@ which the cursor check and the window diff already handle.
 - Every switch and rejected probe is logged (`switched RPC endpoint`, `RPC
   endpoint not healthier; staying`) with the endpoint's origin only.
 
-Endpoint URLs carry the provider key, and viem copies the URL into every HTTP
-error message, so the logger redacts them from every line it writes
-(`src/_shared/redactSecrets.ts`): configured `EVM_RPC_URL` / `STARKNET_RPC_URL`
+Endpoint URLs carry the provider key, so the logger redacts them from every line
+it writes (`redact_secrets` in `blood/pkg_types/src/env_config.blood`): configured `EVM_RPC_URL` / `STARKNET_RPC_URL`
 values are reduced to their origin, and key-shaped URL parts (`/v2/<key>`,
 `/rpc/v0_10/<key>`, `dkey=`, `apikey=`) are masked wherever they appear.
 
@@ -229,19 +221,21 @@ reads (A -> B -> A) violates this assumption. A single URL alone cannot enforce
 this contract; do not put an uncoordinated multi-provider proxy behind it.
 Starknet requires the equivalent consistency for its paginated event reads.
 
-Each range is fenced by its ending block hash: read the ending header, fetch all
-logs/pages and fresh event headers, verify the previous cursor, then re-read the
-ending header. Nothing is emitted until those checks succeed. A missing or
-incorrect trailing header cannot advance the cursor. Events in the ending block
-must agree with its header. Starknet also pins the event query's `to_block` to
-that hash. Cursor verification and stored-history recovery remain necessary for
-real chain reorgs, including those that happen while the indexer is offline.
+Each block range is read once, starting right above the cursor. It is fenced by
+its ending block hash: read the ending header, fetch all logs or pages, verify the
+previous cursor, then re-read the ending header. Nothing is emitted until those
+checks succeed. A missing or incorrect trailing header cannot advance the cursor.
+Events in the ending block must agree with its header. Starknet also pins the
+event query's `to_block` to that hash.
 
-EVM verifies the header of every fresh event-bearing block, including blocks
-whose logs carry timestamps. This catches intermediate logs from an orphaned fork.
-The ending header is reused for its timestamp and base fee. Historical base fees
-are not stored in `blocks`; the head fee remains on `indexer_cursor` for quoting.
-Starknet still completes fresh event-bearing blocks from its block API.
+When the range is the single block after the cursor, the ending header's parent
+hash is the cursor check, so that lookup is skipped. Headers of intermediate event
+blocks are read only for a timestamp the logs did not carry; Starknet always needs
+them. Historical base fees are not stored in `blocks`; the head fee remains on
+`indexer_cursor` for quoting.
+
+A poll therefore costs one call when the head has not moved, three when it moved by
+one block and four otherwise, plus those timestamp lookups.
 
 These checks rely on the provider contract above. They detect observed branch
 changes and malformed results; they do not cryptographically prove event
@@ -269,42 +263,47 @@ bounds pages per range. Configure the range and cap for the provider in use.
 
 ### Reorgs, restart, and finality
 
-The stream re-reads an event window below the cursor and compares hashes and
-counts. It also verifies the saved cursor hash, which commits to the history below
-it. A deeper reorg therefore cannot be hidden merely by falling outside the
-polling window. Recovery uses a matching block in the window when possible;
-otherwise it walks persisted event-bearing blocks backwards until a canonical
-hash matches. Without a verified checkpoint it rebuilds from the configured initial indexing
-boundary (block zero if none is supplied), rather than guessing a rewind depth.
-An unavailable checkpoint stops recovery.
+Nothing at or below the cursor is read again. The cursor's hash commits to its
+whole ancestry, so finding it still canonical proves the stored prefix, and finding
+it replaced starts recovery. Recovery walks the stored event-bearing blocks and the
+last confirmed finalized block, highest first, until a hash matches the chain, then
+rolls back to that block and reads forward. Without a verified checkpoint it rebuilds
+from the configured initial indexing boundary (block zero if none is supplied),
+rather than guessing a rewind depth. An unavailable checkpoint stops recovery.
 
-Startup verifies the persisted cursor and waits for a head covering it before seeding the window. If its hash is
-missing, recovery replays from verified stored history. A second check during the
-range catches a reorg between startup verification and seeding. The seeded window
-is then checked against the `blocks` table: an event-bearing block at or below the
-cursor that is missing, has a different hash, or contains fewer filter matches than the new read is rolled back and
-re-indexed. Without that, a block skipped just before a restart -- a provider
-whose log index lagged its head for one read -- was adopted as already emitted and
-lost for good (EKU-272, Ethereum block 25739240). Adding a filter address and restarting
-therefore rolls back one window on the first read, because the chain now reports
-events the store never took. That is expected and bounded, not a fault. Rollback clears
-orphaned head/gas metadata and any finalized cursor above the rollback height.
+Startup makes the same check on the persisted cursor. A cursor stored without a hash
+is replaced by verified stored history. Rollback clears orphaned head/gas metadata
+and any finalized cursor above the rollback height.
 
-Newly reported finality remains pending until the previous window has been
-reconciled and the worker has indexed through the candidate. The worker checks
-the candidate's numbered header, then verifies the cursor hash again. This also
-applies on quiet polls. A replica that catches up to a replacement fork between
-reads must not advance finality over a cursor on the old fork. The candidate
-stays pending until the two hashes agree with one history. It cannot move the read
-floor first and hide a reorg that happened just before finalization. Current RPC
-finality is not used to bound recovery of previously stored, possibly orphaned
-events. EVM uses `finalized`; Starknet uses `l1_accepted`.
+Because a range is read once, an answer that is silently short is not repaired
+later: the provider contract above is what guarantees completeness. For the same
+reason, adding a filter address and restarting does not index its past events.
+Re-index the chain instead, as below.
+
+#### Re-indexing from a block
+
+Stop the chain's worker, then keep everything up to block `N` and delete the rest:
+
+```sql
+SELECT reset_indexer_cursor(<chain_id>, <N>);
+```
+
+The next start indexes from the last stored event block at or below `N`. The end-to-end
+test `evm-reset` runs this and checks that every table comes back the same. In production
+it deletes data and leaves the chain behind until it has caught up, so it needs the
+production gate.
+
+Finality is read every five minutes, only when the worker is caught up. EVM uses
+`finalized`; Starknet uses `l1_accepted`. The finalized block is re-read by number and
+then the cursor by hash, so a replica on another fork cannot finalize blocks this
+worker never indexed. If either differs, the reading is dropped and tried again next
+time. Finality only gives recovery a landing block and protects stored history from
+deletion; it does not affect which blocks are read.
 
 #### Rollback limits
 
 Every rollback deletes the stored blocks above its target, and the cascade deletes
-their events. Window rollbacks are bounded by the re-read window, but stored-history
-recovery is not: an RPC endpoint answering for the wrong chain, or with corrupt
+their events. Recovery has no depth limit of its own: an RPC endpoint answering for the wrong chain, or with corrupt
 hashes, fails every stored block and lands on the initial boundary, deleting the
 chain's whole history. Before deleting anything, the worker refuses:
 
@@ -314,14 +313,10 @@ chain's whole history. Before deleting anything, the worker refuses:
   endpoint is wrong or finality itself failed. The walk stops at that block rather
   than reading every stored block first. This is the persisted cursor, not the
   endpoint's current finalized block: rows orphaned while the worker was down can
-  sit below the latter and are still removed. Window rollbacks are not bounded by
-  finality, because re-indexing a block the store missed, or events a newly added
-  filter address now matches, legitimately deletes canonical finalized rows; on
-  chains that finalize within a few blocks the first window after a restart reaches
-  below the persisted finalized block.
+  sit below the latter and are still removed.
 - any rollback deeper than `MAX_REORG_DEPTH` blocks below the persisted cursor, when
-  that is set. It is unset by default; if set, it must be at least the re-read window
-  (at most half `GET_LOGS_RANGE_SIZE`) or a filter change can never be re-indexed.
+  that is set. It is unset by default. Recovery lands on a stored event block, so on
+  a quiet chain a shallow reorg can still roll back far.
 
 A refusal logs `evt: "rollback_refused"` with the reason, block numbers, finalized
 block and limit, then exits without deleting anything. The in-process chain supervisor restarts
@@ -331,11 +326,6 @@ alerts. Fix the endpoint first. Only if the chain really did reorg past the
 persisted cursor should an operator, under a separately authorized database change,
 clear `finalized_order_key` for that chain (or raise `MAX_REORG_DEPTH`) and let the
 next start roll back.
-
-`REORG_WINDOW_SECONDS` (default 120) determines the inexpensive comparison window
-from the observed block rate. It is capped at half `GET_LOGS_RANGE_SIZE` to ensure
-forward progress. A smaller window can make recovery replay more history; cursor
-verification remains active regardless of that cap.
 
 ### Polling and backoff
 
@@ -348,94 +338,57 @@ Range queries still cover every intervening block when the head advances.
 
 ### Head freshness monitor
 
-The production worker checks head freshness inside the VPC with
-`ekubo-indexer monitor` and sends results to Cloudflare for email alerts via
-the [indexer monitor](docs/INDEXER-MONITOR.md). The
-scripts below share its rules and remain for manual runs.
+`ekubo-indexer monitor` checks head freshness inside the VPC, and a Cloudflare
+Worker checks the public API and quoter. Both alert by email; see the
+[indexer monitor](docs/INDEXER-MONITOR.md).
 
-`scripts/monitorHeadLag.ts` reads `indexer_cursor` (read-only) and alerts a
-Paperclip routine webhook when a chain's `head_block_time` is more than its
-threshold behind the database clock on `HEAD_LAG_SUSTAIN_CHECKS` (default 2)
-consecutive runs, or when the check itself fails that many times in a row. Run it
-every minute. A live chain's lag is its block time plus at most
-`MAX_POLL_INTERVAL_MS`, since the head is written on every poll; the default
-threshold is 300 s (`HEAD_LAG_THRESHOLD_SECONDS`), half the interface's
-ten-minute "API Performance Degraded" banner. `HEAD_LAG_CHAINS` is a comma list
-of `chainId=name[:seconds|off]`: listed chains must be present, and unlisted
-rows are still checked at the default. An ongoing lag re-alerts at most once per
-`HEAD_LAG_REALERT_MINUTES` (default 60); streaks live in `HEAD_LAG_STATE`. The
-rules are in `scripts/headLagRules.ts`; `--test-alert` proves delivery. It uses
-block time, not `last_updated`, because a provider that freezes its `latest`
-block produces no error at all (Unichain, 2026-09-30, EKU-500).
-
-### Public endpoint monitor
-
-`scripts/monitorPublicEndpoints.ts` requests two public endpoints for every
-chain: the API's latest indexed block (`GET /blocks/<chainId>/latest` on
-`https://prod-api.ekubo.org`, through the Worker, Hyperdrive and the database)
-and the chain's quoter health (`GET /<chainId>/health` on
-`https://prod-api-quoter.ekubo.org`). It POSTs an HMAC-signed alert to
-`ALERT_WEBHOOK_URL` when a request fails on `ENDPOINT_MONITOR_SUSTAIN_CHECKS`
-(default 2) consecutive runs, or when a quoter's latest block is more than
-`ENDPOINT_MONITOR_QUOTER_LAG_SECONDS` (default 300) older than the block the API
-reports for that chain. Run it every minute. A request fails on a network error,
-a timeout (`ENDPOINT_MONITOR_TIMEOUT_MS`, default 10 s), any status other than
-200, or a body without the block. If every request fails and a control request
-to a third party (`ENDPOINT_MONITOR_CONTROL_URL`) fails too, the run counts as
-the monitor's host being offline and raises nothing. `ENDPOINT_MONITOR_CHAINS`
-is a comma list of `chainId=name` and defaults to the production chains. An
-ongoing failure re-alerts at most once per `ENDPOINT_MONITOR_REALERT_MINUTES`
-(default 60); streaks live in `ENDPOINT_MONITOR_STATE`. The rules are in
-`scripts/publicEndpointRules.ts`; `--test-alert` proves delivery.
-
-### Verification
-
-`scripts/verifyStarknetStream.ts` compares a settled range against stored events.
-The new consistency checks prevent future inconsistent commits; correcting an
-already inconsistent historical range requires replaying from a verified point
-before that range.
-
-`scripts/verifyLogStream.ts` settles the question directly for a given chain and
-range, replaying it through the stream and diffing against a direct query:
-
-```
-bun scripts/verifyLogStream.ts https://mainnet.base.org base 600 100 \
-  0x4200000000000000000000000000000000000006
-```
-
-It exits non-zero on any mismatch.
-
-### Repairing individual finalized EVM blocks
-
-`scripts/backfillBlocks.ts <block>...` indexes finalized blocks the stream skipped
-without moving the cursor. It is a dry run (rolled back) unless given `--apply`.
-It uses the runtime's processors and DAO, then recomputes `pool_states` for pools
-with a backfilled swap, because `on_insert_swap` assumes the newest swap. It
-refuses to commit if any current pool state would change. The other triggers on
-these tables are order-independent. To reverse a backfill, delete the block
-through the same cascade a reorg uses:
-`DELETE FROM blocks WHERE chain_id = <chain> AND block_number = <block>`.
+A chain's lag is `head_block_time` against the database clock. A live chain's lag is its
+block time plus at most `MAX_POLL_INTERVAL_MS`, since the head is written on every poll.
+The default threshold is 300 s (`HEAD_LAG_THRESHOLD_SECONDS`), half the interface's
+ten-minute "API Performance Degraded" banner. `HEAD_LAG_CHAINS` is a comma list of
+`chainId=name[:seconds|off]`. It uses block time, not `last_updated`, because a provider
+that freezes its `latest` block produces no error at all (Unichain, 2026-09-30, EKU-500).
 
 ## Database migrations
 
-- Local: `bun run migrate` or `bun scripts/migrate.ts` (both invoke `scripts/migrate.ts`).
-- Docker: `docker run --rm --env-file .env ekubo-indexer scripts/migrate.ts`.
+- Local: `ekubo-indexer migrate` with `PG_CONNECTION_STRING` set, from the repository root.
+- Docker: `docker run --rm --env-file .env ekubo-indexer ekubo-indexer migrate`.
 - DigitalOcean: the `.do/app.yaml` `run-migrations` pre-deploy job automatically applies migrations before rolling out new workers, ensuring the Postgres schema is up-to-date.
 
-Migration files live under `migrations/` and execute in order via `scripts/migrate.ts`.
+Migration files live under `migrations/` and execute in order. Applied ones must stay byte-identical.
 
 ## DigitalOcean App Spec
 
 The DigitalOcean Apps spec in `.do/app.yaml` documents the full production stack:
 
-- Workers for each network (e.g.: `starknet-mainnet`, `eth-mainnet`, `base-mainnet`) that run the corresponding network entrypoint (`bun src/starknet.ts` or `bun src/evm.ts`) with the appropriate `NETWORK` value, pulling the published Docker image (`ghcr.io/ekuboprotocol/indexer:${IMAGE_TAG}`).
-- Managed Postgres (`ekubo-db-nyc1`) wired in via the `PG_CONNECTION_STRING` env var, verified against the cluster CA named by `PG_SSL_ROOT_CERT`, alongside the per-worker RPC secrets (`EVM_RPC_URL`, `STARKNET_RPC_URL`).
-- A `run-migrations` pre-deploy job and the long-running `src/price-sync/index.ts` process. Each price source/chain job has an independent timer, with separately configured CoinGecko and Chainlink cadences. The app spec discovers Chainlink feeds for eligible tokens on Ethereum, Base, Arbitrum, and Robinhood through Chainlink's multi-network catalogs and the existing Alchemy API key secret.
+- An `indexer` worker running `ekubo-indexer supervisor`, which starts one process per chain, and an `indexer-monitor` worker, both from the published Docker image (`ghcr.io/ekuboprotocol/indexer:${IMAGE_TAG}`).
+- Managed Postgres (`ekubo-db-nyc1`) wired in via the `PG_CONNECTION_STRING` env var, verified against the cluster CA named by `PG_SSL_ROOT_CERT`, alongside the per-chain RPC secrets (`EVM_RPC_URL`, `STARKNET_RPC_URL`).
+- A `run-migrations` pre-deploy job and the long-running `token-price-sync` worker (`ekubo-indexer price-sync`). Each price source/chain job has an independent timer, with separately configured CoinGecko and Chainlink cadences. The app spec discovers Chainlink feeds for eligible tokens on Ethereum, Base, Arbitrum, and Robinhood through Chainlink's multi-network catalogs and the existing Alchemy API key secret.
 - Alerts, emailed by App Platform: a failed deployment, and for every worker sustained CPU or memory saturation and container restarts. The thresholds and the measurements behind them are in the comment above `alerts: &worker-alerts`.
 
 Use this file as a base to recreate the stack in a new DigitalOcean App Platform project or as a reference for configuring similar infrastructure elsewhere.
 
 ## Breaking changelog (tracking as of 2025-11-17)
+
+Older entries name TypeScript files and `scripts/*.ts` that no longer exist. Commit
+`008e662` is the last one on `main` that has them.
+
+### 2026-12-24 Each block range is read once, and the TypeScript indexer is removed (no schema change)
+
+- The engine no longer re-reads recent blocks to compare them with what is stored.
+  It recovers from the hash of its cursor alone, which cuts RPC use. A provider
+  answer that is silently short is therefore not repaired later. See
+  [What the engine does not repair](docs/INDEXING-ENGINE-CORRECTNESS.md#what-the-engine-does-not-repair).
+- `REORG_WINDOW_SECONDS` is removed and ignored if set.
+- Adding a filter address and restarting no longer indexes its recent events.
+  [Re-index the chain](#re-indexing-from-a-block) instead.
+- `src/`, `parity-harness/` and the TypeScript operator scripts are removed. Use
+  `ekubo-indexer migrate` for `bun run migrate`, and `reset_indexer_cursor` to repair a
+  chain. `scripts/backfillBlocks.ts`, which filled single blocks without a rollback,
+  has no replacement.
+
+No operator action is needed to deploy. To roll back, redeploy the previous image; both
+versions use the same tables.
 
 ### 2026-12-24 Head-lag reporting on all networks (no schema change)
 

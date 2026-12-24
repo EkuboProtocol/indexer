@@ -4,27 +4,11 @@
   "version": "0.0.1",
   "description": "Indexes Ekubo data into a Postgres database",
   "scripts": {
-    "base:mainnet": "NETWORK=base-mainnet bun src/evm.ts",
-    "arb:mainnet": "NETWORK=arb-mainnet bun src/evm.ts",
-    "polygon:mainnet": "NETWORK=polygon-mainnet bun src/evm.ts",
-    "bsc:mainnet": "NETWORK=bsc-mainnet bun src/evm.ts",
-    "opt:mainnet": "NETWORK=opt-mainnet bun src/evm.ts",
-    "gnosis:mainnet": "NETWORK=gnosis-mainnet bun src/evm.ts",
-    "unichain:mainnet": "NETWORK=unichain-mainnet bun src/evm.ts",
-    "worldchain:mainnet": "NETWORK=worldchain-mainnet bun src/evm.ts",
-    "ink:mainnet": "NETWORK=ink-mainnet bun src/evm.ts",
-    "elysium:mainnet": "NETWORK=elysium-mainnet bun src/evm.ts",
-    "eth:mainnet": "NETWORK=mainnet bun src/evm.ts",
-    "eth:sepolia": "NETWORK=sepolia bun src/evm.ts",
-    "mega:mainnet": "NETWORK=megaeth bun src/evm.ts",
-    "monad:mainnet": "NETWORK=monad bun src/evm.ts",
-    "starknet:mainnet": "NETWORK=mainnet bun src/starknet.ts",
-    "sync-token-prices": "bun src/price-sync/index.ts",
-    "migrate": "bun scripts/migrate.ts",
     "test": "bun test --timeout 30000",
+    "test:e2e": "bun tests/e2e/run.ts",
     "lint": "bun scripts/lint.ts",
-    "typecheck": "bun node_modules/@typescript/native/bin/tsc -b",
     "lint:prune": "bun scripts/lint.ts --prune",
+    "typecheck": "bun node_modules/@typescript/native/bin/tsc -b",
     "format": "oxfmt",
     "format:check": "oxfmt --check"
   },
@@ -39,15 +23,8 @@
     "@typescript/native": "npm:typescript@^7.0.2",
     "oxfmt": "0.80.0",
     "oxlint": "1.95.0",
-    "oxlint-tsgolint": "^7.0.2008"
-  },
-  "dependencies": {
-    "@effect/platform-bun": "4.1.5",
-    "dotenv": "^18.0.10",
-    "effect": "4.1.5",
+    "oxlint-tsgolint": "^7.0.2008",
     "postgres": "4.1.1",
-    "postgres-shift": "^1.0.2",
-    "viem": "^2.58.10",
-    "winston": "^3.19.0"
+    "viem": "^2.58.10"
   }
 }

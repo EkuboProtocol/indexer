@@ -1,0 +1,5 @@
+[
+ "/public.blocks/added/2/fork_counter\n    expected \"0\"\n    actual   \"1\"",
+ "/public.blocks/added/3/fork_counter\n    expected \"0\"\n    actual   \"1\"",
+ "/public.indexer_cursor/added/0/fork_counter\n    expected \"0\"\n    actual   \"1\""
+]

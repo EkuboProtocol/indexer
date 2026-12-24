@@ -1,6 +1,5 @@
 /// Complete EVM indexer assembly, extension dispatch (`ZeroSeedLaunch`, `MEVCapture v2.1`,
 /// `LimitOrders` + startup catch-up, `UI Multipliers`), and `BlockStream` + `Runtime` loop.
-/// 100% behavioral parity with `src/evm.ts`, `src/runtime.ts`, and `src/_shared/blockStream.ts`.
 namespace ekubo_indexer
 
 pub const SLOT_ZSL: str = "zsl"
@@ -81,7 +80,6 @@ priv fn filter_desc_to_external_proc(
     }
 }
 
-/// Exact parity with `src/evm.ts::createEvmIndexing()`.
 pub fn build_evm_indexing(
     env: pkg_types.EnvMap,
     chain_id_opt: Option<i64>,
@@ -351,7 +349,6 @@ priv fn block_has_log_from(block: pkg_types.StreamEvmBlock, a: abi.Address20, b:
     false
 }
 
-/// Exact parity with `src/evm/mevCaptureV21.ts::recordMevCaptureV21BlockState`.
 pub fn record_mev_capture_v21_block_state(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -430,7 +427,7 @@ pub fn record_mev_capture_v21_block_state(
     }
 }
 
-/// Runs `catchUpLimitOrdersOnStartup` (`src/evm/limitOrdersCatchUp.ts`).
+/// Backfills limit order events from their deployment up to the cursor.
 pub fn run_evm_limit_orders_startup_catch_up(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -593,18 +590,6 @@ pub fn create_sticky_rpc_from_env(
     pkg_evm_core.StickyRpc.new(move endpoints, opts, now_ms)?
 }
 
-priv fn evm_blocks_to_digests(blocks: [pkg_types.StreamEvmBlock]) -> Map<i64, pkg_types.BlockDigest> {
-    let out = Map.new<i64, pkg_types.BlockDigest>()
-    for i in 0u64..blocks.len() {
-        let b = blocks[i]
-        out.insert(b.header.number, pkg_types.BlockDigest {
-            hash: b.header.hash,
-            event_count: get_evm_planned_events(b).to_u64(),
-        })
-    }
-    out
-}
-
 priv fn evm_validate_range_blocks(
     blocks: [pkg_types.StreamEvmBlock],
     from_block: i64,
@@ -631,21 +616,14 @@ priv fn is_stale_snapshot_err(e: pkg_types.IndexerError) -> bool {
     e is .StaleSnapshot(_)
 }
 
-priv fn evm_finalize_if_due(
+priv fn evm_refresh_finality(
     mut state: pkg_db_stream.BlockStreamState,
     rpc: pkg_evm_core.StickyRpc,
-    through: i64,
 ) -> Option<pkg_types.IndexerCursor> needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
-    if pkg_db_stream.can_accept_pending_finalized(state, through) is .Some(pending) {
-        let candidate = rpc.eth_get_block_by_number(.Number(pending.number))?
-        let cursor_after: Option<pkg_types.ChainHead> = if pending.number == state.cursor_block {
-            .None
-        } else {
-            rpc.eth_get_block_by_number(.Number(state.cursor_block))?
-        }
-        pkg_db_stream.accept_pending_finalized(mut state, candidate, cursor_after)?
-    }
-    pkg_db_stream.finalize_if_due(mut state)
+    let .Some(seen) = rpc.eth_get_block_by_number(.Finalized)? else { return .None }
+    let confirmed = rpc.eth_get_block_by_number(.Number(seen.number))?
+    let cursor_after = rpc.eth_get_block_by_number(.Number(state.cursor_block))?
+    pkg_db_stream.accept_finalized(mut state, seen, confirmed, cursor_after)
 }
 
 priv fn evm_common_stored_cursor(
@@ -656,10 +634,9 @@ priv fn evm_common_stored_cursor(
     before_in: i64,
     starting_cursor_block: i64,
     max_reorg_depth: Option<i64>,
-    finalized: Option<pkg_types.ChainHead>,
+    finalized: Option<pkg_types.IndexerCursor>,
 ) -> pkg_types.IndexerCursor needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
     let before = before_in
-    let first = true
     while true {
         pkg_db_stream.assert_recovery_walk_allowed(
             mut conn,
@@ -669,7 +646,7 @@ priv fn evm_common_stored_cursor(
             max_reorg_depth,
         )?
         let stored_opt = pkg_db_stream.dao_load_previous_block_cursor(mut conn, chain_id, before)?
-        let candidate_opt: Option<pkg_types.IndexerCursor> = match stored_opt {
+        let indexed: Option<pkg_types.IndexerCursor> = match stored_opt {
             .Some(c) => .Some(c),
             .None => {
                 if starting_cursor_block < before {
@@ -679,26 +656,18 @@ priv fn evm_common_stored_cursor(
                 }
             }
         }
-        let .Some(candidate) = candidate_opt else { break }
+        let .Some(candidate) = pkg_db_stream.higher_recovery_candidate(before, indexed, finalized) else { break }
         let fetched = rpc.eth_get_block_by_number(.Number(candidate.order_key))?
         let verified_opt = pkg_db_stream.verify_recovery_candidate(candidate, fetched, before)?
         if verified_opt is .Some(verified) {
-            if first {
-                let refetched_fin: Option<pkg_types.ChainHead> = match finalized {
-                    .Some(fin) => rpc.eth_get_block_by_number(.Number(fin.number))?,
-                    .None => .None,
-                }
-                return pkg_db_stream.maybe_finalized_above(verified, before, finalized, refetched_fin)
-            }
             return verified
         }
-        first = false
         before = candidate.order_key
     }
     pkg_types.IndexerCursor { order_key: 0i64, unique_key: .None }
 }
 
-/// Runs a complete EVM chain indexer worker (`src/evm.ts` + `src/runtime.ts`), releasing its
+/// Runs a complete EVM chain indexer worker, releasing its
 /// DB advisory lock and closing `pg.Conn` cleanly on every exit or cancellation path.
 pub fn run_evm_indexer(
     env_in: pkg_types.EnvMap,
@@ -734,7 +703,6 @@ pub fn run_evm_indexer(
     let poll_interval_ms = pkg_types.env_positive_i64(env, "POLL_INTERVAL_MS", 2_000i64)?
     let max_poll_interval_ms = pkg_types.env_positive_i64(env, "MAX_POLL_INTERVAL_MS", 30_000i64)?
     let quiet_polls_before_backoff = pkg_types.env_positive_i64(env, "QUIET_POLLS_BEFORE_BACKOFF", 30i64)?
-    let reorg_window_seconds = pkg_types.env_positive_i64(env, "REORG_WINDOW_SECONDS", 120i64)?
 
     let bundle = build_evm_indexing(env, .Some(chain_id))?
     let limit_orders_emitters = pkg_evm_addons.configured_limit_orders_emitters(bundle.limit_orders_cfg)
@@ -873,7 +841,6 @@ pub fn run_evm_indexer(
                         poll_interval_ms,
                         max_poll_interval_ms,
                         quiet_polls_before_backoff,
-                        reorg_window_seconds,
                         bundle,
                         limit_orders_emitters.view_of(),
                         deploy_block_override,
@@ -916,7 +883,6 @@ priv fn run_evm_locked_loop(
     poll_interval_ms: i64,
     max_poll_interval_ms: i64,
     quiet_polls_before_backoff: i64,
-    reorg_window_seconds: i64,
     bundle: EvmIndexingBundle,
     limit_orders_emitters: [abi.Address20],
     deploy_block_override: Option<i64>,
@@ -964,8 +930,7 @@ priv fn run_evm_locked_loop(
         max_poll_interval_ms,
         quiet_polls_before_backoff,
         max_log_range_blocks,
-        reorg_window_seconds,
-        finalized_refresh_interval_ms: 30_000i64,
+        finalized_refresh_interval_ms: 300_000i64,
         heartbeat_interval_ms: 10_000i64,
         provider_outage_budget_ms: 600_000i64,
     }
@@ -1055,8 +1020,7 @@ priv fn run_evm_locked_loop(
                                     "Startup cursor verification rolling back from block ${prev_blk} to canonical block ${inv_cur.order_key}",
                                     env,
                                 )
-                                let _ = pkg_db_stream.rollback_to(mut state, inv_cur.order_key + 1i64)
-                                state.cursor_hash = inv_cur.unique_key
+                                pkg_db_stream.rollback_to(mut state, inv_cur)
                                 current_cursor = pkg_db_stream.runtime_apply_invalidate(
                                     mut conn,
                                     chain_id,
@@ -1116,15 +1080,6 @@ priv fn run_evm_locked_loop(
 
                     let _hb = pkg_db_stream.heartbeat_if_due(mut state, stream_opts, now_ms)
 
-                    // `refreshFinalized`
-                    if pkg_db_stream.should_refresh_finalized(state, stream_opts, now_ms) {
-                        state.last_finalized_refresh_ms = now_ms
-                        let fin_opt: Option<pkg_types.ChainHead> = rpc.eth_get_block_by_number(.Finalized) ?? .None
-                        if fin_opt is .Some(fin) {
-                            let _ = pkg_db_stream.record_pending_finalized(mut state, fin, now_ms)
-                        }
-                    }
-
                     // `planOrWait`
                     let head_res: Result<Option<pkg_types.ChainHead>, pkg_types.IndexerError> = try {
                         rpc.eth_get_block_by_number(.Latest)?
@@ -1157,21 +1112,22 @@ priv fn run_evm_locked_loop(
                         continue
                     }
                     state.last_head = .Some(head.clone_val())
-                    pkg_db_stream.observe_block_rate(mut state, head.number, head.timestamp_ms)
-                    let _ = pkg_db_stream.should_warn_window_capped(mut state, stream_opts)
 
-                    let .Some(plan_win) = pkg_db_stream.window_for_with_range_cap(state, head.number, stream_opts) else {
+                    let .Some(plan_win) = pkg_db_stream.plan_read(state, head.number, stream_opts) else {
                         let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)
                         if pkg_price_monitor.wait_cancel_or_ms(cancel, wait_ms) { return }
                         continue
                     }
 
-                    if pkg_db_stream.head_unchanged(state, head) {
+                    if pkg_db_stream.at_head(state, head) {
                         pkg_db_stream.clear_read_failures(mut state)
-                        // `announceFinalized`
-                        if evm_finalize_if_due(mut state, rpc, head.number)? is .Some(fin_cur) {
-                            pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
-                            log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
+                        if pkg_db_stream.finality_refresh_due(mut state, stream_opts, pkg_price_monitor.now_epoch_ms()) {
+                            // Finality only shortens later recoveries, so a failed read can wait.
+                            let fin_opt: Option<pkg_types.IndexerCursor> = evm_refresh_finality(mut state, rpc) ?? .None
+                            if fin_opt is .Some(fin_cur) {
+                                pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
+                                log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
+                            }
                         }
                         state.quiet_polls += 1i64
                         if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {
@@ -1185,7 +1141,7 @@ priv fn run_evm_locked_loop(
                     // `readFreshSnapshot` — stage dynamic discoveries on a clone so a stale
                     // or rolled-back snapshot can never contaminate `known_discovered`!
                     let staged_disc = known_discovered.clone_val()
-                    let snap_res: Result<(Vec<pkg_types.StreamEvmBlock>, Vec<pkg_types.StreamEvmBlock>, pkg_types.ChainHead, bool, pkg_evm_core.DiscoveredAddresses), pkg_types.IndexerError> = try {
+                    let snap_res: Result<(Vec<pkg_types.StreamEvmBlock>, pkg_types.ChainHead, bool, pkg_evm_core.DiscoveredAddresses), pkg_types.IndexerError> = try {
                         let anchor = if plan_win.to == head.number {
                             head.clone_val()
                         } else {
@@ -1196,31 +1152,32 @@ priv fn run_evm_locked_loop(
                             )?
                         }
                         let next_disc = staged_disc
-                        let range_blocks = pkg_evm_core.read_evm_range(
-                            rpc.current_url(),
-                            bundle.filters.view_of(),
-                            plan_win.from,
-                            plan_win.to,
-                            rpc.current_suspect_log_count(),
-                            mut next_disc,
-                        )?
-                        evm_validate_range_blocks(range_blocks.view_of(), plan_win.from, anchor)?
-                        let fresh: Vec<pkg_types.StreamEvmBlock> = []
-                        for bi in 0u64..range_blocks.len() {
-                            if range_blocks[bi].header.number > state.cursor_block {
-                                fresh.push(range_blocks[bi].clone())
-                            }
+                        // At the cursor's own height there is nothing to read, only its hash to check.
+                        let blocks: Vec<pkg_types.StreamEvmBlock> = []
+                        if plan_win.from <= plan_win.to {
+                            blocks = pkg_evm_core.read_evm_range(
+                                rpc.current_url(),
+                                bundle.filters.view_of(),
+                                plan_win.from,
+                                plan_win.to,
+                                rpc.current_suspect_log_count(),
+                                mut next_disc,
+                            )?
                         }
-                        pkg_evm_core.complete_fresh_timestamps(rpc.current_endpoint(), mut fresh, anchor)?
+                        evm_validate_range_blocks(blocks.view_of(), plan_win.from, anchor)?
+                        pkg_evm_core.complete_blocks(rpc.current_endpoint(), mut blocks, anchor)?
                         let cursor_changed: bool = match state.cursor_hash {
                             .None => false,
-                            .Some(ch) => {
-                                let cb = pkg_db_stream.require_valid_header(
-                                    rpc.eth_get_block_by_number(.Number(state.cursor_block))?,
-                                    state.cursor_block,
-                                    true,
-                                )?
-                                cb.hash != ch
+                            .Some(ch) => match pkg_db_stream.cursor_hash_named_by(state, anchor) {
+                                .Some(parent) => parent != ch,
+                                .None => {
+                                    let cb = pkg_db_stream.require_valid_header(
+                                        rpc.eth_get_block_by_number(.Number(state.cursor_block))?,
+                                        state.cursor_block,
+                                        true,
+                                    )?
+                                    cb.hash != ch
+                                }
                             }
                         }
                         let end_chk = pkg_db_stream.require_valid_header(
@@ -1233,10 +1190,10 @@ priv fn run_evm_locked_loop(
                                 "Block ${anchor.number} changed hash during the range read; retry the snapshot"
                             )
                         }
-                        (move range_blocks, move fresh, move anchor, cursor_changed, move next_disc)
+                        (move blocks, move anchor, cursor_changed, move next_disc)
                     }
 
-                    let (all_blocks, fresh_blocks, anchor, cursor_changed, accepted_disc) = match snap_res {
+                    let (event_blocks, anchor, cursor_changed, accepted_disc) = match snap_res {
                         .Ok(t) => {
                             pkg_db_stream.clear_stale_snapshots(mut state)
                             pkg_db_stream.clear_read_failures(mut state)
@@ -1276,39 +1233,18 @@ priv fn run_evm_locked_loop(
                         }
                     }
 
-                    // `reconcileSnapshot`
-                    let digests = evm_blocks_to_digests(all_blocks.view_of())
-                    let rollback_cursor_opt: Option<pkg_types.IndexerCursor> = if !cursor_changed {
-                        pkg_db_stream.reconcile_stored_window(
-                            mut conn, chain_id, mut state, digests, plan_win, starting_cursor_block,
+                    if cursor_changed {
+                        let inv_cur = evm_common_stored_cursor(
+                            mut conn,
+                            rpc,
+                            chain_id,
+                            current_cursor,
+                            state.cursor_block + 1i64,
+                            starting_cursor_block,
+                            max_reorg_depth,
+                            state.finalized,
                         )?
-                    } else {
-                        match pkg_db_stream.find_common_emitted_block(state, digests) {
-                            .Some(common_blk) => .Some(pkg_db_stream.rollback_to(mut state, common_blk + 1i64)),
-                            .None => {
-                                let rec = evm_common_stored_cursor(
-                                    mut conn,
-                                    rpc,
-                                    chain_id,
-                                    current_cursor,
-                                    state.cursor_block + 1i64,
-                                    starting_cursor_block,
-                                    max_reorg_depth,
-                                    state.finalized.clone(),
-                                )?
-                                let _ = pkg_db_stream.rollback_to(mut state, rec.order_key + 1i64)
-                                state.cursor_hash = rec.unique_key
-                                .Some(rec)
-                            }
-                        }
-                    }
-
-                    if rollback_cursor_opt is .Some(rollback) {
-                        let inv_cur = if rollback.unique_key.is_none() && rollback.order_key > 0i64 {
-                            let landing = rpc.eth_get_block_by_number(.Number(rollback.order_key))?
-                            let tip = rpc.eth_get_block_by_number(.Number(current_cursor.order_key))?
-                            pkg_db_stream.anchor_empty_landing(mut state, current_cursor, landing, tip)?
-                        } else { rollback }
+                        pkg_db_stream.rollback_to(mut state, inv_cur)
                         let prev_blk = current_cursor.order_key
                         log_worker_warn(
                             wtag,
@@ -1339,26 +1275,20 @@ priv fn run_evm_locked_loop(
                     known_discovered = move accepted_disc
 
                     // Emit fresh blocks + optional empty tail head block
-                    if !fresh_blocks.is_empty() {
+                    if !event_blocks.is_empty() {
                         state.quiet_polls = 0i64
                     }
-                    let last_fresh_num: Option<i64> = if fresh_blocks.is_empty() {
+                    let last_event_num: Option<i64> = if event_blocks.is_empty() {
                         .None
                     } else {
-                        .Some(fresh_blocks[fresh_blocks.len() - 1u64].header.number)
+                        .Some(event_blocks[event_blocks.len() - 1u64].header.number)
                     }
-                    let tail_opt = pkg_db_stream.tail_empty_head(state, last_fresh_num, anchor)
+                    let tail_opt = pkg_db_stream.tail_empty_head(state, last_event_num, anchor)
 
-                    for fi in 0u64..fresh_blocks.len() {
-                        let blk = fresh_blocks[fi].clone()
+                    for fi in 0u64..event_blocks.len() {
+                        let blk = event_blocks[fi].clone()
                         let planned = get_evm_planned_events(blk)
-                        pkg_db_stream.record_emitted_block(
-                            mut state,
-                            blk.header.number,
-                            blk.header.hash,
-                            planned.to_u64(),
-                            pkg_price_monitor.now_epoch_ms(),
-                        )
+                        state.last_heartbeat_ms = pkg_price_monitor.now_epoch_ms()
                         last_block_received_ms = pkg_price_monitor.now_epoch_ms()
                         watchdog.touch(last_block_received_ms)
                         let end_cur = pkg_types.IndexerCursor {
@@ -1573,12 +1503,17 @@ priv fn run_evm_locked_loop(
                         }
                     }
 
-                    pkg_db_stream.finish_tick(mut state, plan_win.to, anchor.hash, stream_opts)
+                    pkg_db_stream.finish_tick(mut state, anchor)
 
-                    // `announceFinalized` after advancing cursor
-                    if evm_finalize_if_due(mut state, rpc, plan_win.to)? is .Some(fin_cur) {
-                        pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
-                        log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
+                    if plan_win.to >= head.number {
+                        if pkg_db_stream.finality_refresh_due(mut state, stream_opts, pkg_price_monitor.now_epoch_ms()) {
+                            // Finality only shortens later recoveries, so a failed read can wait.
+                            let fin_opt: Option<pkg_types.IndexerCursor> = evm_refresh_finality(mut state, rpc) ?? .None
+                            if fin_opt is .Some(fin_cur) {
+                                pkg_db_stream.runtime_apply_finalize(mut conn, chain_id, current_cursor, fin_cur)?
+                                log_worker_info(wtag, "Finalized cursor block ${fin_cur.order_key}", env)
+                            }
+                        }
                     }
 
                     if max_blocks_limit > 0i64 && blocks_indexed_count >= max_blocks_limit {
@@ -1586,7 +1521,7 @@ priv fn run_evm_locked_loop(
                     }
 
                     if plan_win.to >= head.number {
-                        if fresh_blocks.is_empty() {
+                        if event_blocks.is_empty() {
                             state.quiet_polls += 1i64
                         }
                         let wait_ms = pkg_db_stream.poll_interval_for(state, stream_opts)

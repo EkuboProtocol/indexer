@@ -1,8 +1,5 @@
-/// Comprehensive unit tests for `pkg_evm_core` ported from Ekubo Indexer TypeScript tests:
-/// `swapEvent.test.ts`, `oracleEvent.test.ts`, `twammEvent.test.ts`, `poolKey.test.ts`,
-/// `tests/evm/protocolFees.test.ts`, `tests/evm/positionsProtocolFeeConfig.test.ts`,
-/// `logProcessorsV2.test.ts`, `logProcessorsV3.test.ts`, `logStream.test.ts`,
-/// `logStreamDiscovery.test.ts`, and `stickyRpc.test.ts`.
+/// Unit tests for `pkg_evm_core`: event decoders, pool keys, fees, log processors,
+/// the log stream with address discovery, and endpoint selection.
 namespace pkg_evm_core
 
 priv fn hex_bytes(s: str) -> Vec<u8> {
@@ -83,7 +80,7 @@ test "all V2 and V3 topic0 constants match std crypto keccak256" {
 }
 
 // ---------------------------------------------------------------------------
-// 2. swapEvent.test.ts
+// 2. Swap events
 // ---------------------------------------------------------------------------
 
 test "parse swap event v2 matches all three typescript vectors" {
@@ -142,7 +139,7 @@ test "parse swap event v3 decodes packed fields and rejects bad length" {
 }
 
 // ---------------------------------------------------------------------------
-// 3. oracleEvent.test.ts & twammEvent.test.ts
+// 3. Oracle and TWAMM events
 // ---------------------------------------------------------------------------
 
 test "parse oracle event decodes packed snapshot and rejects bad length" {
@@ -174,7 +171,7 @@ test "parse twamm virtual orders executed matches vector" {
 }
 
 // ---------------------------------------------------------------------------
-// 4. poolKey.test.ts & normalizeV2PoolKey
+// 4. Pool keys
 // ---------------------------------------------------------------------------
 
 test "parse v3 pool key config concentrated and stableswap" {
@@ -266,7 +263,7 @@ test "normalize v2 pool key handles concentrated and legacy stableswap" {
 }
 
 // ---------------------------------------------------------------------------
-// 5. protocolFees.test.ts & positionsProtocolFeeConfig.test.ts
+// 5. Protocol fees and positions fee config
 // ---------------------------------------------------------------------------
 
 test "protocol fees compute fee and withdrawal delta without overflow" {
@@ -469,7 +466,7 @@ test "v3 processor deduplicates addresses and preserves filter id order" {
 }
 
 // ---------------------------------------------------------------------------
-// 7. logStreamDiscovery.test.ts & groupLogsByBlock invariants
+// 7. Address discovery and grouping by block
 // ---------------------------------------------------------------------------
 
 test "log stream discovers addresses before matching same transaction logs" {
@@ -880,7 +877,7 @@ test "v3 positions protocol fee withholding and ve33 vote weight applied" {
         _ => assert false,
     }
 
-    // Duplicate addresses in POSITIONS_V3_PROTOCOL_FEE_CONFIGS keep the LAST occurrence (matching TS Map)
+    // Duplicate addresses in POSITIONS_V3_PROTOCOL_FEE_CONFIGS keep the LAST occurrence
     let dup_addr = abi.Address20.with_last_byte(0x99u8)
     let other_addr = abi.Address20.with_last_byte(0x88u8)
     let deduped = unique_positions_configs([

@@ -1,6 +1,5 @@
 /// Extension, token, staker, governor, limit-order, spline, zero-seed-launch,
-/// MEVCaptureV21, and Launchy DAO methods (`src/_shared/dao.ts` +
-/// `src/starknet/launchyCaptureJournal.ts`).
+/// MEVCaptureV21, and Launchy DAO methods.
 namespace pkg_db_stream
 
 // ---------------------------------------------------------------------------
@@ -907,7 +906,7 @@ pub struct LimitOrderLevelRow {
     pub depth: uint.U256
 }
 
-/// Pure level drain matching `dao.ts::drainLimitOrderLevels`.
+/// Pure level drain.
 pub fn drain_limit_order_levels(
     levels: [LimitOrderLevelRow],
     book_side_is_token1: bool,
@@ -1930,8 +1929,7 @@ pub fn dao_insert_launchy_event(
     let _ = dao_exec_checked(mut conn, sql, params, "insertLaunchyEvent")?
 }
 
-/// Opens or resumes a Launchy capture window inside its own transaction
-/// (`src/starknet/launchyCaptureJournal.ts::openCapture`).
+/// Opens or resumes a Launchy capture window inside its own transaction.
 pub fn dao_open_launchy_capture(
     mut conn: pg.Conn,
     chain_id: i64,
@@ -2155,8 +2153,7 @@ pub fn dao_capture_launchy_block(
     ok
 }
 
-/// Seeds Launchy coverage from an operator-pinned `LAUNCHY_STARTUP_PLAN` JSON artifact
-/// (`src/starknet/launchyStartup.ts::seedLaunchyStartup`).
+/// Seeds Launchy coverage from an operator-pinned `LAUNCHY_STARTUP_PLAN` JSON artifact.
 pub fn dao_seed_launchy_startup(
     mut conn: pg.Conn,
     chain_id: i64,

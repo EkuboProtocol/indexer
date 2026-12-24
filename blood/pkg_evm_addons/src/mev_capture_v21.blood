@@ -1,6 +1,5 @@
 /// MEVCapture v2.1 (`main` variant) event decoder, strict ABI config/anchor codecs,
 /// collision validation, and block-hash-pinned `eth_call` helpers.
-/// Exact port of `src/evm/mevCaptureV21.ts`.
 namespace pkg_evm_addons
 
 pub const MEV_CAPTURE_V21_MAX_TICK: i32 = 88722835i32

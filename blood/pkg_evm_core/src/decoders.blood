@@ -1,6 +1,5 @@
 /// Packed & strict standard ABI decoders for Ekubo EVM indexer events and pool keys.
-/// 1:1 parity with `poolKey.ts`, `swapEvent.ts`, `oracleEvent.ts`, `twammEvent.ts`,
-/// `protocolFees.ts`, `positionsProtocolFeeConfig.ts`, and viem's `decodeEventLog(..., strict: true)`.
+/// Standard events are decoded as strictly as viem's `decodeEventLog(..., strict: true)`.
 namespace pkg_evm_core
 
 pub const EVM_POOL_FEE_DENOMINATOR: uint.U256 = uint.U256.from_limbs([0u64, 1u64, 0u64, 0u64])
@@ -214,10 +213,9 @@ pub fn canonical_block_hash_hex(s: str) -> (str, uint.U256) fails { pkg_types.In
 }
 
 // ---------------------------------------------------------------------------
-// Packed event decoders (swapEvent.ts, oracleEvent.ts, twammEvent.ts)
+// Packed event decoders
 // ---------------------------------------------------------------------------
 
-/// Exact parity with `swapEvent.ts::floatSqrtRatioToFixed`.
 pub fn float_sqrt_ratio_to_fixed(sqrt_ratio_float: uint.U256) -> uint.U256 {
     let mantissa = sqrt_ratio_float.bit_and(SQRT_RATIO_NOT_BIT_MASK)
     let exp_bits = sqrt_ratio_float.bit_and(SQRT_RATIO_BIT_MASK).shr(89u64)
@@ -225,7 +223,7 @@ pub fn float_sqrt_ratio_to_fixed(sqrt_ratio_float: uint.U256) -> uint.U256 {
     mantissa.shl(shift)
 }
 
-/// Exact parity with `swapEvent.ts::parseSwapEvent` (V2 packed 116-byte Core swap event).
+/// V2 packed 116-byte Core swap event.
 pub fn parse_swap_event_v2(data: [u8]) -> pkg_types.SwapEventInsert fails { pkg_types.IndexerError } {
     if data.len() != SWAP_EVENT_DATA_LEN {
         fail pkg_types.IndexerError.Decode(
@@ -256,7 +254,7 @@ pub fn parse_swap_event_v2(data: [u8]) -> pkg_types.SwapEventInsert fails { pkg_
     }
 }
 
-/// Exact parity with `swapEvent.ts::parseSwapEventV3` (V3 packed 116-byte Core swap event).
+/// V3 packed 116-byte Core swap event.
 pub fn parse_swap_event_v3(data: [u8]) -> pkg_types.SwapEventInsert fails { pkg_types.IndexerError } {
     if data.len() != SWAP_EVENT_DATA_LEN {
         fail pkg_types.IndexerError.Decode(
@@ -290,7 +288,7 @@ pub fn parse_swap_event_v3(data: [u8]) -> pkg_types.SwapEventInsert fails { pkg_
     }
 }
 
-/// Exact parity with `oracleEvent.ts::parseOracleEvent` (packed 52-byte snapshot).
+/// Packed 52-byte snapshot.
 pub fn parse_oracle_event(data: [u8]) -> OracleDecoded fails { pkg_types.IndexerError } {
     if data.len() != ORACLE_EVENT_DATA_LEN {
         fail pkg_types.IndexerError.Decode(
@@ -313,7 +311,6 @@ pub fn parse_oracle_event(data: [u8]) -> OracleDecoded fails { pkg_types.Indexer
     }
 }
 
-/// Exact parity with `twammEvent.ts::parseTwammVirtualOrdersExecuted`.
 /// Packed as `[poolId: 32B][saleRateToken0: 14B (112b)][saleRateToken1: 14B (112b)]` (60 bytes).
 pub fn parse_twamm_virtual_orders_executed(data: [u8]) -> TwammVirtualOrdersDecoded fails { pkg_types.IndexerError } {
     if data.len() > TWAMM_VIRTUAL_ORDERS_MAX_LEN {
@@ -337,10 +334,10 @@ pub fn parse_twamm_virtual_orders_executed(data: [u8]) -> TwammVirtualOrdersDeco
 }
 
 // ---------------------------------------------------------------------------
-// Pool key, balance update, position id, stake id, order config (poolKey.ts)
+// Pool key, balance update, position id, stake id, order config
 // ---------------------------------------------------------------------------
 
-/// Exact parity with `poolKey.ts::parsePoolKeyConfig` (V2 pool config word).
+/// V2 pool config word.
 pub fn parse_pool_key_config_v2(config_word: [u8; 32]) -> PoolKeyConfigV2 {
     let ext_bytes: [u8; 20] = [0u8; 20]
     for i in 0u64..20u64 {
@@ -361,7 +358,6 @@ pub fn parse_pool_key_config_v2(config_word: [u8; 32]) -> PoolKeyConfigV2 {
     }
 }
 
-/// Exact parity with `logProcessorsV2.ts::normalizeV2PoolKey`.
 pub fn normalize_v2_pool_key(
     token0: abi.Address20,
     token1: abi.Address20,
@@ -398,7 +394,7 @@ pub fn normalize_v2_pool_key(
     }
 }
 
-/// Exact parity with `poolKey.ts::parseV2PoolKeyConfig` (used by V3 Core!).
+/// Used by V3 Core.
 pub fn parse_v3_pool_key_config(config_word: [u8; 32]) -> V3PoolKeyConfig {
     let ext_bytes: [u8; 20] = [0u8; 20]
     for i in 0u64..20u64 {
@@ -436,7 +432,6 @@ pub fn parse_v3_pool_key_config(config_word: [u8; 32]) -> V3PoolKeyConfig {
     }
 }
 
-/// Exact parity with `poolKey.ts::parsePoolBalanceUpdate`.
 pub fn parse_pool_balance_update(word: [u8; 32]) -> (abi.I256, abi.I256) {
     let update = uint.U256.from_be_bytes(word)
     let delta1_raw = update.bit_and(MAX_UINT128_U256)
@@ -444,7 +439,6 @@ pub fn parse_pool_balance_update(word: [u8; 32]) -> (abi.I256, abi.I256) {
     (abi.to_signed_i256(delta0_raw, 128u32), abi.to_signed_i256(delta1_raw, 128u32))
 }
 
-/// Exact parity with `poolKey.ts::parsePositionId`.
 pub fn parse_position_id(word: [u8; 32]) -> PositionIdDecoded {
     let pos_id = uint.U256.from_be_bytes(word)
     let upper_raw = pos_id.bit_and(MAX_UINT32_U256).limbs[0u64]
@@ -457,7 +451,6 @@ pub fn parse_position_id(word: [u8; 32]) -> PositionIdDecoded {
     }
 }
 
-/// Exact parity with `poolKey.ts::parseStakeId`.
 pub fn parse_stake_id(word: [u8; 32]) -> StakeIdDecoded {
     let stake_id = uint.U256.from_be_bytes(word)
     let end_time = stake_id.bit_and(MAX_UINT64_U256).limbs[0u64]
@@ -465,7 +458,6 @@ pub fn parse_stake_id(word: [u8; 32]) -> StakeIdDecoded {
     StakeIdDecoded { salt, end_time }
 }
 
-/// Exact parity with `poolKey.ts::parseOrderConfig`.
 pub fn parse_order_config(word: [u8; 32]) -> OrderConfigDecoded {
     let cfg = uint.U256.from_be_bytes(word)
     let end_time = cfg.bit_and(MAX_UINT64_U256).limbs[0u64]
@@ -482,7 +474,6 @@ pub fn parse_order_config(word: [u8; 32]) -> OrderConfigDecoded {
     }
 }
 
-/// Exact parity with `poolKey.ts::toPoolConfigV2`.
 pub fn to_pool_config_v2(fee: u64, tick_spacing: u32, extension: abi.Address20) -> [u8; 32] {
     let out: [u8; 32] = [0u8; 32]
     for i in 0u64..20u64 {
@@ -499,7 +490,7 @@ pub fn to_pool_config_v2(fee: u64, tick_spacing: u32, extension: abi.Address20) 
     out
 }
 
-/// Exact parity with `poolKey.ts::toPoolId`: `keccak256(abi.encode(token0, token1, config))`.
+/// `keccak256(abi.encode(token0, token1, config))`.
 pub fn to_pool_id(token0: abi.Address20, token1: abi.Address20, config: [u8; 32]) -> uint.U256 {
     let buf: [u8; 96] = [0u8; 96]
     for i in 0u64..20u64 {
@@ -513,10 +504,10 @@ pub fn to_pool_id(token0: abi.Address20, token1: abi.Address20, config: [u8; 32]
 }
 
 // ---------------------------------------------------------------------------
-// Protocol fees & Positions fee config (protocolFees.ts, positionsProtocolFeeConfig.ts)
+// Protocol fees & Positions fee config
 // ---------------------------------------------------------------------------
 
-/// Exact parity with `protocolFees.ts::computeFee`, using 512-bit intermediate math so
+/// The fee on `amount`, rounded up, using 512-bit intermediate math so
 /// `amount * fee + fee_denominator - 1` can NEVER overflow `U256`.
 pub fn compute_fee(
     amount: uint.U256,
@@ -544,7 +535,6 @@ pub fn compute_fee_default(amount: uint.U256, fee: uint.U256) -> uint.U256 fails
     compute_fee(amount, fee, EVM_POOL_FEE_DENOMINATOR)?
 }
 
-/// Exact parity with `protocolFees.ts::calculateWithdrawalProtocolFeeDelta`.
 pub fn calculate_withdrawal_protocol_fee_delta(
     amount: abi.I256,
     pool_swap_fee: uint.U256,
@@ -563,7 +553,6 @@ pub fn calculate_withdrawal_protocol_fee_delta(
     compute_fee(amount.raw, effective_fee, fee_denominator)?
 }
 
-/// Exact parity with `positionsProtocolFeeConfig.ts::parsePositionsProtocolFeeConfigs`.
 pub fn parse_positions_protocol_fee_configs(
     raw_opt: Option<str>,
 ) -> Option<Vec<PositionsContractProtocolFeeConfig>> fails { pkg_types.IndexerError } {

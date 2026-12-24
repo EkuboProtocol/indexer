@@ -1,6 +1,5 @@
 /// EVM log stream filtering, dynamic address discovery, grouping, truncation-guarded
 /// `fetch_logs_checked`, and fresh block timestamp completion.
-/// 1:1 parity with `src/evm/logStream.ts` and `src/_shared/rpcRecords.ts`.
 namespace pkg_evm_core
 
 pub const MAX_ADDRESSES_PER_GET_LOGS: u64 = 1_000u64
@@ -122,8 +121,7 @@ pub fn discovery_sources(filters: [LogStreamFilter]) -> Vec<pkg_types.Discovered
     out
 }
 
-/// Scans the entire batch for newly discovered addresses BEFORE matching any log,
-/// matching `logStream.ts::discoverAddresses`.
+/// Scans the entire batch for newly discovered addresses BEFORE matching any log.
 pub fn discover_addresses(
     logs: [RawEvmLog],
     filters: [LogStreamFilter],
@@ -165,7 +163,6 @@ priv fn address_matches(
     }
 }
 
-/// Exact parity with `logStream.ts::logMatchesFilter`.
 pub fn log_matches_filter(
     log: RawEvmLog,
     filter: LogStreamFilter,
@@ -193,7 +190,6 @@ pub fn log_matches_filter(
     true
 }
 
-/// Exact parity with `logStream.ts::matchingFilterIds`.
 pub fn matching_filter_ids(
     log: RawEvmLog,
     filters: [LogStreamFilter],
@@ -315,7 +311,6 @@ priv fn sort_matched_items(mut items: Vec<MatchedLogItem>) {
     }
 }
 
-/// Exact parity with `logStream.ts::groupLogsByBlock`.
 /// Scans the full batch for discovered addresses BEFORE matching any log, validates
 /// `0 <= tx_idx < 65536` and `0 <= log_idx < 65536`, rejects mixed block hashes or duplicate
 /// log indices, sorts blocks ascending by block number and logs ascending by `log_index`.
@@ -443,8 +438,7 @@ pub fn newly_discovered(
     }
 }
 
-/// Exact parity with `logStream.ts::fetchLogsChecked`:
-/// when `logs.len() == suspect_log_count`, sequentially bisects `[from, mid]` and `[mid + 1, to]`;
+/// When `logs.len() == suspect_log_count`, sequentially bisects `[from, mid]` and `[mid + 1, to]`;
 /// if `from == to` still hits `suspect_log_count`, fails closed rather than accepting truncated logs.
 pub fn fetch_logs_checked(
     url: str,
@@ -486,7 +480,6 @@ pub fn fetch_logs_checked(
     combined
 }
 
-/// Exact parity with `logStream.ts::fetchLogsForAddresses`:
 /// chunks address list by `MAX_ADDRESSES_PER_GET_LOGS`, verifies block range and `!removed`.
 pub fn fetch_logs_for_addresses(
     url: str,
@@ -512,17 +505,19 @@ pub fn fetch_logs_for_addresses(
     out
 }
 
-/// Exact parity with `logStream.ts::completeBlocks`:
-/// Completes every fresh event block from `eth_getBlockByNumber` or the anchor,
-/// verifying block number and block hash match the log read.
-pub fn complete_fresh_timestamps(
+/// The end block was read before the logs and is read again after them, which already ties
+/// every log between to its ancestry. A header is needed only when the provider left the
+/// timestamp off.
+pub fn complete_blocks(
     endpoint: EvmRpcEndpoint,
     mut blocks: Vec<pkg_types.StreamEvmBlock>,
     head: pkg_types.ChainHead,
 ) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { pkg_types.IndexerError } {
     for i in 0u64..blocks.len() {
         let number = blocks[i].header.number
-        // A provider timestamp does not bind an intermediate log to this fork.
+        if number != head.number && blocks[i].header.timestamp_ms > 0i64 {
+            continue
+        }
         let filled_opt: Option<pkg_types.ChainHead> = if number == head.number {
             .Some(head.clone_val())
         } else {

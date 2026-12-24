@@ -1,5 +1,4 @@
 /// Token UI multiplier refresher (`erc20_tokens_ui_multipliers`) via Multicall3 `aggregate3`.
-/// Exact port of `src/evm/uiMultiplier.ts`.
 namespace pkg_evm_addons
 
 pub const DEFAULT_MULTICALL3_ADDRESS: abi.Address20 = abi.Address20 {

@@ -1,0 +1,547 @@
+{
+  "notifications": [
+    {
+      "channel": "blocks_insert",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 100}"
+    },
+    {
+      "channel": "blocks",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 100}"
+    },
+    {
+      "channel": "blocks_insert",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 101}"
+    },
+    {
+      "channel": "blocks",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 101}"
+    },
+    {
+      "channel": "blocks_insert",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 102}"
+    },
+    {
+      "channel": "blocks",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 102}"
+    },
+    {
+      "channel": "blocks",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 103}"
+    },
+    {
+      "channel": "blocks_delete",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 102}"
+    },
+    {
+      "channel": "blocks",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 102}"
+    },
+    {
+      "channel": "blocks_insert",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 102}"
+    },
+    {
+      "channel": "blocks",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 102}"
+    },
+    {
+      "channel": "blocks_insert",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 104}"
+    },
+    {
+      "channel": "blocks",
+      "payload": "{\"chain_id\" : 8453, \"block_number\" : 104}"
+    }
+  ],
+  "tables": {
+    "public.blocks": {
+      "added": [
+        {
+          "chain_id": "8453",
+          "block_number": "100",
+          "block_hash": "45312",
+          "block_time": "2026-11-30 00:53:20+00",
+          "num_events": "1",
+          "fork_counter": "0"
+        },
+        {
+          "chain_id": "8453",
+          "block_number": "101",
+          "block_hash": "45313",
+          "block_time": "2026-11-30 00:53:32+00",
+          "num_events": "1",
+          "fork_counter": "0"
+        },
+        {
+          "chain_id": "8453",
+          "block_number": "102",
+          "block_hash": "725035",
+          "block_time": "2026-11-30 00:53:44+00",
+          "num_events": "1",
+          "fork_counter": "1"
+        },
+        {
+          "chain_id": "8453",
+          "block_number": "104",
+          "block_hash": "725067",
+          "block_time": "2026-11-30 00:54:08+00",
+          "num_events": "1",
+          "fork_counter": "1"
+        }
+      ]
+    },
+    "public.hourly_pool_price_history": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "hour": "2026-11-30 00:00:00+00",
+          "open_sqrt_ratio": "19807040628566084398385987584",
+          "high_sqrt_ratio": "19807040628566084398385987584",
+          "low_sqrt_ratio": "19807040628566084398385987584",
+          "close_sqrt_ratio": "19807040628566084398385987584",
+          "open_time": "2026-11-30 00:53:44+00",
+          "open_event_id": "-9223371598768111615",
+          "close_time": "2026-11-30 00:54:08+00",
+          "close_event_id": "-9223371590178177023",
+          "volume0": "9777",
+          "volume1": "9450",
+          "swap_count": "2"
+        }
+      ]
+    },
+    "public.hourly_price_data": {
+      "added": [
+        {
+          "chain_id": "8453",
+          "token0": "256",
+          "token1": "512",
+          "hour": "2026-11-30 00:00:00+00",
+          "k_volume": "62227500",
+          "total": "60052500",
+          "dust_threshold0": "0",
+          "dust_threshold1": "0",
+          "min_price": "0.96438215250096438215",
+          "max_price": "0.97500000000000000000",
+          "open_price": "0.96438215250096438215",
+          "open_event_id": "-9223371598768111615",
+          "close_price": "0.97500000000000000000",
+          "close_event_id": "-9223371590178177023",
+          "volume0": "9777",
+          "volume1": "9450",
+          "swap_count": "2"
+        }
+      ]
+    },
+    "public.hourly_tvl_delta_by_token": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "hour": "2026-11-30 00:00:00+00",
+          "token": "256",
+          "delta": "105777"
+        },
+        {
+          "pool_key_id": "1",
+          "hour": "2026-11-30 00:00:00+00",
+          "token": "512",
+          "delta": "94450"
+        }
+      ]
+    },
+    "public.hourly_volume_by_token": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "hour": "2026-11-30 00:00:00+00",
+          "token": "256",
+          "volume": "7777",
+          "fees": "1",
+          "ve33_fees": "0"
+        },
+        {
+          "pool_key_id": "1",
+          "hour": "2026-11-30 00:00:00+00",
+          "token": "512",
+          "volume": "1950",
+          "fees": "1",
+          "ve33_fees": "0"
+        }
+      ]
+    },
+    "public.indexer_cursor": {
+      "added": [
+        {
+          "chain_id": "8453",
+          "order_key": "104",
+          "unique_key": "725067",
+          "last_updated": "now",
+          "finalized_order_key": "101",
+          "finalized_unique_key": "45313",
+          "fork_counter": "1",
+          "head_block_number": "104",
+          "head_block_hash": "725067",
+          "head_block_time": "2026-11-30 00:54:08+00",
+          "head_base_fee_per_gas": "1200000000"
+        }
+      ]
+    },
+    "public.overview_token_rollups": {
+      "added": [
+        {
+          "metric": "tvl",
+          "daily": "false",
+          "bucket": "2026-11-30 00:00:00+00",
+          "chain_id": "8453",
+          "token": "256",
+          "amount": "105777",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "false",
+          "bucket": "2026-11-30 00:00:00+00",
+          "chain_id": "8453",
+          "token": "512",
+          "amount": "94450",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "true",
+          "bucket": "2026-11-30 00:00:00+00",
+          "chain_id": "8453",
+          "token": "256",
+          "amount": "105777",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "tvl",
+          "daily": "true",
+          "bucket": "2026-11-30 00:00:00+00",
+          "chain_id": "8453",
+          "token": "512",
+          "amount": "94450",
+          "fees": "0",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "volume",
+          "daily": "false",
+          "bucket": "2026-11-30 00:00:00+00",
+          "chain_id": "8453",
+          "token": "256",
+          "amount": "7777",
+          "fees": "1",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "volume",
+          "daily": "false",
+          "bucket": "2026-11-30 00:00:00+00",
+          "chain_id": "8453",
+          "token": "512",
+          "amount": "1950",
+          "fees": "1",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "volume",
+          "daily": "true",
+          "bucket": "2026-11-30 00:00:00+00",
+          "chain_id": "8453",
+          "token": "256",
+          "amount": "7777",
+          "fees": "1",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        },
+        {
+          "metric": "volume",
+          "daily": "true",
+          "bucket": "2026-11-30 00:00:00+00",
+          "chain_id": "8453",
+          "token": "512",
+          "amount": "1950",
+          "fees": "1",
+          "ve33_fees": "0",
+          "source_rows": "1"
+        }
+      ]
+    },
+    "public.per_pool_per_tick_liquidity": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "tick": "-600",
+          "net_liquidity_delta_diff": "5000000",
+          "total_liquidity_on_tick": "5000000"
+        },
+        {
+          "pool_key_id": "1",
+          "tick": "600",
+          "net_liquidity_delta_diff": "-5000000",
+          "total_liquidity_on_tick": "5000000"
+        }
+      ]
+    },
+    "public.pool_balance_change": {
+      "added": [
+        {
+          "chain_id": "8453",
+          "block_number": "101",
+          "transaction_index": "0",
+          "event_index": "0",
+          "transaction_hash": "10100",
+          "emitter": "182687704666362864775460604089535377456991567874",
+          "event_id": "-9223371603063078911",
+          "pool_key_id": "1",
+          "delta0": "100000",
+          "delta1": "100000",
+          "block_time": "2026-11-30 00:53:32+00"
+        },
+        {
+          "chain_id": "8453",
+          "block_number": "102",
+          "transaction_index": "0",
+          "event_index": "0",
+          "transaction_hash": "10200",
+          "emitter": "182687704666362864775460604089535377456991567874",
+          "event_id": "-9223371598768111615",
+          "pool_key_id": "1",
+          "delta0": "7777",
+          "delta1": "-7500",
+          "block_time": "2026-11-30 00:53:44+00"
+        },
+        {
+          "chain_id": "8453",
+          "block_number": "104",
+          "transaction_index": "0",
+          "event_index": "0",
+          "transaction_hash": "10400",
+          "emitter": "182687704666362864775460604089535377456991567874",
+          "event_id": "-9223371590178177023",
+          "pool_key_id": "1",
+          "delta0": "-2000",
+          "delta1": "1950",
+          "block_time": "2026-11-30 00:54:08+00"
+        }
+      ]
+    },
+    "public.pool_initializations": {
+      "added": [
+        {
+          "chain_id": "8453",
+          "block_number": "100",
+          "transaction_index": "0",
+          "event_index": "0",
+          "transaction_hash": "10000",
+          "emitter": "182687704666362864775460604089535377456991567874",
+          "event_id": "-9223371607358046207",
+          "pool_key_id": "1",
+          "tick": "60",
+          "sqrt_ratio": "19807040628566084398385987584"
+        }
+      ]
+    },
+    "public.pool_keys": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "chain_id": "8453",
+          "core_address": "182687704666362864775460604089535377456991567874",
+          "pool_id": "32054359983292780414882918893305006267440386512494425324107761197160469480690",
+          "token0": "256",
+          "token1": "512",
+          "fee": "3000",
+          "fee_denominator": "18446744073709551616",
+          "tick_spacing": "60",
+          "pool_extension": "0",
+          "pool_config": "12884901888060",
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null
+        }
+      ]
+    },
+    "public.pool_last_event_id": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "chain_id": "8453",
+          "core_address": "182687704666362864775460604089535377456991567874",
+          "last_event_id": "-9223371590178177023"
+        }
+      ]
+    },
+    "public.pool_states": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "sqrt_ratio": "19807040628566084398385987584",
+          "tick": "68",
+          "liquidity": "5000000",
+          "last_event_id": "-9223371590178177023",
+          "last_position_update_event_id": "-9223371603063078911"
+        }
+      ]
+    },
+    "public.pool_tvl": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "balance0": "105777",
+          "balance1": "94450"
+        }
+      ]
+    },
+    "public.position_current_liquidity": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "locker": "182687704666362864775460604089535377456991567875",
+          "salt": "1",
+          "lower_bound": "-600",
+          "upper_bound": "600",
+          "liquidity": "5000000"
+        }
+      ]
+    },
+    "public.position_updates": {
+      "added": [
+        {
+          "chain_id": "8453",
+          "block_number": "101",
+          "transaction_index": "0",
+          "event_index": "0",
+          "transaction_hash": "10100",
+          "emitter": "182687704666362864775460604089535377456991567874",
+          "event_id": "-9223371603063078911",
+          "pool_key_id": "1",
+          "locker": "182687704666362864775460604089535377456991567875",
+          "salt": "1",
+          "lower_bound": "-600",
+          "upper_bound": "600",
+          "liquidity_delta": "5000000",
+          "delta0": "100000",
+          "delta1": "100000"
+        }
+      ]
+    },
+    "public.swaps": {
+      "added": [
+        {
+          "chain_id": "8453",
+          "block_number": "102",
+          "transaction_index": "0",
+          "event_index": "0",
+          "transaction_hash": "10200",
+          "emitter": "182687704666362864775460604089535377456991567874",
+          "event_id": "-9223371598768111615",
+          "pool_key_id": "1",
+          "locker": "43981",
+          "delta0": "7777",
+          "delta1": "-7500",
+          "sqrt_ratio_after": "19807040628566084398385987584",
+          "tick_after": "72",
+          "liquidity_after": "5000000",
+          "block_time": "2026-11-30 00:53:44+00"
+        },
+        {
+          "chain_id": "8453",
+          "block_number": "104",
+          "transaction_index": "0",
+          "event_index": "0",
+          "transaction_hash": "10400",
+          "emitter": "182687704666362864775460604089535377456991567874",
+          "event_id": "-9223371590178177023",
+          "pool_key_id": "1",
+          "locker": "43981",
+          "delta0": "-2000",
+          "delta1": "1950",
+          "sqrt_ratio_after": "19807040628566084398385987584",
+          "tick_after": "68",
+          "liquidity_after": "5000000",
+          "block_time": "2026-11-30 00:54:08+00"
+        }
+      ]
+    },
+    "public.all_pool_states_view": {
+      "added": [
+        {
+          "pool_key_id": "1",
+          "chain_id": "8453",
+          "core_address": "182687704666362864775460604089535377456991567874",
+          "token0": "256",
+          "token1": "512",
+          "fee": "3000",
+          "tick_spacing": "60",
+          "pool_extension": "0",
+          "pool_config": "12884901888060",
+          "pool_config_type": "concentrated",
+          "stableswap_center_tick": null,
+          "stableswap_amplification": null,
+          "sqrt_ratio": "19807040628566084398385987584",
+          "liquidity": "5000000",
+          "tick": "68",
+          "last_event_id": "-9223371590178177023",
+          "ticks": "[{\"d\": \"5000000\", \"t\": -600}, {\"d\": \"-5000000\", \"t\": 600}]",
+          "pool_tvl_usd": null,
+          "twamm_last_virtual_execution_time": null,
+          "twamm_token0_sale_rate": null,
+          "twamm_token1_sale_rate": null,
+          "twamm_orders": null,
+          "boosted_fees_last_donated_time": null,
+          "boosted_fees_donate_rate0": null,
+          "boosted_fees_donate_rate1": null,
+          "boosted_fees_donations": null,
+          "ve33_swap_fee": null,
+          "ve33_pool_total_vote_weight": null,
+          "ve33_last_pool_fees_accounted_time": null,
+          "ve33_last_pool_fees_accounted_amount0": null,
+          "ve33_last_pool_fees_accounted_amount1": null,
+          "ve33_total_pool_fees_accounted0": null,
+          "ve33_total_pool_fees_accounted1": null,
+          "ve33_last_pool_emissions_accrued_time": null,
+          "ve33_last_pool_emissions_accrued_amount": null,
+          "ve33_total_pool_emissions_accrued": null,
+          "oracle_last_snapshot_block_timestamp": null,
+          "is_mev_capture_pool": "false",
+          "is_spline_pool": "false",
+          "is_limit_order_pool": "false",
+          "is_ve33_pool": "false",
+          "zero_seed_launch_token_is_token1": null,
+          "zero_seed_launch_tick_lower": null,
+          "zero_seed_launch_tick_upper": null,
+          "zero_seed_launch_liquidity": null,
+          "zero_seed_launch_trading_start": null,
+          "zero_seed_launch_decay_rate_x32": null,
+          "zero_seed_launch_initial_fee": null,
+          "zero_seed_launch_final_fee": null,
+          "is_zero_seed_launch_pool": "false",
+          "is_starknet_launchy_pool": "false",
+          "starknet_launchy_token": null,
+          "starknet_launchy_quote": null,
+          "starknet_launchy_initial_supply": null,
+          "starknet_launchy_launch_start": null,
+          "starknet_launchy_protection_expiry": null,
+          "starknet_launchy_factory": null,
+          "starknet_launchy_factory_class": null,
+          "starknet_launchy_token_class": null,
+          "starknet_launchy_guard_class": null,
+          "starknet_launchy_positions": null,
+          "starknet_launchy_position_id": null,
+          "starknet_launchy_routable": "false"
+        }
+      ]
+    }
+  }
+}

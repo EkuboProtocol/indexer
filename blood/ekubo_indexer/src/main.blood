@@ -1,11 +1,11 @@
 /// Unified native Blood entrypoint (`ekubo-indexer`) supporting:
-/// - `ekubo-indexer migrate`: PostgreSQL schema migration runner (`postgres-shift` exact parity)
+/// - `ekubo-indexer migrate`: PostgreSQL schema migration runner (`postgres-shift` compatible)
 /// - `ekubo-indexer supervisor` (default when `INDEXER_CHAINS_CONFIG` is set): Multi-process 15-chain supervisor (`Container 1`)
 /// - `ekubo-indexer evm`: Single-chain EVM V2/V3/extension indexer child/standalone worker
 /// - `ekubo-indexer starknet`: Single-chain Starknet `v0.10` + Launchy indexer child/standalone worker
 /// - `ekubo-indexer price-sync [--once]`: Multi-source token price synchronizer (`Container 3`)
 /// - `ekubo-indexer monitor [--once]`: Read-only `head-lag` production monitor (`Container 2`)
-/// - `ekubo-indexer dump-filters <evm|starknet>`: Canonical filter JSON dumper for parity verification
+/// - `ekubo-indexer dump-filters <evm|starknet>`: Canonical filter JSON dumper for review and tests
 /// - `ekubo-indexer --pgo-train`: Self-contained offline PGO instrumentation trainer
 namespace ekubo_indexer
 
@@ -95,11 +95,9 @@ pub fn run_pgo_self_train() -> u8 {
         // Exercise BlockStreamState
         let opts = pkg_db_stream.block_stream_defaults()
         if (try { pkg_db_stream.init_stream_state(pkg_types.IndexerCursor { order_key: 100i64, unique_key: .Some(sel) }, opts, 1_000_000i64)? }) is .Ok(st) {
-            let s = st
-            pkg_db_stream.observe_block_rate(mut s, 101i64, 1_002_000i64)
-            pkg_db_stream.observe_block_rate(mut s, 131i64, 1_062_000i64)
-            let w = pkg_db_stream.window_for(s, 135i64, opts)
-            acc = acc ^ (w.to - w.from)
+            if pkg_db_stream.plan_read(st, 135i64, opts) is .Some(w) {
+                acc = acc ^ (w.to - w.from)
+            }
         }
 
         // Exercise Quoter price impact math

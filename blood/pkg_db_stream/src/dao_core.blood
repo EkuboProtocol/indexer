@@ -1,4 +1,4 @@
-/// Core Ekubo event DAO inserts (`src/_shared/dao.ts`) and the unified `dao_apply_op`
+/// Core Ekubo event DAO inserts and the unified `dao_apply_op`
 /// dispatcher covering every variant of `pkg_types.DaoOp`.
 namespace pkg_db_stream
 
@@ -442,7 +442,7 @@ pub fn dao_insert_swapped(
     )?
 }
 
-/// Executes any single `pkg_types.DaoOp` against PostgreSQL using the exact SQL from `dao.ts`.
+/// Executes any single `pkg_types.DaoOp` against PostgreSQL.
 pub fn dao_apply_op(
     mut conn: pg.Conn,
     chain_id: i64,

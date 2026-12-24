@@ -1,6 +1,5 @@
 /// Price sync configuration, job descriptors, validation, launch spacing, and
-/// UTC calendar helpers mirroring `src/price-sync/{config.ts,errors.ts,validatePriceSyncJobs.ts,launchSpacer.ts,fetchers/types.ts,fetchers/utils.ts}`
-/// and `src/_shared/evmNativeTokenAliases.ts`.
+/// UTC calendar helpers.
 namespace pkg_price_monitor
 
 pub const DEFAULT_PRICE_SYNC_INTERVAL_MS: i64 = 60_000i64
@@ -11,7 +10,7 @@ pub const DEFAULT_COINGECKO_BASE_URL: str = "https://pro-api.coingecko.com/api/v
 pub const DEFAULT_MAX_QUOTER_RPM: i64 = 60i64
 pub const STARKNET_MAINNET_CHAIN_ID: i64 = 23_448_594_291_968_334i64
 
-/// Sentinel value representing disabled Chainlink catalog refresh (`Number.POSITIVE_INFINITY` in TS).
+/// Sentinel value representing disabled Chainlink catalog refresh.
 pub const CATALOG_REFRESH_DISABLED_MS: i64 = 9_223_372_036_854_775_807i64
 
 @derive(Eq, Show)
@@ -38,7 +37,7 @@ pub struct PriceUpdate {
     pub valid_until_ms: Option<i64> = .None
 }
 
-/// Exact parity with `defaultPriceValidityMs(intervalMs) = Math.max(intervalMs * 3, 60_000)`.
+/// Three sync intervals, and at least a minute.
 pub fn default_price_validity_ms(interval_ms: i64) -> i64 {
     let tripled = if interval_ms > 3_074_457_345_618_258_602i64 {
         CATALOG_REFRESH_DISABLED_MS
@@ -48,7 +47,7 @@ pub fn default_price_validity_ms(interval_ms: i64) -> i64 {
     if tripled > 60_000i64 { tripled } else { 60_000i64 }
 }
 
-/// Exact parity with `firstLaunchDelayMs(lastRunAtMs, nowMs, intervalMs)`.
+/// The wait until a job that last ran at `last_run_at_ms` is due again.
 pub fn first_launch_delay_ms(last_run_at_ms: Option<i64>, now_ms: i64, interval_ms: i64) -> i64 {
     let .Some(last) = last_run_at_ms else { return 0i64 }
     let due = if last > 0i64 && interval_ms > 9_223_372_036_854_775_807i64 - last {
@@ -66,7 +65,6 @@ pub fn first_launch_delay_ms(last_run_at_ms: Option<i64>, now_ms: i64, interval_
     }
 }
 
-/// Exact parity with `src/_shared/evmNativeTokenAliases.ts`.
 pub fn is_evm_native_token_alias(addr: uint.U256) -> bool {
     if addr.is_zero() { return true }
     // 0x455448 ("ETH")
@@ -242,7 +240,7 @@ priv fn parse_ascii_uint(s: str, start: u64, end: u64) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// Chainlink config types & strict JSON parser (`chainlinkFeeds.ts`)
+// Chainlink config types & strict JSON parser
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
@@ -457,7 +455,7 @@ pub fn parse_chainlink_price_config(raw: str) -> Vec<ChainlinkChainConfig> fails
 }
 
 // ---------------------------------------------------------------------------
-// PriceSyncConfig (`src/price-sync/config.ts`)
+// PriceSyncConfig
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -510,7 +508,7 @@ priv fn read_non_negative_i64(env: pkg_types.EnvMap, name: str, fallback: i64) -
     }
 }
 
-/// Exact parity with `src/price-sync/config.ts::loadPriceSyncConfig()`, plus optional
+/// Loads the price sync configuration, including the optional
 /// `COINGECKO_BASE_URL` and `SUSHISWAP_API_BASE_URL` test overrides.
 pub fn load_price_sync_config(env: pkg_types.EnvMap) -> PriceSyncConfig fails { PriceSyncError } {
     let .Some(pg_conn) = env.get("PG_CONNECTION_STRING") else {
@@ -584,7 +582,7 @@ pub fn load_price_sync_config(env: pkg_types.EnvMap) -> PriceSyncConfig fails { 
 }
 
 // ---------------------------------------------------------------------------
-// Job identity & validation (`validatePriceSyncJobs.ts`)
+// Job identity & validation
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -640,7 +638,7 @@ pub fn validate_price_sync_jobs(jobs: [PriceSyncJobMeta]) fails { PriceSyncError
 }
 
 // ---------------------------------------------------------------------------
-// Thread-safe LaunchSpacer (`src/price-sync/launchSpacer.ts`)
+// Thread-safe LaunchSpacer
 // ---------------------------------------------------------------------------
 
 pub struct LaunchSpacerState {

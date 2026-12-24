@@ -11,7 +11,7 @@ pub struct EvmFilterDescriptor {
     pub discovered_by: Option<pkg_types.DiscoveredAddressSource> = .None
 }
 
-/// Decoded V2/V3 pool key configuration matching `parseV2PoolKeyConfig` in `src/evm/poolKey.ts`.
+/// Decoded V2/V3 pool key configuration.
 @derive(Copy, Eq, Show)
 pub enum V2PoolKeyConfig {
     Concentrated {
@@ -338,7 +338,7 @@ pub fn push_bool_word(mut out: Vec<u8>, v: bool) {
 }
 
 // ---------------------------------------------------------------------------
-// Pool key / balance update / position id helpers (parity with `src/evm/poolKey.ts`)
+// Pool key / balance update / position id helpers
 // ---------------------------------------------------------------------------
 
 pub fn parse_pool_balance_update_word(word: uint.U256) -> (abi.I256, abi.I256) {

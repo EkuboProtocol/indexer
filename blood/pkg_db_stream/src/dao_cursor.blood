@@ -1,5 +1,4 @@
-/// Advisory locks, cursor & block DAO methods (`src/_shared/dao.ts` +
-/// `src/_shared/advisoryLockPoll.ts`), and internal query/exec helpers.
+/// Advisory locks, cursor & block DAO methods and internal query/exec helpers.
 namespace pkg_db_stream
 
 pub const ADVISORY_LOCK_INITIAL_DELAY_MS: u64 = 100u64
@@ -113,35 +112,6 @@ pub fn dao_load_previous_block_cursor(
     let order_key = pkg_types.cell_req_i64(row, 0u64, "block_number")?
     let block_hash = pkg_types.cell_req_u256(row, 1u64, "block_hash")?
     .Some(pkg_types.IndexerCursor { order_key, unique_key: .Some(block_hash) })
-}
-
-pub fn dao_load_stored_block_digests(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    from: i64,
-    to: i64,
-) -> Map<i64, pkg_types.BlockDigest> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let params: [pg.Param; 3] = [
-        pkg_types.param_i64(chain_id),
-        pkg_types.param_i64(from),
-        pkg_types.param_i64(to),
-    ]
-    let res = dao_query_checked(
-        mut conn,
-        "SELECT block_number, block_hash, num_events FROM blocks WHERE chain_id = $1 AND block_number BETWEEN $2 AND $3",
-        params,
-        "loadStoredBlockDigests",
-    )?
-    let out = Map.new<i64, pkg_types.BlockDigest>()
-    for i in 0u64..res.rows.len() {
-        let row = res.rows[i]
-        let bn = pkg_types.cell_req_i64(row, 0u64, "block_number")?
-        let bh = pkg_types.cell_req_u256(row, 1u64, "block_hash")?
-        let count = pkg_types.cell_req_i64(row, 2u64, "num_events")?
-        if count < 0i64 { fail pkg_types.IndexerError.Db("Negative event count at block ${bn}") }
-        out.insert(bn, pkg_types.BlockDigest { hash: bh, event_count: count.to_u64() })
-    }
-    out
 }
 
 pub fn dao_load_finalized_cursor(
@@ -320,24 +290,4 @@ pub fn dao_load_discovered_addresses(
             out
         }
     }
-}
-
-/// Both adapters reconcile the same event counts and durable restart boundary.
-pub fn reconcile_stored_window(
-    mut conn: pg.Conn,
-    chain_id: i64,
-    mut state: BlockStreamState,
-    digests: Map<i64, pkg_types.BlockDigest>,
-    window: StreamWindow,
-    starting_cursor_block: i64,
-) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
-    let seeded = state.seeded
-    let rollback = reconcile_window(mut state, digests, window.from, window.to)
-    if seeded || rollback.is_some() { return rollback }
-    let from = std.num.max<i64>(window.from, starting_cursor_block + 1i64)
-    let to = std.num.min<i64>(window.to, state.cursor_block)
-    if from > to { return .None }
-    let stored = dao_load_stored_block_digests(mut conn, chain_id, from, to)?
-    let .Some(missing) = first_unstored_block(digests, stored, from, to) else { return .None }
-    .Some(rollback_to(mut state, missing))
 }

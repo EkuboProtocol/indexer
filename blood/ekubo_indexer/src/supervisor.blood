@@ -269,13 +269,13 @@ pub fn compute_restart_decision(
 /// Builds a strictly isolated child environment for one chain OS process from the UNMERGED
 /// host environment (`host_env`) so per-chain `.env.<type>.<network>` files retain full
 /// precedence over `/app/.env` defaults (such as Starknet's `NO_BLOCKS_TIMEOUT_MS=300000`,
-/// Ethereum's `REORG_WINDOW_SECONDS=1152`, and Arbitrum's `GET_LOGS_RANGE_SIZE=5000`).
+/// Ethereum's `MAX_POLL_INTERVAL_MS=2000`, and Arbitrum's `GET_LOGS_RANGE_SIZE=5000`).
 pub fn build_chain_worker_env(
     host_env: pkg_types.EnvMap,
     entry: pkg_types.ChainSupervisorEntry,
 ) -> pkg_types.EnvMap {
     let cenv = pkg_types.EnvMap.empty()
-    let system_and_shared_keys: [str; 28] = [
+    let system_and_shared_keys: [str; 27] = [
         "PATH",
         "HOME",
         "TMPDIR",
@@ -291,7 +291,6 @@ pub fn build_chain_worker_env(
         "POLL_INTERVAL_MS",
         "MAX_POLL_INTERVAL_MS",
         "QUIET_POLLS_BEFORE_BACKOFF",
-        "REORG_WINDOW_SECONDS",
         "RPC_STALE_HEAD_SECONDS",
         "RPC_FAILBACK_MINUTES",
         "RPC_PROBE_INTERVAL_SECONDS",

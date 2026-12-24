@@ -102,7 +102,6 @@ test "build_chain_worker_env preserves .env cascade precedence and preflight rej
         }
         let sn_cenv = build_chain_worker_env(host_env, sn_entry.clone())
         assert(sn_cenv.get("NO_BLOCKS_TIMEOUT_MS") == .None)
-        assert(sn_cenv.get("REORG_WINDOW_SECONDS") == .None)
         assert(sn_cenv.get("GET_LOGS_RANGE_SIZE") == .None)
         assert(sn_cenv.get("BLOOD_THREADS") == .Some("2"))
         assert(sn_cenv.get("MALLOC_ARENA_MAX") == .Some("1"))

@@ -37,7 +37,7 @@ pub struct StreamStarknetBlock {
     pub logs: Vec<StreamStarknetEvent>
 }
 
-/// Every DAO event-write mutation from `src/_shared/dao.ts`.
+/// Every DAO event-write mutation.
 /// Event processors return `Vec<DaoOp>` in exact intra-block execution order, and
 /// `pkg_db_stream.dao_apply_op(mut conn, chain_id, op)` executes the exact SQL inside the block tx.
 @derive(Eq, Show)
@@ -105,7 +105,7 @@ pub enum DaoOp {
 }
 
 /// Builds a production + local-replay-friendly `http.ClientReactorConfig` allowing HTTP/HTTPS
-/// and private/loopback IPs (required for DigitalOcean VPC endpoints and localhost parity replay!).
+/// and private/loopback IPs (required for DigitalOcean VPC endpoints and localhost tests).
 pub fn default_http_reactor_config() -> http.ClientReactorConfig {
     let cfg = http.ClientReactorConfig.default()
     cfg.allow_http = true

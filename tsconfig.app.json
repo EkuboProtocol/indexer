@@ -12,6 +12,5 @@
     "noEmit": true,
     "strict": true
   },
-  "include": ["src", "scripts", "tests", "parity-harness"],
-  "exclude": ["scripts/lint.ts"]
+  "include": ["tests"]
 }

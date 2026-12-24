@@ -1,7 +1,6 @@
 /// All 29 Starknet event processors in exact `createEventProcessors` array order
 /// (`filter id = 1..29`), including stateful `pending_position_fees_collected` +
 /// `SavedBalance` (`PROTOCOL_FEES_SALT`) withholding correlation within `(block_number, transaction_index)`.
-/// Mirrors `src/starknet/eventProcessors.ts`.
 namespace pkg_starknet
 
 pub const ORDINARY_PROCESSOR_COUNT: u32 = 29u32
@@ -83,7 +82,7 @@ priv fn load_required_felt(env: pkg_types.EnvMap, name: str) -> uint.U256 fails 
     }
 }
 
-/// Loads all 12 required Starknet contract addresses matching `createStarknetProcessors` in `src/starknet.ts`.
+/// Loads all 12 required Starknet contract addresses.
 pub fn load_starknet_processor_config(env: pkg_types.EnvMap) -> StarknetEventProcessorConfig fails { pkg_types.IndexerError } {
     StarknetEventProcessorConfig {
         nft_address: load_required_felt(env, "NFT_ADDRESS")?,
@@ -101,8 +100,7 @@ pub fn load_starknet_processor_config(env: pkg_types.EnvMap) -> StarknetEventPro
     }
 }
 
-/// Builds the 29 ordinary Starknet stream filters in the exact `id = 1..29` order
-/// of `createEventProcessors` in `src/starknet/eventProcessors.ts`.
+/// Builds the 29 ordinary Starknet stream filters in the exact `id = 1..29` order.
 pub fn build_ordinary_filters(cfg: StarknetEventProcessorConfig) -> Vec<StarknetStreamFilter> {
     [
         StarknetStreamFilter.with_address_and_key(1u32, cfg.core_address, SEL_EXT_CALL_POINTS),
