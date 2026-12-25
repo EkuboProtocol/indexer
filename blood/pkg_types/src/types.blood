@@ -81,6 +81,8 @@ pub struct ChainHead {
     pub base_fee_per_gas: Option<uint.U256> = .None
     /// Set on headers read from a provider, absent on those rebuilt from logs.
     pub parent_hash: Option<uint.U256> = .None
+    /// How many events the block holds, of any contract. Only Starknet headers say.
+    pub event_count: Option<i64> = .None
 }
 
 pub fn ChainHead.clone_val(h: ChainHead) -> ChainHead {
@@ -91,6 +93,7 @@ pub fn ChainHead.clone_val(h: ChainHead) -> ChainHead {
         timestamp_ms: h.timestamp_ms,
         base_fee_per_gas: h.base_fee_per_gas,
         parent_hash: h.parent_hash,
+        event_count: h.event_count,
     }
 }
 

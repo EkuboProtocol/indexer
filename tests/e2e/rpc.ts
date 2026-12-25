@@ -270,7 +270,12 @@ export function answerStarknet(
       const block = view.block(
         typeof id === "string" ? view.head : id.block_number,
       );
-      return block ? { result: block } : error(24, "Block not found");
+      if (!block) return error(24, "Block not found");
+      const { block_number } = block as { block_number: number };
+      const event_count = view.events.filter(
+        (event) => event.block_number === block_number,
+      ).length;
+      return { result: { ...block, event_count } };
     }
     case "starknet_getEvents":
       return starknetEvents(view, params[0] as EventFilter);

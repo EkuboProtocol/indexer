@@ -4,6 +4,9 @@ namespace pkg_starknet
 pub const BLOCK_NOT_FOUND_CODE: i64 = 24i64
 pub const EVENT_PAGE_SIZE: u64 = 1_000u64
 pub const MAX_EVENT_PAGES: u64 = 200u64
+/// A provider can know a new block before it has the block's events, and then answers as if there
+/// were none. Reads of this many blocks beneath the head are checked against the block headers.
+pub const COUNTED_BLOCKS: i64 = 64i64
 
 // ---------------------------------------------------------------------------
 // Event filtering & v0.10 grouping
@@ -199,6 +202,9 @@ pub fn parse_block_header_json(result_json: str) -> Option<pkg_types.ChainHead> 
         timestamp_ms: ts_sec * 1_000i64,
         base_fee_per_gas: base_fee,
         parent_hash,
+        event_count: try { cur.opt_i64("event_count")? } catch {
+            e => fail pkg_types.IndexerError.Rpc("Invalid event_count: ${e}"),
+        },
     })
 }
 
@@ -346,17 +352,58 @@ pub fn starknet_get_class_hash_at(
     parse_felt_str(pkg_types.json_rpc_str(raw, method)?)?
 }
 
+/// Refuses events that are not all the events of the blocks `headers` describe. The headers are
+/// consecutive, and the events unfiltered.
+pub fn require_all_events(
+    events: [EmittedEvent],
+    headers: [pkg_types.ChainHead],
+) fails { pkg_types.IndexerError } {
+    if headers.is_empty() {
+        return
+    }
+    let first = headers[0u64].number
+    let served: Vec<i64> = Vec.with_capacity(headers.len())
+    for _ in 0u64..headers.len() {
+        served.push(0i64)
+    }
+    for i in 0u64..events.len() {
+        let number = events[i].block_number
+        pkg_types.require_block_in_range(number, first, first + headers.len().to_i64() - 1i64)?
+        let at = (number - first).to_u64()
+        if parse_felt_str(events[i].block_hash)? != headers[at].hash {
+            fail pkg_types.IndexerError.StaleSnapshot("Block ${number} was replaced during the read")
+        }
+        served[at] = served[at] + 1i64
+    }
+    for i in 0u64..headers.len() {
+        let .Some(expected) = headers[i].event_count else {
+            fail pkg_types.IndexerError.Config(
+                "The header of block ${headers[i].number} has no event_count. The RPC URL must name JSON-RPC v0.10 or later."
+            )
+        }
+        if served[i] != expected {
+            fail pkg_types.IndexerError.Rpc(
+                "starknet_getEvents returned ${served[i]} of the ${expected} events of block ${headers[i].number}"
+            )
+        }
+    }
+}
+
 /// Reads every event that `filters` match in `[from_block, to_block]`, grouped by block. The read
 /// is pinned to the hash of the last block, so the pages cannot come from different forks.
+///
+/// Given the headers of all these blocks, it reads the events of every contract, which is what the
+/// headers count, and refuses an answer that lacks any.
 pub fn read_starknet_range(
     url: str,
     filters: [StarknetStreamFilter],
     from_block: i64,
     to_block: i64,
     end_hash_hex: str,
+    headers: Option<[pkg_types.ChainHead]>,
 ) -> Vec<pkg_types.StreamStarknetBlock> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
     let method = "starknet_getEvents"
-    let selectors = selector_prefilter(filters)
+    let selectors: Option<Vec<uint.U256>> = if headers is .Some(_) { .None } else { selector_prefilter(filters) }
     let events: Vec<EmittedEvent> = []
     let continuation_token: Option<str> = .None
     let tokens = Set.new<str>()
@@ -380,7 +427,16 @@ pub fn read_starknet_range(
         }
         pkg_types.check_continuation_token(next_token, mut tokens)?
         if next_token is .None {
-            return group_events_by_block(move events, filters)?
+            if headers is .Some(all) {
+                require_all_events(events.view_of(), all)?
+            }
+            let blocks = group_events_by_block(move events, filters)?
+            if headers is .Some(all) {
+                for i in 0u64..blocks.len() {
+                    blocks[i].header = all[(blocks[i].header.number - from_block).to_u64()].clone_val()
+                }
+            }
+            return blocks
         }
         continuation_token = next_token
     }
