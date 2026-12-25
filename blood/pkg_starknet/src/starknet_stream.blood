@@ -357,9 +357,11 @@ pub fn starknet_get_class_hash_at(
 }
 
 /// Where a read of `[from, to]` has to end, and whether it is checked against the block headers.
-pub fn plan_counted_read(from: i64, to: i64, head: i64) -> (i64, bool) {
+/// Blocks up to `counted_to` were in a checked read before. If it failed, they stay checked however
+/// far the head has moved on.
+pub fn plan_counted_read(from: i64, to: i64, head: i64, counted_to: i64) -> (i64, bool) {
     let settled = head - COUNTED_BLOCKS
-    if from <= settled {
+    if from <= settled && from > counted_to {
         return (std.num.min<i64>(to, settled), false)
     }
     (std.num.min<i64>(to, from + COUNTED_RANGE_BLOCKS - 1i64), true)

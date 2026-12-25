@@ -467,17 +467,20 @@ priv fn counted_header(number: i64, event_count: Option<i64>) -> pkg_types.Chain
 }
 
 test "reads near the head are checked, and older ones end where the check starts" {
-    // From, to, head, and the expected end and check.
-    let cases: [(i64, i64, i64, i64, bool); 5] = [
-        (20_001i64, 20_002i64, 20_002i64, 20_002i64, true),
-        (19_001i64, 19_500i64, 20_002i64, 19_100i64, true),
-        (10_003i64, 10_502i64, 20_002i64, 10_102i64, true),
-        (10_002i64, 10_501i64, 20_002i64, 10_002i64, false),
-        (1i64, 500i64, 20_002i64, 500i64, false),
+    // From, to, head, the end of earlier checked reads, and the expected end and check.
+    let cases: [(i64, i64, i64, i64, i64, bool); 7] = [
+        (20_001i64, 20_002i64, 20_002i64, 0i64, 20_002i64, true),
+        (19_001i64, 19_500i64, 20_002i64, 0i64, 19_100i64, true),
+        (10_003i64, 10_502i64, 20_002i64, 0i64, 10_102i64, true),
+        (10_002i64, 10_501i64, 20_002i64, 0i64, 10_002i64, false),
+        (1i64, 500i64, 20_002i64, 0i64, 500i64, false),
+        // The third read failed, and the head moved on.
+        (10_003i64, 10_502i64, 20_003i64, 10_102i64, 10_102i64, true),
+        (10_003i64, 10_502i64, 90_000i64, 10_102i64, 10_102i64, true),
     ]
     for i in 0u64..cases.len() {
-        let (from, to, head, end, checked) = cases[i]
-        let (planned, counted) = plan_counted_read(from, to, head)
+        let (from, to, head, counted_to, end, checked) = cases[i]
+        let (planned, counted) = plan_counted_read(from, to, head, counted_to)
         assert(planned == end && counted == checked)
     }
 }

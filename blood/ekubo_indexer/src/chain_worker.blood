@@ -190,6 +190,8 @@ struct ChainWorker {
     discovered: Set<abi.Address20>
     limit_orders_behind: bool
     mev_pools_registered: bool = false
+    /// The last block of any read that was checked against the block headers (Starknet).
+    counted_to: i64 = 0i64
     /// The head last seen while behind it. Good enough to plan ranges that end beneath it.
     distant_head: Option<pkg_types.ChainHead> = .None
 }
@@ -311,9 +313,12 @@ priv fn ChainWorker.step(
         if range.from <= pkg_starknet.LAUNCHY_START && pkg_starknet.LAUNCHY_START < range.to {
             range.to = pkg_starknet.LAUNCHY_START
         }
-        let (to, checked) = pkg_starknet.plan_counted_read(range.from, range.to, head.number)
+        let (to, checked) = pkg_starknet.plan_counted_read(range.from, range.to, head.number, w.counted_to)
         range.to = to
         counted = checked
+        if checked {
+            w.counted_to = std.num.max<i64>(w.counted_to, to)
+        }
     }
     w.state.reading = .Some(range)
     let end = if range.to == head.number { head } else { w.rpc.block(.Number(range.to))? }
