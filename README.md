@@ -253,7 +253,7 @@ and any finalized cursor above the rollback height.
 
 Because a range is read once, an answer that is silently short is not repaired
 later. Starknet providers do give such answers for blocks they have only just received,
-so events within 64 blocks of the head are read unfiltered and counted against each
+so events within 10,000 blocks of the head are read unfiltered and counted against each
 header's `event_count`; a read that lacks any is tried again. Everywhere else the
 provider contract above is what guarantees completeness. For the same
 reason, adding a filter address and restarting does not index its past events.

@@ -466,6 +466,22 @@ priv fn counted_header(number: i64, event_count: Option<i64>) -> pkg_types.Chain
     }
 }
 
+test "reads near the head are checked, and older ones end where the check starts" {
+    // From, to, head, and the expected end and check.
+    let cases: [(i64, i64, i64, i64, bool); 5] = [
+        (20_001i64, 20_002i64, 20_002i64, 20_002i64, true),
+        (19_001i64, 19_500i64, 20_002i64, 19_100i64, true),
+        (10_003i64, 10_502i64, 20_002i64, 10_102i64, true),
+        (10_002i64, 10_501i64, 20_002i64, 10_002i64, false),
+        (1i64, 500i64, 20_002i64, 500i64, false),
+    ]
+    for i in 0u64..cases.len() {
+        let (from, to, head, end, checked) = cases[i]
+        let (planned, counted) = plan_counted_read(from, to, head)
+        assert(planned == end && counted == checked)
+    }
+}
+
 test "a read that lacks events its block headers count is refused" {
     let n = test_block_num()
     let events = [
@@ -494,6 +510,16 @@ test "a read that lacks events its block headers count is refused" {
         }
         assert(outcome == expected)
     }
+
+    // Three events by count, but one of them twice.
+    let doubled = try {
+        require_all_events([events[0u64].clone(), events[1u64].clone(), events[1u64].clone()], [counted_header(n, .Some(3i64))])?
+        false
+    } catch {
+        pkg_types.IndexerError.Rpc(m) => m.contains("twice"),
+        _ => false,
+    }
+    assert(doubled)
 
     // The block of the read is the one its header describes.
     let other = counted_header(n, .Some(1i64))

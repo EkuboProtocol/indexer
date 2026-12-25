@@ -6,7 +6,11 @@ pub const EVENT_PAGE_SIZE: u64 = 1_000u64
 pub const MAX_EVENT_PAGES: u64 = 200u64
 /// A provider can know a new block before it has the block's events, and then answers as if there
 /// were none. Reads of this many blocks beneath the head are checked against the block headers.
-pub const COUNTED_BLOCKS: i64 = 64i64
+/// It takes hours to produce as many, so a block that keeps failing does not drop out of the check
+/// while the worker retries and restarts.
+pub const COUNTED_BLOCKS: i64 = 10_000i64
+/// A checked read needs every header, so it covers fewer blocks.
+pub const COUNTED_RANGE_BLOCKS: i64 = 100i64
 
 // ---------------------------------------------------------------------------
 // Event filtering & v0.10 grouping
@@ -352,6 +356,15 @@ pub fn starknet_get_class_hash_at(
     parse_felt_str(pkg_types.json_rpc_str(raw, method)?)?
 }
 
+/// Where a read of `[from, to]` has to end, and whether it is checked against the block headers.
+pub fn plan_counted_read(from: i64, to: i64, head: i64) -> (i64, bool) {
+    let settled = head - COUNTED_BLOCKS
+    if from <= settled {
+        return (std.num.min<i64>(to, settled), false)
+    }
+    (std.num.min<i64>(to, from + COUNTED_RANGE_BLOCKS - 1i64), true)
+}
+
 /// Refuses events that are not all the events of the blocks `headers` describe. The headers are
 /// consecutive, and the events unfiltered.
 pub fn require_all_events(
@@ -366,8 +379,15 @@ pub fn require_all_events(
     for _ in 0u64..headers.len() {
         served.push(0i64)
     }
+    let positions = Set.new<str>()
     for i in 0u64..events.len() {
         let number = events[i].block_number
+        // One event served twice must not make up for another that is missing.
+        let position = "${number}:${events[i].transaction_index}:${events[i].event_index}"
+        if positions.contains(position) {
+            fail pkg_types.IndexerError.Rpc("starknet_getEvents returned the event at ${position} twice")
+        }
+        positions.insert(move position)
         pkg_types.require_block_in_range(number, first, first + headers.len().to_i64() - 1i64)?
         let at = (number - first).to_u64()
         if parse_felt_str(events[i].block_hash)? != headers[at].hash {

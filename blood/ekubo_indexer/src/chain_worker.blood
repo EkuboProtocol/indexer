@@ -311,12 +311,9 @@ priv fn ChainWorker.step(
         if range.from <= pkg_starknet.LAUNCHY_START && pkg_starknet.LAUNCHY_START < range.to {
             range.to = pkg_starknet.LAUNCHY_START
         }
-        // Only the newest blocks can lack events, so older ones are read apart from them.
-        let settled = head.number - pkg_starknet.COUNTED_BLOCKS
-        counted = range.from > settled
-        if !counted {
-            range.to = std.num.min<i64>(range.to, settled)
-        }
+        let (to, checked) = pkg_starknet.plan_counted_read(range.from, range.to, head.number)
+        range.to = to
+        counted = checked
     }
     w.state.reading = .Some(range)
     let end = if range.to == head.number { head } else { w.rpc.block(.Number(range.to))? }
