@@ -24,7 +24,7 @@
     "oxfmt": "0.80.0",
     "oxlint": "1.95.0",
     "oxlint-tsgolint": "^7.0.2008",
-    "postgres": "4.1.1",
+    "postgres": "4.3.0",
     "viem": "^2.58.10"
   }
 }
