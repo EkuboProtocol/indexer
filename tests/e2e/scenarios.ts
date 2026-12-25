@@ -591,6 +591,38 @@ async function starknetEvents(scene: Scene) {
 }
 
 /**
+ * A provider that serves new blocks before their events, and answers as if they
+ * had none. The result must be the one of `starknet-events`.
+ */
+async function starknetLateEvents(scene: Scene) {
+  await seedLaunchyAnchor(scene.sql, d);
+  const view = starknetView(d);
+  const late = { ...view, events: [] };
+  let withheld = 0;
+  const result = await scene.index(
+    "starknet",
+    {
+      ...d.env,
+      STARKNET_RPC_URL: scene.server.rpc("/d", (request) =>
+        answerStarknet(
+          request.method === "starknet_getEvents" && withheld++ < 2
+            ? late
+            : view,
+          request,
+        ),
+      ),
+    },
+    {
+      chainId: d.chainId,
+      head: d.finalizedBlock,
+      finalized: d.finalizedBlock,
+    },
+  );
+  check(withheld > 2, "The events were not asked for again");
+  return result;
+}
+
+/**
  * The Starknet chain loses its last blocks and then gets them back. Nothing of
  * them may stay behind meanwhile, and the return must restore every table,
  * including Launchy's, whose coverage starts at the first block.
@@ -1094,6 +1126,7 @@ export const SCENARIOS: Record<string, (scene: Scene) => Promise<unknown>> = {
   "evm-crash": crash,
   "evm-finality-on-another-fork": finalityOnAnotherFork,
   "starknet-events": starknetEvents,
+  "starknet-late-events": starknetLateEvents,
   "starknet-events-forked": starknetEventsForked,
   "starknet-launchy-from-start": starknetLaunchyFromStart,
   "starknet-without-positions": starknetWithoutPositions,

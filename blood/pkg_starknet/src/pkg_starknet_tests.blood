@@ -456,6 +456,87 @@ test "groupEventsByBlock enforces v0.10 floor, canonicalizes hashes, and sorts" 
     assert(blocks[0u64].logs[2u64].transaction_index == 1i32 && blocks[0u64].logs[2u64].event_index == 0i32)
 }
 
+priv fn counted_header(number: i64, event_count: Option<i64>) -> pkg_types.ChainHead {
+    pkg_types.ChainHead {
+        number,
+        hash_hex: test_block_hash(),
+        hash: u(test_block_hash()),
+        timestamp_ms: 1_000i64,
+        event_count,
+    }
+}
+
+test "reads near the head are checked, and older ones end where the check starts" {
+    // From, to, head, the end of earlier checked reads, and the expected end and check.
+    let cases: [(i64, i64, i64, i64, i64, bool); 7] = [
+        (20_001i64, 20_002i64, 20_002i64, 0i64, 20_002i64, true),
+        (19_001i64, 19_500i64, 20_002i64, 0i64, 19_100i64, true),
+        (10_003i64, 10_502i64, 20_002i64, 0i64, 10_102i64, true),
+        (10_002i64, 10_501i64, 20_002i64, 0i64, 10_002i64, false),
+        (1i64, 500i64, 20_002i64, 0i64, 500i64, false),
+        // The third read failed, and the head moved on.
+        (10_003i64, 10_502i64, 20_003i64, 10_102i64, 10_102i64, true),
+        (10_003i64, 10_502i64, 90_000i64, 10_102i64, 10_102i64, true),
+    ]
+    for i in 0u64..cases.len() {
+        let (from, to, head, counted_to, end, checked) = cases[i]
+        let (planned, counted) = plan_counted_read(from, to, head, counted_to)
+        assert(planned == end && counted == checked)
+    }
+}
+
+test "a read that lacks events its block headers count is refused" {
+    let n = test_block_num()
+    let events = [
+        emitted_sample(n, test_block_hash(), 0i64, 0i64),
+        emitted_sample(n, test_block_hash(), 0i64, 1i64),
+        emitted_sample(n + 1i64, test_block_hash(), 0i64, 0i64),
+    ]
+    // Counts of two consecutive blocks, and how reading the three events above ends.
+    let cases: [(Option<i64>, Option<i64>, str); 6] = [
+        (.Some(2i64), .Some(1i64), "ok"),
+        (.Some(2i64), .Some(2i64), "rpc"),
+        (.Some(3i64), .Some(1i64), "rpc"),
+        (.Some(3i64), .Some(0i64), "rpc"),
+        (.Some(1i64), .Some(1i64), "rpc"),
+        (.Some(2i64), .None, "config"),
+    ]
+    for i in 0u64..cases.len() {
+        let (first, second, expected) = cases[i]
+        let outcome = try {
+            require_all_events(events, [counted_header(n, first), counted_header(n + 1i64, second)])?
+            "ok"
+        } catch {
+            pkg_types.IndexerError.Rpc(_) => "rpc",
+            pkg_types.IndexerError.Config(_) => "config",
+            _ => "other",
+        }
+        assert(outcome == expected)
+    }
+
+    // Three events by count, but one of them twice.
+    let doubled = try {
+        require_all_events([events[0u64].clone(), events[1u64].clone(), events[1u64].clone()], [counted_header(n, .Some(3i64))])?
+        false
+    } catch {
+        pkg_types.IndexerError.Rpc(m) => m.contains("twice"),
+        _ => false,
+    }
+    assert(doubled)
+
+    // The block of the read is the one its header describes.
+    let other = counted_header(n, .Some(1i64))
+    other.hash = uint.U256.from_u64(1u64)
+    let replaced = try {
+        require_all_events([emitted_sample(n, test_block_hash(), 0i64, 0i64)], [other])?
+        false
+    } catch {
+        pkg_types.IndexerError.StaleSnapshot(_) => true,
+        _ => false,
+    }
+    assert(replaced)
+}
+
 test "Starknet reads over a stubbed HTTP client" {
     let stub_cfg = http.ClientStubConfig.empty()
     provide { std.sys.Host } {
@@ -469,13 +550,14 @@ test "Starknet reads over a stubbed HTTP client" {
 
             // 2. A header parses l2_gas_price.price_in_fri & canonicalizes hash
             http.ClientStubCtrl.clear_routes()
-            http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"block_hash\":\"0xe2e6b27298293e43981bc78a466ed6c4435cda64fceb1b849a151581e942a7\",\"block_number\":14555766,\"timestamp\":1788870514,\"l2_gas_price\":{\"price_in_fri\":\"0x6b33dd7f1\"}}}")
+            http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"block_hash\":\"0xe2e6b27298293e43981bc78a466ed6c4435cda64fceb1b849a151581e942a7\",\"block_number\":14555766,\"timestamp\":1788870514,\"event_count\":65,\"l2_gas_price\":{\"price_in_fri\":\"0x6b33dd7f1\"}}}")
             let head = starknet_get_block(url, .Latest)?
             match head {
                 .Some(h) => {
                     assert(h.number == 14_555_766i64)
                     assert(h.hash_hex.len() == 66u64)
                     assert(h.timestamp_ms == 1_788_870_514_000i64)
+                    assert(h.event_count == .Some(65i64))
                     assert(h.base_fee_per_gas == .Some(uint.U256.from_u64(28_776_978_417u64)))
                 }
                 .None => assert(false),
@@ -488,7 +570,7 @@ test "Starknet reads over a stubbed HTTP client" {
 
             // 4. A missing end block means the chain changed under the read
             let stale = try {
-                let _ = read_starknet_range(url, [test_core_filter()], 10i64, 20i64, test_block_hash())?
+                let _ = read_starknet_range(url, [test_core_filter()], 10i64, 20i64, test_block_hash(), .None)?
                 false
             } catch {
                 pkg_types.IndexerError.StaleSnapshot(_) => true,
@@ -528,7 +610,7 @@ test "Starknet reads over a stubbed HTTP client" {
             http.ClientStubCtrl.clear_routes()
             http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"continuation_token\":\"forever\"}}")
             let rep_tok = try {
-                let _ = read_starknet_range(url, [test_core_filter()], 1i64, 10i64, test_block_hash())?
+                let _ = read_starknet_range(url, [test_core_filter()], 1i64, 10i64, test_block_hash(), .None)?
                 false
             } catch {
                 pkg_types.IndexerError.Rpc(m) => m.contains("invalid or repeated continuation token"),
@@ -539,7 +621,7 @@ test "Starknet reads over a stubbed HTTP client" {
             // 8. Null continuation token terminates cleanly
             http.ClientStubCtrl.clear_routes()
             http.ClientStubCtrl.on_post("/v0_10", 200u16, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"events\":[],\"continuation_token\":null}}")
-            let empty = read_starknet_range(url, [test_core_filter()], 1i64, 10i64, test_block_hash())?
+            let empty = read_starknet_range(url, [test_core_filter()], 1i64, 10i64, test_block_hash(), .None)?
             assert(empty.is_empty())
         }
     }

@@ -32,6 +32,7 @@ Needs Bun, Docker and `openssl`. A full run takes under half a minute.
 | `evm-outage`                            | An endpoint that refuses part of a range for a while                                                                    |
 | `evm-crash`                             | A kill inside a block's transaction, then a restart on another fork                                                     |
 | `evm-finality-on-another-fork`          | A finalized block from a replica that is on another fork                                                                |
+| `starknet-late-events`                  | An endpoint that serves new blocks before their events                                                                  |
 | `starknet-events-forked`                | A fork that removes all Starknet events, then the original chain again                                                  |
 | `starknet-launchy-from-start`           | Launchy coverage that starts when the cursor passes the first Launchy block                                             |
 | `starknet-without-positions`            | An RPC version without event positions, which must index nothing                                                        |

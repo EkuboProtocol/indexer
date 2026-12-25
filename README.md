@@ -252,7 +252,10 @@ above it. A cursor stored without a hash is replaced by verified stored history.
 and any finalized cursor above the rollback height.
 
 Because a range is read once, an answer that is silently short is not repaired
-later: the provider contract above is what guarantees completeness. For the same
+later. Starknet providers do give such answers for blocks they have only just received,
+so events within 10,000 blocks of the head are read unfiltered and counted against each
+header's `event_count`; a read that lacks any is tried again. Everywhere else the
+provider contract above is what guarantees completeness. For the same
 reason, adding a filter address and restarting does not index its past events.
 Re-index the chain instead, as below.
 
@@ -348,6 +351,16 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 
 Older entries name TypeScript files and `scripts/*.ts` that no longer exist. Commit
 `008e662` is the last one on `main` that has them.
+
+### 2026-12-25 Starknet events are counted near the head (no schema change)
+
+Since the change that reads each range once (2026-12-24), the Starknet worker skipped the
+events of some new blocks: the provider already served the block, but answered
+`starknet_getEvents` as if it had none. Such reads are now refused and tried again.
+
+**Operator action, Starknet mainnet only.** After deploying, [re-index](#re-indexing-from-a-block)
+from a block before 2026-12-24 16:11 UTC to restore the skipped events. Until the worker
+has caught up, readers see Starknet state as of the block it has reached.
 
 ### 2026-12-24 One indexing loop for EVM and Starknet (00156 to 00158)
 

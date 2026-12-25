@@ -3,7 +3,8 @@
 /// The cursor is the last block whose events are all committed, together with its hash. Each step
 /// reads the events of the blocks after it up to an end block, and accepts them only when
 ///
-/// 1. the read was complete (a response that may have been cut off is refused),
+/// 1. the read was complete (a response that may have been cut off is refused, and so is one that
+///    lacks events a new Starknet block is known to hold),
 /// 2. the end block had the same hash before and after the read, and
 /// 3. the cursor's block still had the cursor's hash after the read.
 ///
@@ -189,6 +190,8 @@ struct ChainWorker {
     discovered: Set<abi.Address20>
     limit_orders_behind: bool
     mev_pools_registered: bool = false
+    /// The last block of any read that was checked against the block headers (Starknet).
+    counted_to: i64 = 0i64
     /// The head last seen while behind it. Good enough to plan ranges that end beneath it.
     distant_head: Option<pkg_types.ChainHead> = .None
 }
@@ -303,17 +306,24 @@ priv fn ChainWorker.step(
         return pkg_db_stream.poll_interval_for(w.state, opts)
     }
 
+    let counted = false
     if w.cfg.contracts is .Starknet(_) {
         // Launchy coverage starts at the end of a range and falls with that block in a rollback.
         // Ending one exactly here makes any rollback that deep start it again.
         if range.from <= pkg_starknet.LAUNCHY_START && pkg_starknet.LAUNCHY_START < range.to {
             range.to = pkg_starknet.LAUNCHY_START
         }
+        let (to, checked) = pkg_starknet.plan_counted_read(range.from, range.to, head.number, w.counted_to)
+        range.to = to
+        counted = checked
+        if checked {
+            w.counted_to = std.num.max<i64>(w.counted_to, to)
+        }
     }
     w.state.reading = .Some(range)
     let end = if range.to == head.number { head } else { w.rpc.block(.Number(range.to))? }
     let discovered = w.discovered.clone()
-    let blocks = w.read_range(range, end, mut discovered)?
+    let blocks = w.read_range(range, end, counted, mut discovered)?
     let headers = w.complete_headers(blocks.view_of(), end)?
     pkg_db_stream.validate_range_headers(headers.view_of(), range.from, end)?
     let first = if headers.is_empty() { end } else { headers[0u64] }
@@ -469,8 +479,9 @@ priv fn ChainWorker.read_range(
     w: ChainWorker,
     range: pkg_db_stream.StreamWindow,
     end: pkg_types.ChainHead,
+    counted: bool,
     mut discovered: Set<abi.Address20>,
-) -> Vec<ChainBlock> needs { http.Client, std.sys.Clock } fails { pkg_types.IndexerError } {
+) -> Vec<ChainBlock> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { pkg_types.IndexerError } {
     let out: Vec<ChainBlock> = []
     match w.cfg.contracts {
         .Evm(bundle) => {
@@ -486,12 +497,22 @@ priv fn ChainWorker.read_range(
             }
         }
         .Starknet(indexing) => {
+            let headers: Vec<pkg_types.ChainHead> = []
+            if counted {
+                let numbers: Vec<i64> = []
+                for number in range.from..end.number {
+                    numbers.push(number)
+                }
+                headers = w.rpc.headers(numbers.view_of())?
+                headers.push(end.clone_val())
+            }
             let blocks = pkg_starknet.read_starknet_range(
                 w.rpc.url,
                 indexing.filters.view_of(),
                 range.from,
                 range.to,
                 end.hash_hex,
+                if counted { .Some(headers.view_of()) } else { .None },
             )?
             for block in move blocks {
                 out.push(.Starknet(block))

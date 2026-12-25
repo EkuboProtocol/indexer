@@ -44,11 +44,20 @@ async function prepare(): Promise<Context> {
   return { binary, postgres, template, baseline };
 }
 
+/** Scenarios that must end exactly like another one. */
+const SAME_AS: Record<string, string> = {
+  "starknet-late-events": "starknet-events",
+};
+
 /** Compares with the recorded result, or records it with --update. */
 function compare(name: string, result: unknown): string[] {
   if (result === undefined) return [];
-  const file = resolve(import.meta.dir, "expected", `${name}.json`);
-  if (options.update) {
+  const file = resolve(
+    import.meta.dir,
+    "expected",
+    `${SAME_AS[name] ?? name}.json`,
+  );
+  if (options.update && !(name in SAME_AS)) {
     writeFileSync(file, `${JSON.stringify(result, null, 1)}\n`);
     return [];
   }
