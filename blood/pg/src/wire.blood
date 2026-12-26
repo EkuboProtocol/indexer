@@ -191,19 +191,33 @@ priv fn check_target_kind(kind: u8, label: str) fails { Error } {
     }
 }
 
+/// Parameters encoded into a PostgreSQL v3.0 `StartupMessage`.
+/// Empty `database`, `application_name`, and `options` fields are omitted from the wire frame.
+pub struct StartupParams {
+    pub user: str,
+    pub database: str = "",
+    pub application_name: str = "",
+    pub options: str = "",
+}
+
 /// Encodes a PostgreSQL v3.0 `StartupMessage` (no leading tag byte).
-/// Sets `user`, optional `database`, optional `application_name`, and `client_encoding = UTF8`.
-pub fn encode_startup(user: str, database: str, app_name: str, mut out: Vec<u8>) fails { Error } {
+/// Sets `user`, optional `database`, optional `application_name`, optional `options`, and
+/// `client_encoding = UTF8`.
+pub fn encode_startup(params: StartupParams, mut out: Vec<u8>) fails { Error } {
     let body_len: u64 = 4u64
     body_len = check_cstr_len(body_len, "user", "startup key")?
-    body_len = check_cstr_len(body_len, user, "user")?
-    if database.len() > 0u64 {
+    body_len = check_cstr_len(body_len, params.user, "user")?
+    if params.database.len() > 0u64 {
         body_len = check_cstr_len(body_len, "database", "startup key")?
-        body_len = check_cstr_len(body_len, database, "database")?
+        body_len = check_cstr_len(body_len, params.database, "database")?
     }
-    if app_name.len() > 0u64 {
+    if params.application_name.len() > 0u64 {
         body_len = check_cstr_len(body_len, "application_name", "startup key")?
-        body_len = check_cstr_len(body_len, app_name, "application_name")?
+        body_len = check_cstr_len(body_len, params.application_name, "application_name")?
+    }
+    if params.options.len() > 0u64 {
+        body_len = check_cstr_len(body_len, "options", "startup key")?
+        body_len = check_cstr_len(body_len, params.options, "options")?
     }
     body_len = check_cstr_len(body_len, "client_encoding", "startup key")?
     body_len = check_cstr_len(body_len, "UTF8", "startup value")?
@@ -213,14 +227,18 @@ pub fn encode_startup(user: str, database: str, app_name: str, mut out: Vec<u8>)
     out.push_u32_be(total)
     out.push_u32_be(PROTOCOL_V3)
     push_cstr(mut out, "user")
-    push_cstr(mut out, user)
-    if database.len() > 0u64 {
+    push_cstr(mut out, params.user)
+    if params.database.len() > 0u64 {
         push_cstr(mut out, "database")
-        push_cstr(mut out, database)
+        push_cstr(mut out, params.database)
     }
-    if app_name.len() > 0u64 {
+    if params.application_name.len() > 0u64 {
         push_cstr(mut out, "application_name")
-        push_cstr(mut out, app_name)
+        push_cstr(mut out, params.application_name)
+    }
+    if params.options.len() > 0u64 {
+        push_cstr(mut out, "options")
+        push_cstr(mut out, params.options)
     }
     push_cstr(mut out, "client_encoding")
     push_cstr(mut out, "UTF8")
@@ -236,8 +254,11 @@ pub fn encode_ssl_request(mut out: Vec<u8>) {
 /// Encodes a cleartext `PasswordMessage` (`'p'`).
 pub fn encode_password(password: str, mut out: Vec<u8>) fails { Error } {
     let body_len: u64 = check_cstr_len(0u64, password, "password")?
+    out.reserve_u8(1u64 + 4u64 + body_len)
+    let password_cap: u64 = out.cap()
     push_frame_header('p', body_len, mut out)?
     push_cstr(mut out, password)
+    assert out.cap() == password_cap
 }
 
 /// Encodes a `SASLInitialResponse` (`'p'`).

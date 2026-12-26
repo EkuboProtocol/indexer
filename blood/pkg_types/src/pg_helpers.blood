@@ -76,7 +76,7 @@ pub fn normalize_postgres_url_for_blood(conn_str: str, app_name: str) -> str {
                 out.push_str("sslmode=")
                 out.push_str(mapped_v)
                 kept += 1u64
-            } else if k == "connect_timeout" {
+            } else if k == "connect_timeout" || k == "options" {
                 out.push_byte(if kept == 0u64 { '?' } else { '&' })
                 out.push_bytes(k)
                 if eq < amp {
@@ -158,7 +158,7 @@ pub fn connect_postgres_for_env(
 }
 
 // ---------------------------------------------------------------------------
-// Explicit non-closure transaction & savepoint helpers (Blood 0.0.19 friendly)
+// Explicit non-closure transaction & savepoint helpers
 // ---------------------------------------------------------------------------
 
 pub fn pg_begin(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {

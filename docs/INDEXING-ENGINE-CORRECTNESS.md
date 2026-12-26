@@ -116,7 +116,7 @@ These were local experiments in which every successful answer was complete, as a
 
 ## Reproduction and remaining evidence
 
-Run `bun run format:check`, `bun run typecheck`, `bun run lint` and `bun run test` from the repository root. With Blood 0.0.19 and Docker available, the end-to-end tests use a disposable database.
+Run `bun run format:check`, `bun run typecheck`, `bun run lint` and `bun run test` from the repository root. With Blood 0.0.23 and Docker available, the end-to-end tests use a disposable database.
 
 ```sh
 (

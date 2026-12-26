@@ -354,7 +354,7 @@ pub fn mark_head_lag_alerted(
     let next_cf_alert = state_in.check_failed_alerted_at_ms
     for i in 0u64..findings.len() {
         match findings[i] {
-            .CheckFailed { .. } => {
+            .CheckFailed => {
                 next_cf_alert = .Some(now_ms)
             }
             .HeadLag { chain_id, .. } => {

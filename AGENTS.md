@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-The indexer is written in Blood (`v0.0.19`). The workspace under `blood/` holds:
+The indexer is written in Blood (`v0.0.23`). The workspace under `blood/` holds:
 
 - `ekubo_indexer`: the commands, the chain supervisor, and the worker that indexes one EVM or Starknet chain
 - `pkg_db_stream`: the block stream, rollback guards and database writes

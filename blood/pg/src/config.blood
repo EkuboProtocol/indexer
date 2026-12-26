@@ -33,6 +33,9 @@ pub struct Config {
     pub database: str,
     pub sslmode: SslMode = .Prefer,
     pub application_name: str = "",
+    /// Session settings sent in `StartupMessage` under the `options` key (spelled like libpq's
+    /// `options`, e.g. `"-c search_path=app -c statement_timeout=5000"`). Omitted when empty.
+    pub options: str = "",
     pub connect_timeout_ms: u64 = 10_000u64,
     pub io_timeout_ms: u64 = 120_000u64,
     pub max_cached_stmts: u64 = 128u64,
@@ -61,6 +64,8 @@ impl std.Show for Config {
         std.Show.show(x.sslmode, mut s)
         s.push(", application_name: \"")
         s.push(x.application_name)
+        s.push("\", options: \"")
+        s.push(x.options)
         s.push("\", connect_timeout_ms: ")
         s.push_u64(x.connect_timeout_ms)
         s.push(", io_timeout_ms: ")
@@ -144,6 +149,7 @@ pub fn validate_config(config: Config) fails { Error } {
     check_no_control(config.user, "user")?
     check_no_control(config.database, "database")?
     check_no_control(config.application_name, "application_name")?
+    check_no_control(config.options, "options")?
     check_no_nul_cfg(config.password, "password")?
 }
 
@@ -178,15 +184,16 @@ priv fn parse_connect_timeout_ms(val: str) -> u64 fails { Error } {
 
 /// Parses a `postgres://` or `postgresql://` connection URI into a validated `Config`.
 ///
-/// Percent-decodes `user`, `password`, `database`, and query parameters (preserving literal `+`
-/// per RFC 3986 / libpq URI rules), strips brackets around IPv6 literals such as `[::1]`,
-/// defaults `port` to `5432` and `database` to `user`, and rejects missing host/user, invalid
-/// ports, invalid percent escapes, unknown `sslmode`, and control characters in startup fields.
+/// Percent-decodes `user`, `password`, `database`, and query parameters (`sslmode`,
+/// `application_name`, `options`, `connect_timeout`; preserving literal `+` per RFC 3986 / libpq
+/// URI rules), strips brackets around IPv6 literals such as `[::1]`, defaults `port` to `5432`
+/// and `database` to `user`, and rejects missing host/user, invalid ports, invalid percent
+/// escapes, unknown `sslmode`, and control characters in startup fields.
 pub fn Config.from_url(url: str) -> Config fails { Error } {
     if url.len() == 0u64 {
         fail Error.Config("empty PostgreSQL URL")
     }
-    let parsed: std.url.UrlView = try { std.url.parse_view(url)? } catch {
+    let parsed: std.url.View = try { std.url.parse_view(url)? } catch {
         std.Malformed { .. } => fail Error.Config("invalid PostgreSQL URL")
     }
     if !std.text.eq_ignore_ascii_case(parsed.scheme, "postgres")
@@ -237,6 +244,7 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
     }
     let sslmode: SslMode = .Prefer
     let application_name: str = ""
+    let options: str = ""
     let connect_timeout_ms: u64 = 10_000u64
     if parsed.query is .Some(q) {
         let qlen: u64 = q.len()
@@ -251,6 +259,8 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
                     sslmode = parse_sslmode(v)?
                 } else if k == "application_name" {
                     application_name = v
+                } else if k == "options" {
+                    options = v
                 } else if k == "connect_timeout" {
                     connect_timeout_ms = parse_connect_timeout_ms(v)?
                 } else if k == "sslrootcert" {
@@ -272,6 +282,7 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
         database,
         sslmode,
         application_name,
+        options,
         connect_timeout_ms,
     }
     validate_config(cfg)?

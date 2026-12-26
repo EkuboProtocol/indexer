@@ -2104,7 +2104,7 @@ priv fn ensure_price_pg_conn(
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     let taken = std.mem.replace<Option<pg.Conn>>(mut conn_opt, .None)
     if move taken is .Some(existing) {
-        if !existing.is_closed() {
+        if existing.check_idle() {
             let old = std.mem.replace<Option<pg.Conn>>(mut conn_opt, .Some(move existing))
             close_opt_pg_conn(move old)
             return

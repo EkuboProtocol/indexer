@@ -340,7 +340,8 @@ pub fn parse_chainlink_price_config(raw: str) -> Vec<ChainlinkChainConfig> fails
         let feeds_opt = try { chain_cur.opt_field("feeds")? } catch {
             _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink feeds for chain ${chain_key} must be an array"),
         }
-        if feeds_opt is .Some(feeds_cur) {
+        if feeds_opt is .Some(feeds_cur_in) {
+            let feeds_cur = feeds_cur_in
             let f_idx: u64 = 0u64
             while true {
                 let fe_opt = try { feeds_cur.next_elem()? } catch {
@@ -394,7 +395,8 @@ pub fn parse_chainlink_price_config(raw: str) -> Vec<ChainlinkChainConfig> fails
         let exc_opt = try { chain_cur.opt_field("excludeTokens")? } catch {
             _e => fail PriceSyncError.new("config", "read CHAINLINK_TOKEN_PRICE_CONFIG", "Chainlink excluded tokens for chain ${chain_key} must be an array"),
         }
-        if exc_opt is .Some(exc_cur) {
+        if exc_opt is .Some(exc_cur_in) {
+            let exc_cur = exc_cur_in
             let e_idx: u64 = 0u64
             while true {
                 let ee_opt = try { exc_cur.next_elem()? } catch {

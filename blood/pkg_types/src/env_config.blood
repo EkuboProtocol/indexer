@@ -993,7 +993,8 @@ pub fn parse_chains_supervisor_json(json_str: str) -> Vec<ChainSupervisorEntry> 
         let envs_opt = try { elem.opt_field("envs")? } catch {
             e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].envs invalid: ${e}"),
         }
-        if envs_opt is .Some(envs_cur) {
+        if envs_opt is .Some(envs_cur_in) {
+            let envs_cur = envs_cur_in
             while true {
                 let f_opt = try { envs_cur.next_field()? } catch {
                     e => fail IndexerError.Config("INDEXER_CHAINS_CONFIG[${idx}].envs must be an object: ${e}"),

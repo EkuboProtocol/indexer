@@ -605,11 +605,11 @@ test "zero seed launch decodes all frozen receipt and LaunchCreated logs" {
             assert false
         }
         let kind_id: u32 = match op {
-            .ZeroSeedLaunchCreated { .. } => 1u32,
-            .ZeroSeedLaunchSwapped { .. } => 2u32,
-            .ZeroSeedLaunchFeesClaimed { .. } => 3u32,
-            .ZeroSeedLaunchOwnerChanged { .. } => 4u32,
-            .ZeroSeedLaunchFeesPaid { .. } => 5u32,
+            .ZeroSeedLaunchCreated => 1u32,
+            .ZeroSeedLaunchSwapped => 2u32,
+            .ZeroSeedLaunchFeesClaimed => 3u32,
+            .ZeroSeedLaunchOwnerChanged => 4u32,
+            .ZeroSeedLaunchFeesPaid => 5u32,
             .ZeroSeedLaunchTokenEvent { data, .. } => match data.kind {
                 .Transfer => 6u32,
                 .Approval => 7u32,
