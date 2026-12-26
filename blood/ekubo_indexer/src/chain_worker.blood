@@ -222,6 +222,9 @@ priv fn index_chain(
     w.load_discovered(mut conn)?
     watchdog.touch(pkg_price_monitor.now_epoch_ms())
     while !cancel.is_cancelled() {
+        if !conn.check_idle() {
+            fail pkg_types.IndexerError.Db("PostgreSQL connection closed while idle")
+        }
         w.state.reading = .None
         let step: Result<i64, pkg_types.IndexerError> = try { w.step(mut conn, watchdog)? }
         let wait_ms = match step {

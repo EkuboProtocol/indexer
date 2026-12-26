@@ -2,7 +2,7 @@
 
 FROM ubuntu:24.04 AS builder
 
-ARG BLOOD_VERSION=0.0.19
+ARG BLOOD_VERSION=0.0.23
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

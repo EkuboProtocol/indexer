@@ -107,6 +107,7 @@ pub fn md5_digest(data: [u8]) -> [u8; 16] {
     }
 
     let tail: [u8; 128] = [0u8; 128]
+    defer std.mem.volatile_zero(mut tail)
     let rem: u64 = n - off
     for i in 0u64..rem {
         tail[i] = data[off + i]
@@ -145,19 +146,24 @@ pub fn pg_md5_password(user: str, password: str, salt: [u8; 4]) -> str {
     let pw_bs: [u8] = password
     let usr_bs: [u8] = user
     let inner_in = std.bytes.Bytes.with_capacity(pw_bs.len() + usr_bs.len())
+    defer inner_in.zeroize()
     inner_in.push_bytes(pw_bs)
     inner_in.push_bytes(usr_bs)
     let inner_sum: [u8; 16] = md5_digest(inner_in.view_of())
+    defer std.mem.volatile_zero(mut inner_sum)
 
     let outer_in: [u8; 36] = [0u8; 36]
+    defer std.mem.volatile_zero(mut outer_in)
     md5_hex_into(inner_sum, mut outer_in, 0u64)
     outer_in[32] = salt[0]
     outer_in[33] = salt[1]
     outer_in[34] = salt[2]
     outer_in[35] = salt[3]
     let outer_sum: [u8; 16] = md5_digest(outer_in)
+    defer std.mem.volatile_zero(mut outer_sum)
 
     let resp_buf: [u8; 35] = [0u8; 35]
+    defer std.mem.volatile_zero(mut resp_buf)
     resp_buf[0] = 'm'
     resp_buf[1] = 'd'
     resp_buf[2] = '5'

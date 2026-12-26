@@ -21,16 +21,21 @@ priv fn pbkdf2_hmac_sha256(password: [u8], salt: [u8], iterations: u32) -> [u8; 
     let base: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(password)
     defer base.wipe()
     let m1: std.crypto.HmacSha256 = base.fork()
+    defer m1.wipe()
     m1.update(salt)
     let block_idx: [u8; 4] = [0u8, 0u8, 0u8, 1u8]
     m1.update(block_idx)
     let u: [u8; 32] = m1.finish()
+    defer std.mem.volatile_zero(mut u)
     let out: [u8; 32] = u
+    defer std.mem.volatile_zero(mut out)
     let step: u32 = 1u32
     while step < iterations {
         let mi: std.crypto.HmacSha256 = base.fork()
+        defer mi.wipe()
         mi.update(u)
         let next_u: [u8; 32] = mi.finish()
+        defer std.mem.volatile_zero(mut next_u)
         u = next_u
         for j in 0u64..32u64 {
             out[j] = out[j] ^ u[j]
@@ -189,13 +194,19 @@ pub fn ScramClient.handle_server_first(mut sc: ScramClient, password: str, msg: 
     }
     let iters: u32 = parse_positive_u32(msg[i0..i1])?
     let salted: [u8; 32] = pbkdf2_hmac_sha256(password, salt.view_of(), iters)?
+    defer std.mem.volatile_zero(mut salted)
     let client_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Client Key")
+    defer std.mem.volatile_zero(mut client_key)
     let stored_key: [u8; 32] = std.crypto.sha256(client_key)
+    defer std.mem.volatile_zero(mut stored_key)
     let client_final_wo: str = "c=biws,r=${full_nonce}"
     let auth_msg: str = "${sc.client_first_bare},${msg},${client_final_wo}"
     let client_sig: [u8; 32] = std.crypto.hmac_sha256(stored_key, auth_msg)
+    defer std.mem.volatile_zero(mut client_sig)
     let client_proof: [u8; 32] = xor32(client_key, client_sig)
+    defer std.mem.volatile_zero(mut client_proof)
     let server_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Server Key")
+    defer std.mem.volatile_zero(mut server_key)
     sc.expected_server_sig = std.crypto.hmac_sha256(server_key, auth_msg)
     sc.has_server_sig = true
     let proof_b64: str = std.enc.base64_str(client_proof, .Standard)
@@ -204,7 +215,11 @@ pub fn ScramClient.handle_server_first(mut sc: ScramClient, password: str, msg: 
 
 /// Verifies a `server-final-message` (`v=<base64>`) against the expected `ServerSignature`
 /// using constant-time comparison (`std.crypto.ct_eq`).
-pub fn ScramClient.verify_server_final(sc: ScramClient, msg: str) fails { Error } {
+pub fn ScramClient.verify_server_final(mut sc: ScramClient, msg: str) fails { Error } {
+    defer {
+        std.mem.volatile_zero(mut sc.expected_server_sig)
+        sc.has_server_sig = false
+    }
     if !sc.has_server_sig {
         fail Error.Auth("SCRAM server-final received before server-first")
     }

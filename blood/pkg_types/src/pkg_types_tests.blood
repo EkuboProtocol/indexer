@@ -68,6 +68,12 @@ test "postgres url normalization and production tls enforcement" {
         "indexer-1",
     )
     assert u == "postgres://doadmin:pass@private-ekubo-db-nyc1.db.ondigitalocean.com:25060/defaultdb?sslmode=require&application_name=indexer-1"
+
+    let with_opts = normalize_postgres_url_for_blood(
+        "postgres://doadmin:pass@private-ekubo-db-nyc1.db.ondigitalocean.com:25060/defaultdb?sslmode=verify-full&options=-c%20statement_timeout%3D5000&connect_timeout=7&channel_binding=disable",
+        "indexer-2",
+    )
+    assert with_opts == "postgres://doadmin:pass@private-ekubo-db-nyc1.db.ondigitalocean.com:25060/defaultdb?sslmode=require&options=-c%20statement_timeout%3D5000&connect_timeout=7&application_name=indexer-2"
 }
 
 test "supervisor json parsing" {

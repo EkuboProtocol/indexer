@@ -175,6 +175,34 @@ priv fn poll_wait_once(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEve
     0u64
 }
 
+priv fn tcp_poll_readable_now(fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } fails { Error } {
+    let p: TcpPoll = open_tcp_poll(fd, std.sys.Interest.of(.Readable))?
+    defer close_tcp_poll(mut p)
+    poll_wait_once(mut p.poll, mut p.events, .Some(0u64))? > 0u64
+}
+
+/// Reads immediately available bytes from `t` without blocking. When `Net.readable` reports `0`
+/// (true for both idle sockets and peer EOF), runs a zero-timeout poll and performs a single
+/// non-blocking `recv` when readable/hangup so peer EOF and resets are surfaced immediately.
+priv fn tcp_try_read_some(t: TcpTransport, mut dst: std.bytes.Bytes, max_bytes: u64) -> TryRead needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let avail: u64 = try { std.sys.Net.readable(t.fd)? } catch {
+        err => fail Error.Io(std.text.show(err))
+    }
+    if avail > 0u64 {
+        let want: u64 = std.num.min<u64>(avail, max_bytes)
+        let n: u64 = t.read_some(mut dst, want)?
+        return if n == 0u64 { .Eof } else { .Bytes(n) }
+    }
+    if !tcp_poll_readable_now(t.fd.borrow())? {
+        return .WouldBlock
+    }
+    enter_nonblocking(t.fd)?
+    let res: Result<TryRead, Error> = try {
+        .Ok(tcp_recv_nb_exact(t.fd, mut dst, max_bytes)?)
+    } catch { err => .Err(err) }
+    leave_nonblocking(t.fd, move res)?
+}
+
 priv fn enter_nonblocking(fd: std.os.Fd) needs { std.sys.Net } fails { Error } {
     try { std.sys.Net.set_nonblocking(fd, true)? } catch { err => fail Error.Io(std.text.show(err)) }
 }
@@ -529,7 +557,7 @@ priv fn upgrade_tls(
     let (fd, poll): (std.os.Fd, std.sys.Poller) = prepare_tls_resources(move raw_fd, deadline_ns, mut seed)?
     let tls_cfg: tls.ClientConfig = tls.ClientConfig { server_name, roots }
     // `tls.io.Handshake.client_manual` still takes `seed: [u8; 32]` by value in `pkg/tls/io`.
-    let initial: tls.io.Handshake = tls.io.Handshake.client_manual(tls_cfg, move fd, seed, std.sys.Clock.wall())
+    let initial: tls.io.Handshake = tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, std.sys.Clock.wall())
     std.mem.volatile_zero(mut seed)
     let events: Vec<std.sys.PollEvent> = []
     loop (hs: tls.io.Handshake = initial) {
@@ -1014,6 +1042,22 @@ priv fn transport_read_some_deadline(
             let res: Result<u64, Error> = try { .Ok(tls_read_some_deadline(mut tls_t, mut dst, deadline_ns, timeout_msg)?) } catch { err => .Err(err) }
             tr = .Tls(tls_t)
             match res { .Ok(n) => n, .Err(err) => fail err }
+        }
+    }
+}
+
+priv fn transport_try_read_some(mut tr: Transport, mut dst: std.bytes.Bytes, max_bytes: u64) -> TryRead needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let cur: Transport = move tr
+    match cur {
+        .Plain(tcp) => {
+            let res: Result<TryRead, Error> = try { .Ok(tcp_try_read_some(tcp, mut dst, max_bytes)?) } catch { err => .Err(err) }
+            tr = .Plain(tcp)
+            match res { .Ok(r) => r, .Err(err) => fail err }
+        }
+        .Tls(tls_t) => {
+            let res: Result<TryRead, Error> = try { .Ok(tls_try_read_some(mut tls_t, mut dst)?) } catch { err => .Err(err) }
+            tr = .Tls(tls_t)
+            match res { .Ok(r) => r, .Err(err) => fail err }
         }
     }
 }

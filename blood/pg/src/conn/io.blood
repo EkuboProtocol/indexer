@@ -49,7 +49,7 @@ priv fn conn_compact_rx_all(mut c: Conn) {
 }
 
 priv fn conn_finish_flush(mut c: Conn, move res: Result<(), Error>) needs { std.sys.Net } fails { Error } {
-    c.tx.clear()
+    c.tx.zeroize()
     let .Err(err) = move res else { return }
     c.closed = true
     conn_compact_rx_all(mut c)

@@ -51,6 +51,7 @@ priv struct CachedStmt {
 
 priv const DEFAULT_MAX_SERVER_PARAMS: u64 = 128u64
 priv const DEFAULT_MAX_SERVER_PARAM_BYTES: u64 = 65_536u64
+priv const MAX_QUEUED_INBOX_BYTES: u64 = 16_777_216u64
 
 priv struct AsyncInbox {
     priv params: std.SecureMap<str, str>,
@@ -61,6 +62,8 @@ priv struct AsyncInbox {
     priv max_params: u64,
     priv max_param_bytes: u64,
     priv param_bytes: u64,
+    priv queued_notice_bytes: u64,
+    priv queued_notification_bytes: u64,
     priv dropped_notices: u64,
     priv dropped_notifications: u64,
     priv dropped_params: u64,
@@ -82,6 +85,8 @@ priv fn new_async_inbox_with_key(
         max_params,
         max_param_bytes,
         param_bytes: 0u64,
+        queued_notice_bytes: 0u64,
+        queued_notification_bytes: 0u64,
         dropped_notices: 0u64,
         dropped_notifications: 0u64,
         dropped_params: 0u64,
@@ -126,28 +131,72 @@ priv fn inbox_push_param(mut inbox: AsyncInbox, move name: str, move value: str)
     }
 }
 
+priv fn server_error_bytes(err: ServerError) -> u64 {
+    err.severity.len()
+        .saturating_add(err.code.len())
+        .saturating_add(err.message.len())
+        .saturating_add(err.detail.len())
+        .saturating_add(err.hint.len())
+        .saturating_add(err.schema.len())
+        .saturating_add(err.table.len())
+        .saturating_add(err.column.len())
+        .saturating_add(err.constraint.len())
+}
+
 priv fn inbox_push_notice(mut inbox: AsyncInbox, move notice: ServerError) {
-    if inbox.max_notices == 0u64 {
+    let entry_bytes: u64 = server_error_bytes(notice)
+    if inbox.max_notices == 0u64 || entry_bytes > MAX_QUEUED_INBOX_BYTES {
         inbox.dropped_notices += 1u64
         return
     }
-    while inbox.notices.len() >= inbox.max_notices {
-        let _ = inbox.notices.pop_front()
+    while inbox.notices.len() >= inbox.max_notices ||
+          inbox.queued_notice_bytes.saturating_add(entry_bytes) > MAX_QUEUED_INBOX_BYTES {
+        let .Some(oldest) = inbox.notices.pop_front() else { break }
+        inbox.queued_notice_bytes -= server_error_bytes(oldest)
         inbox.dropped_notices += 1u64
     }
+    inbox.queued_notice_bytes += entry_bytes
     inbox.notices.push_back(move notice)
 }
 
 priv fn inbox_push_notification(mut inbox: AsyncInbox, move n: Notification) {
-    if inbox.max_notifications == 0u64 {
+    let entry_bytes: u64 = n.channel.len().saturating_add(n.payload.len())
+    if inbox.max_notifications == 0u64 || entry_bytes > MAX_QUEUED_INBOX_BYTES {
         inbox.dropped_notifications += 1u64
         return
     }
-    while inbox.notifications.len() >= inbox.max_notifications {
-        let _ = inbox.notifications.pop_front()
+    while inbox.notifications.len() >= inbox.max_notifications ||
+          inbox.queued_notification_bytes.saturating_add(entry_bytes) > MAX_QUEUED_INBOX_BYTES {
+        let .Some(oldest) = inbox.notifications.pop_front() else { break }
+        inbox.queued_notification_bytes -= oldest.channel.len().saturating_add(oldest.payload.len())
         inbox.dropped_notifications += 1u64
     }
+    inbox.queued_notification_bytes += entry_bytes
     inbox.notifications.push_back(move n)
+}
+
+priv fn inbox_pop_notice(mut inbox: AsyncInbox) -> Option<ServerError> {
+    let old_bytes: u64 = match inbox.notices.front() {
+        .Some(oldest) => server_error_bytes(oldest),
+        .None => 0u64,
+    }
+    let out: Option<ServerError> = inbox.notices.pop_front()
+    if out is .Some(_) {
+        inbox.queued_notice_bytes -= old_bytes
+    }
+    out
+}
+
+priv fn inbox_pop_notification(mut inbox: AsyncInbox) -> Option<Notification> {
+    let old_bytes: u64 = match inbox.notifications.front() {
+        .Some(oldest) => oldest.channel.len().saturating_add(oldest.payload.len()),
+        .None => 0u64,
+    }
+    let out: Option<Notification> = inbox.notifications.pop_front()
+    if out is .Some(_) {
+        inbox.queued_notification_bytes -= old_bytes
+    }
+    out
 }
 
 priv fn inbox_record_async(mut inbox: AsyncInbox, move msg: BackendMsg) -> Option<BackendMsg> {
@@ -173,7 +222,7 @@ priv fn inbox_drain_rx(mut inbox: AsyncInbox, mut rx: std.bytes.Bytes) -> bool {
         let pos: u64 = 0u64
         while total - pos >= 5u64 {
             let tag: u8 = buf[pos]
-            if tag != 'N' && tag != 'A' && tag != 'S' {
+            if !is_async_tag(tag) {
                 break
             }
             let .Some(body_end) = peek_frame_end(buf, pos) else { break }
@@ -299,6 +348,83 @@ priv fn apply_tag_invalidation(mut c: Conn, tag: str) -> CacheInvalidation {
         return .ClearAndClose
     }
     .Unchanged
+}
+
+priv fn is_async_tag(tag: u8) -> bool { tag == 'N' || tag == 'S' || tag == 'A' }
+
+priv const MAX_IDLE_CHECK_FRAMES: u64 = 64
+priv const MAX_IDLE_CHECK_READS: u64 = 8
+priv const MAX_IDLE_CHECK_RX_BYTES: u64 = 65_536
+
+/// Performs a bounded, best-effort non-blocking liveness check on an idle connection without
+/// sending a query.
+///
+/// Processes immediately available async frames (`NoticeResponse`, `ParameterStatus`,
+/// `NotificationResponse`) into the connection's bounded inbox until the socket reports
+/// `WouldBlock`, up to 64 frames, 8 non-blocking reads, and
+/// `min(65_536, Config.max_pipeline_rx_bytes)` bytes read or buffered (`65_536` when
+/// `max_pipeline_rx_bytes == 0`; on TLS, `tls.io.Stream.read` decrypts one record of up to
+/// 16 KiB plaintext at a time, so the byte budget may be exceeded by up to one record before
+/// failing closed). Incomplete async frames within budget remain buffered in the connection's
+/// receive buffer.
+///
+/// Returns `false` if the connection is already closed or not in `TxStatus.Idle`. Marks the
+/// connection closed (`Conn.is_closed() == true`, so a subsequent `Conn.close()` skips sending
+/// `Terminate` and TLS `close_notify`) and returns `false` on EOF/reset, read/decode errors,
+/// malformed or oversized headers, any leading byte other than `'N'`, `'S'`, or `'A'` (including
+/// incomplete `ErrorResponse` or stray `ReadyForQuery` frames), or exhausting the frame, read,
+/// or byte budget before observing `WouldBlock`.
+pub fn Conn.check_idle(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if c.closed || !(c.tx_status is .Idle) { return false }
+    let ok = c.drain_idle_async()
+    if !ok { c.closed = true }
+    ok
+}
+
+priv fn Conn.drain_idle_async(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let rx_limit = if c.max_pipeline_rx_bytes == 0 || c.max_pipeline_rx_bytes > MAX_IDLE_CHECK_RX_BYTES {
+        MAX_IDLE_CHECK_RX_BYTES
+    } else {
+        c.max_pipeline_rx_bytes
+    }
+    let frames: u64 = 0
+    let reads: u64 = 0
+    let rx_read: u64 = 0
+    loop {
+        let avail = c.rx.len() - c.rx_pos
+        if avail > rx_limit { return false }
+        if avail > 0 {
+            if frames >= MAX_IDLE_CHECK_FRAMES { return false }
+            let tag = c.rx.view_of()[c.rx_pos]
+            if !is_async_tag(tag) { return false }
+            if avail >= 5 {
+                let .Ok((_, body_len)) = (try conn_peek_header(mut c)) else { return false }
+                if body_len > rx_limit - 5 { return false }
+                if avail - 5 >= body_len {
+                    c.rx_pos += 5
+                    let .Ok(msg) = (try conn_decode_ready_frame(mut c, tag, body_len)) else { return false }
+                    frames += 1
+                    if inbox_record_async(mut c.inbox, move msg) is .Some { return false }
+                    continue
+                }
+            }
+        }
+        if reads >= MAX_IDLE_CHECK_READS || rx_read >= rx_limit { return false }
+        conn_compact_rx(mut c)
+        let rem = rx_limit - rx_read
+        let buf_rem = rx_limit - (c.rx.len() - c.rx_pos)
+        let want = std.num.min(READ_CHUNK, std.num.min(rem, buf_rem))
+        if want == 0 { return false }
+        match (try transport_try_read_some(mut c.transport, mut c.rx, want)) {
+            .Err | .Ok(.Eof) => return false,
+            .Ok(.WouldBlock) => return true,
+            .Ok(.Bytes(n)) => {
+                reads += 1
+                if n > rem || c.rx.len() - c.rx_pos > rx_limit { return false }
+                rx_read += n
+            }
+        }
+    }
 }
 
 /// Dials a PostgreSQL server using `config`, performs `SSLRequest` / TLS 1.3 upgrade according

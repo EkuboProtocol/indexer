@@ -226,7 +226,7 @@ test "parse v3 pool key config concentrated and stableswap" {
             assert tick_spacing == 60u32
             assert extension == ext
         }
-        .Stableswap { .. } => assert false,
+        .Stableswap => assert false,
     }
 
     // Stableswap: fee=789, amp=5, centerTick=-887200
@@ -242,7 +242,7 @@ test "parse v3 pool key config concentrated and stableswap" {
             assert amplification_factor == 5u8
             assert extension == ext
         }
-        .Concentrated { .. } => assert false,
+        .Concentrated => assert false,
     }
 }
 

@@ -1,0 +1,208 @@
+namespace pg
+
+priv fn make_filler_str(len: u64, byte: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        buf.push_byte(byte)
+    }
+    buf.into_str_lossy()
+}
+
+priv fn build_notice_frame(msg: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_byte('M')
+    body.push_str(msg)
+    body.push_byte(0u8)
+    body.push_byte(0u8)
+    let out: Vec<u8> = []
+    out.push_byte('N')
+    out.push_u32_be((body.len() + 4u64).to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+priv fn build_param_status_frame(name: str, value: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_str(name)
+    body.push_byte(0u8)
+    body.push_str(value)
+    body.push_byte(0u8)
+    let out: Vec<u8> = []
+    out.push_byte('S')
+    out.push_u32_be((body.len() + 4u64).to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "Config.from_url parses options, rejects control chars, and encode_startup emits options" {
+    let cfg = Config.from_url(
+        "postgres://indexer:secret@127.0.0.1:5432/ekubo?sslmode=disable&application_name=w1&options=-c%20search_path%3Dapp%20-c%20statement_timeout%3D5000",
+    )?
+    assert cfg.options == "-c search_path=app -c statement_timeout=5000"
+    let shown = std.text.show(cfg)
+    assert shown.contains("options: \"-c search_path=app -c statement_timeout=5000\"")
+    assert shown.contains("password: \"<REDACTED>\"")
+    assert !shown.contains("secret")
+
+    // Control characters in options are rejected.
+    let bad = try {
+        Config.from_url("postgres://u:p@127.0.0.1:5432/db?options=-c%20x%3D1%0a")?
+    }
+    assert bad is .Err(Error.Config(_))
+
+    // encode_startup includes options when non-empty.
+    let wire_with: Vec<u8> = []
+    encode_startup(
+        StartupParams {
+            user: cfg.user.clone(),
+            database: cfg.database.clone(),
+            application_name: cfg.application_name.clone(),
+            options: cfg.options.clone(),
+        },
+        mut wire_with,
+    )?
+    let s_with = std.text.from_utf8_lossy(wire_with.view_of())
+    assert s_with.contains("options\0-c search_path=app -c statement_timeout=5000\0")
+    assert s_with.contains("client_encoding\0UTF8\0\0")
+
+    // encode_startup omits options when empty.
+    let wire_without: Vec<u8> = []
+    encode_startup(StartupParams { user: "u", database: "db" }, mut wire_without)?
+    let s_without = std.text.from_utf8_lossy(wire_without.view_of())
+    assert !s_without.contains("options\0")
+
+    // encode_password writes 'p', length, password, and trailing NUL.
+    let pw_wire: Vec<u8> = []
+    encode_password("pw", mut pw_wire)?
+    assert pw_wire.len() == 8u64
+    assert pw_wire[0u64] == 'p'
+    assert pw_wire[5u64] == 'p'
+    assert pw_wire[6u64] == 'w'
+    assert pw_wire[7u64] == 0u8
+}
+
+test "AsyncInbox enforces MAX_QUEUED_INBOX_BYTES for notices and notifications" {
+    let key = std.crypto.SipKey.from_bytes([0u8; 16])
+    let inbox = new_async_inbox_with_key(1024u64, 1024u64, 128u64, 65_536u64, key)
+
+    // Oversized single entry is dropped immediately without evicting existing entries.
+    let existing_msg = make_filler_str(6_000_000u64, 'a')
+    inbox_push_notice(mut inbox, ServerError { message: existing_msg })
+    assert inbox.notices.len() == 1u64
+    assert inbox.queued_notice_bytes == 6_000_000u64
+
+    let huge = make_filler_str(MAX_QUEUED_INBOX_BYTES + 1u64, 'x')
+    inbox_push_notice(mut inbox, ServerError { message: huge })
+    assert inbox.dropped_notices == 1u64
+    assert inbox.notices.len() == 1u64
+    assert inbox.queued_notice_bytes == 6_000_000u64
+
+    // Adding two more 6 MiB notices (total 18 MiB > 16 MiB) evicts the oldest one.
+    inbox_push_notice(mut inbox, ServerError { message: make_filler_str(6_000_000u64, 'b') })
+    inbox_push_notice(mut inbox, ServerError { message: make_filler_str(6_000_000u64, 'c') })
+    assert inbox.dropped_notices == 2u64
+    assert inbox.notices.len() == 2u64
+    assert inbox.queued_notice_bytes == 12_000_000u64
+
+    let popped_n = inbox_pop_notice(mut inbox)
+    assert popped_n is .Some(_)
+    assert inbox.queued_notice_bytes == 6_000_000u64
+
+    // Same byte cap applies to notifications.
+    let p_huge = make_filler_str(MAX_QUEUED_INBOX_BYTES + 1u64, 'z')
+    inbox_push_notification(mut inbox, Notification { pid: 1u32, channel: "c", payload: p_huge })
+    assert inbox.dropped_notifications == 1u64
+    assert inbox.notifications.len() == 0u64
+
+    inbox_push_notification(mut inbox, Notification { pid: 1u32, channel: "c1", payload: make_filler_str(6_000_000u64, '1') })
+    inbox_push_notification(mut inbox, Notification { pid: 2u32, channel: "c2", payload: make_filler_str(6_000_000u64, '2') })
+    inbox_push_notification(mut inbox, Notification { pid: 3u32, channel: "c3", payload: make_filler_str(6_000_000u64, '3') })
+    assert inbox.dropped_notifications == 2u64
+    assert inbox.notifications.len() == 2u64
+    assert inbox.queued_notification_bytes == 12_000_004u64
+
+    let popped_notif = inbox_pop_notification(mut inbox)
+    assert popped_notif is .Some(_)
+    assert inbox.queued_notification_bytes == 6_000_002u64
+}
+
+test "Conn.check_idle drains async frames and detects EOF or unexpected bytes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let lo = std.sys.Ipv4Addr.from_bits(0x7f000001u32)
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(lo, 0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server = fork {
+                // Connection 1: healthy idle, sends Notice + ParameterStatus, then closes.
+                let acc1 = try { std.sys.Net.accept(listener)? }
+                if move acc1 is .Ok(c1) {
+                    let rx = std.bytes.Bytes.with_capacity(512u64)
+                    let _ = try std.sys.Net.recv_upto(c1, mut rx, 512u64)
+                    let auth_ready: [u8; 15] = [
+                        'R', 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'I',
+                    ]
+                    let _ = try std.sys.Net.send(c1, auth_ready)
+                    let notice = build_notice_frame("hi")
+                    let pstat = build_param_status_frame("server_version", "18.0")
+                    let _ = try std.sys.Net.send(c1, notice.view_of())
+                    let _ = try std.sys.Net.send(c1, pstat.view_of())
+                    std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000i64 })
+                    std.sys.Net.close_quiet(move c1)
+                }
+
+                // Connection 2: sends stray non-async ReadyForQuery byte.
+                let acc2 = try { std.sys.Net.accept(listener)? }
+                if move acc2 is .Ok(c2) {
+                    let rx = std.bytes.Bytes.with_capacity(512u64)
+                    let _ = try std.sys.Net.recv_upto(c2, mut rx, 512u64)
+                    let auth_ready: [u8; 15] = [
+                        'R', 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8,
+                        'Z', 0u8, 0u8, 0u8, 5u8, 'I',
+                    ]
+                    let _ = try std.sys.Net.send(c2, auth_ready)
+                    let stray: [u8; 6] = ['Z', 0u8, 0u8, 0u8, 5u8, 'I']
+                    let _ = try std.sys.Net.send(c2, stray)
+                    std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000i64 })
+                    std.sys.Net.close_quiet(move c2)
+                }
+            }
+
+            let cfg = Config {
+                host: "127.0.0.1",
+                port,
+                user: "postgres",
+                database: "postgres",
+                sslmode: .Disable,
+                connect_timeout_ms: 2_000u64,
+                io_timeout_ms: 500u64,
+            }
+            let client_chk = try {
+                let conn1 = connect(cfg)?
+                std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000i64 })
+                assert conn1.check_idle()
+                assert !conn1.is_closed()
+                assert conn1.inbox.notices.len() == 1u64
+                assert conn1.inbox.params.get_cloned_str("server_version") == .Some("18.0")
+                std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
+                assert !conn1.check_idle()
+                assert conn1.is_closed()
+                conn1.close()
+
+                let conn2 = connect(cfg)?
+                std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000i64 })
+                assert !conn2.check_idle()
+                assert conn2.is_closed()
+                conn2.close()
+            }
+
+            let _ = std.tasks.Task.join_ok<()>(move server)
+            client_chk?
+        }
+    }
+}

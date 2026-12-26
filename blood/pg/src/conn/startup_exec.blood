@@ -3,7 +3,15 @@ namespace pg
 
 priv fn run_startup(mut c: Conn, cfg: Config, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     c.tx.clear()
-    encode_startup(cfg.user, cfg.database, cfg.application_name, mut c.tx)?
+    encode_startup(
+        StartupParams {
+            user: cfg.user.clone(),
+            database: cfg.database.clone(),
+            application_name: cfg.application_name.clone(),
+            options: cfg.options.clone(),
+        },
+        mut c.tx,
+    )?
     conn_flush_deadline(mut c, deadline_ns)?
     let scram: Option<ScramClient> = .None
     let authed: bool = false
@@ -11,7 +19,7 @@ priv fn run_startup(mut c: Conn, cfg: Config, deadline_ns: u64) needs { std.sys.
     while true {
         let msg: BackendMsg = conn_read_non_async_deadline(mut c, deadline_ns)?
         match move msg {
-            .BackendKeyData { .. } => {}
+            .BackendKeyData => {}
             .AuthOk => {
                 if scram is .Some(_) && !scram_verified {
                     c.closed = true
@@ -21,21 +29,24 @@ priv fn run_startup(mut c: Conn, cfg: Config, deadline_ns: u64) needs { std.sys.
             }
             .AuthCleartext => {
                 if authed || scram is .Some(_) { fail conn_protocol_err(mut c, "unexpected cleartext password request") }
-                if !c.tls && (cfg.sslmode is .Require || cfg.sslmode is .VerifyFull) {
+                if !c.tls && !(cfg.sslmode is .Disable) {
                     c.closed = true
                     fail Error.Auth("refusing cleartext password without TLS")
                 }
+                defer c.tx.zeroize()
                 c.tx.clear()
                 encode_password(cfg.password, mut c.tx)?
                 conn_flush_deadline(mut c, deadline_ns)?
             }
             .AuthMd5 { salt } => {
                 if authed || scram is .Some(_) { fail conn_protocol_err(mut c, "unexpected MD5 password request") }
-                if !c.tls && (cfg.sslmode is .Require || cfg.sslmode is .VerifyFull) {
+                if !c.tls && !(cfg.sslmode is .Disable) {
                     c.closed = true
                     fail Error.Auth("refusing MD5 password without TLS")
                 }
                 let md5_pw: str = pg_md5_password(cfg.user, cfg.password, salt)
+                defer std.text.zeroize(mut md5_pw)
+                defer c.tx.zeroize()
                 c.tx.clear()
                 encode_password(md5_pw, mut c.tx)?
                 conn_flush_deadline(mut c, deadline_ns)?
@@ -55,6 +66,7 @@ priv fn run_startup(mut c: Conn, cfg: Config, deadline_ns: u64) needs { std.sys.
                 let nonce: str = std.enc.base64_str(raw_nonce.view_of(), .Standard)
                 let (sc, first_msg): (ScramClient, str) = ScramClient.client_first(nonce)?
                 scram = .Some(move sc)
+                defer c.tx.zeroize()
                 c.tx.clear()
                 encode_sasl_initial_response("SCRAM-SHA-256", first_msg, mut c.tx)?
                 conn_flush_deadline(mut c, deadline_ns)?
@@ -68,6 +80,7 @@ priv fn run_startup(mut c: Conn, cfg: Config, deadline_ns: u64) needs { std.sys.
                         let sfirst: str = bytes_to_utf8(data.view_of(), "AuthenticationSASLContinue")?
                         let cfinal: str = sc.handle_server_first(cfg.password, sfirst)?
                         scram = .Some(move sc)
+                        defer c.tx.zeroize()
                         c.tx.clear()
                         encode_sasl_response(cfinal, mut c.tx)?
                         conn_flush_deadline(mut c, deadline_ns)?

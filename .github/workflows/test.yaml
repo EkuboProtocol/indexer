@@ -15,7 +15,7 @@ jobs:
     name: Blood typecheck, tests and end-to-end run
     runs-on: ubuntu-latest
     env:
-      BLOOD_VERSION: "0.0.19"
+      BLOOD_VERSION: "0.0.23"
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
