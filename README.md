@@ -352,6 +352,77 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 Older entries name TypeScript files and `scripts/*.ts` that no longer exist. Commit
 `008e662` is the last one on `main` that has them.
 
+### 2026-12-28 Hourly prices leave out prices that did not last (00159)
+
+`hourly_price_data` no longer counts a swap whose price was gone by the end of its block,
+such as a round trip with a flash loan. One of those could outweigh the rest of the hour:
+ETH/USDC on Ethereum averaged 1.19 USDC on 2026-12-28 at 17:00 UTC, and 1,544.23 without
+it. The migration describes the rule.
+
+- **Unchanged:** volume, fees, TVL, `overview_token_rollups`, `pool_states`, and
+  `hourly_pool_price_history`, where a pool's own chart still shows every price it had.
+- **Changed:** in `hourly_price_data`, `volume0`, `volume1` and `swap_count` leave out the
+  same swaps, as they do dust. An hour with no other swaps has no row.
+- **New:** `ignored_swap_prices` lists the swaps that were left out, by token pair and time
+  like `hourly_price_data`. Readers that calculate a price from `swaps` should skip them too.
+
+**Deploy:** no operator action. The migration parks the workers while it repairs the last
+day of every chain, for about a second on a restored production dump.
+
+**Repair, automatic:** the pg_cron job `repair_passing_prices` repairs older hours, newest
+first, for 10 seconds of every minute, and unschedules itself when all chains are done. On
+a restored dump with production's CPU and memory that takes between one and two hours. It
+takes 95,902 of 54.8 million swaps out of 29,288 of 1.4 million pair-hours, and leaves 482
+without a price. Progress:
+
+```sql
+SELECT chain_id, from_block, done, updated_at FROM passing_price_repair ORDER BY chain_id;
+```
+
+Without pg_cron, run `SELECT repair_passing_prices_step();` until it returns true. A step
+that meets a removal of the same blocks, such as `reset_indexer_cursor`, fails with "could
+not obtain lock on row", and the next minute tries again. The other way round, the removal
+waits up to 10 seconds.
+
+**Rollback:** first go back to an API version that does not read `ignored_swap_prices`.
+Then undo the rest in a new migration, since 00159 stays recorded as applied:
+
+1. `LOCK TABLE passing_price_repair;` waits for a running repair step. Then lock `blocks`
+   and `swaps` as 00159 does, so that the workers wait, but `blocks` in `ACCESS EXCLUSIVE`
+   mode. Dropping its trigger needs that, and asking for it later could deadlock.
+2. Unschedule the job and drop the trigger `ignore_passing_prices` on `blocks`.
+3. Restore `refresh_hourly_price_ohlc` and `upsert_hourly_swap_metrics` from 00143 and
+   `maintain_overview_token_rollups` from 00145, and reset `plan_cache_mode` of
+   `maintain_hourly_pool_price_history`.
+4. Put the prices back in the order of the swaps, calculate the dust limits and candles of
+   all hours written since 00159 again, then drop the new functions and tables:
+
+```sql
+DO $$
+DECLARE r record;
+BEGIN
+    FOR r IN SELECT i.*, s.delta0, s.delta1
+             FROM ignored_swap_prices i JOIN swaps s USING (chain_id, event_id)
+             ORDER BY chain_id, event_id
+    LOOP
+        PERFORM apply_swap_to_hourly_price_data(r.chain_id, r.token0, r.token1, date_trunc('hour', r.block_time),
+                                                r.event_id, r.delta0, r.delta1, 1);
+    END LOOP;
+END $$;
+
+-- Hours written since 00159 got their dust limits from corrected prices. This covers
+-- chains and reorgs up to a day behind. If older hours were written since then, by a chain
+-- further behind, a backfill or a reset cursor, start at the earliest of them instead.
+UPDATE hourly_price_data
+SET dust_threshold0 = NULL, dust_threshold1 = NULL
+WHERE hour >= (SELECT date_trunc('hour', created_at - INTERVAL '24 hours')
+               FROM migrations WHERE migration_id = 159);
+
+SELECT refresh_hourly_price_ohlc(chain_id, token0, token1, hour)
+FROM hourly_price_data
+WHERE dust_threshold0 IS NULL;
+```
+
 ### 2026-12-25 Starknet events are counted near the head (no schema change)
 
 Since the change that reads each range once (2026-12-24), the Starknet worker skipped the
