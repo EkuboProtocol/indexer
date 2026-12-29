@@ -393,7 +393,8 @@ Then undo the rest in a new migration, since 00159 stays recorded as applied:
 3. Restore `refresh_hourly_price_ohlc` and `upsert_hourly_swap_metrics` from 00143 and
    `maintain_overview_token_rollups` from 00145, and reset `plan_cache_mode` of
    `maintain_hourly_pool_price_history`.
-4. Put the prices back in the order of the swaps, then drop the new functions and tables:
+4. Put the prices back in the order of the swaps, calculate the dust limits and candles of
+   the hours since 00159 again, then drop the new functions and tables:
 
 ```sql
 DO $$
@@ -407,6 +408,16 @@ BEGIN
                                                 r.event_id, r.delta0, r.delta1, 1);
     END LOOP;
 END $$;
+
+-- Their dust limits came from corrected prices. The extra day covers reorgs; go back
+-- further if older blocks were indexed again in the meantime.
+UPDATE hourly_price_data
+SET dust_threshold0 = NULL, dust_threshold1 = NULL
+WHERE hour >= (SELECT created_at - INTERVAL '1 day' FROM migrations WHERE migration_id = 159);
+
+SELECT refresh_hourly_price_ohlc(chain_id, token0, token1, hour)
+FROM hourly_price_data
+WHERE dust_threshold0 IS NULL;
 ```
 
 ### 2026-12-25 Starknet events are counted near the head (no schema change)

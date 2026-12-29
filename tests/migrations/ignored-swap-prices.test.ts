@@ -206,6 +206,30 @@ test("prices that lasted always count", async () => {
   expect((await hours(client))[0]).toMatchObject({ low: 29.2, swaps: 9 });
 });
 
+test("the limit is 2% in either direction", async () => {
+  await addBlock(client, T0, [sell(FREE, 1_000n, 100)]);
+  await addBlock(client, T0 + MINUTE, [
+    sell(FREE, 1_000n, 98.1),
+    buy(FREE, 1_000n, 98.1, 100),
+  ]);
+  await addBlock(client, T0 + 2 * MINUTE, [
+    buy(FREE, 1_000n, 101.9),
+    sell(FREE, 1_000n, 101.9, 100),
+  ]);
+  expect(await ignoredCount(client)).toBe(0);
+
+  await addBlock(client, T0 + 3 * MINUTE, [
+    sell(FREE, 1_000n, 97.9),
+    buy(FREE, 1_000n, 97.9, 100),
+  ]);
+  expect(await ignoredCount(client)).toBe(2);
+  await addBlock(client, T0 + 4 * MINUTE, [
+    buy(FREE, 1_000n, 102.1),
+    sell(FREE, 1_000n, 102.1, 100),
+  ]);
+  expect(await ignoredCount(client)).toBe(4);
+});
+
 test("a pool's first block and other pools do not count as a price before", async () => {
   await addBlock(client, T0, [sell(ONE_PERCENT, 1_000n, 100)]);
   await addBlock(client, T0 + MINUTE, [

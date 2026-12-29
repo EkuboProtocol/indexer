@@ -48,13 +48,15 @@ $$
 DECLARE
     v_pair record;
 BEGIN
-    -- A price can only pass if its pool swaps again in the block. Most blocks end here.
+    -- A price can only pass if a swap left its pool more than 2% away from where the
+    -- last one did. Most blocks have no such pool and end here.
     PERFORM 1
     FROM swaps
     WHERE chain_id = p_chain_id
       AND block_number = p_block_number
     GROUP BY pool_key_id
-    HAVING COUNT(*) > 1;
+    HAVING COUNT(*) > 1
+       AND MIN(sqrt_ratio_after) ^ 2 * 100 < MAX(sqrt_ratio_after) ^ 2 * 98;
 
     IF NOT FOUND THEN
         RETURN;
