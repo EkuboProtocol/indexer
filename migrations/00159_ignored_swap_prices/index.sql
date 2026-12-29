@@ -10,8 +10,9 @@
 -- The rule. When a pool has several swaps in a block, the prices that lasted are
 -- the one before the block, the one after it, and those its own extension left
 -- (TWAMM orders trade at real prices, too). A swap's price is ignored when it is
--- more than 2% outside that range after the pool's fee, and the pool itself was
--- outside just before or after the swap (tiny amounts round to odd prices).
+-- more than 2% (98:100, up or down) outside that range after the pool's fee, and
+-- the pool itself was outside just before or after the swap (tiny amounts round to
+-- odd prices).
 -- Always counted: a swap alone in its block, a swap by the pool's own extension,
 -- and the first block of a pool, which has no price before it.
 --
@@ -58,11 +59,16 @@ BEGIN
     END IF;
 
     FOR v_pair IN
-        WITH busy_pools AS (
-            SELECT pool_key_id, MIN(event_id) AS first_event_id
+        -- The block is read once. Joined to swaps again, a generic plan can read the
+        -- whole history of a pool instead.
+        WITH block_swaps AS MATERIALIZED (
+            SELECT pool_key_id, event_id, block_time, locker, delta0, delta1, sqrt_ratio_after
             FROM swaps
             WHERE chain_id = p_chain_id
               AND block_number = p_block_number
+        ), busy_pools AS (
+            SELECT pool_key_id, MIN(event_id) AS first_event_id
+            FROM block_swaps
             GROUP BY pool_key_id
             HAVING COUNT(*) > 1
         ), judged AS (
@@ -91,35 +97,42 @@ BEGIN
                                            AND event_id < b.first_event_id
                                          ORDER BY event_id DESC
                                          LIMIT 1) start
-                     JOIN swaps s ON s.chain_id = p_chain_id
-                                 AND s.block_number = p_block_number
-                                 AND s.pool_key_id = b.pool_key_id
+                     JOIN block_swaps s ON s.pool_key_id = b.pool_key_id
             WINDOW in_block AS (PARTITION BY s.pool_key_id ORDER BY s.event_id
                                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
-        ), ignored AS (
-            INSERT INTO ignored_swap_prices (chain_id, token0, token1, block_time, event_id)
-            SELECT p_chain_id, token0, token1, block_time, event_id
-            FROM judged
-            WHERE NOT by_extension
-              AND delta0 <> 0
-              AND delta1 <> 0
+        ), passing AS (
+            SELECT j.*
+            FROM judged j
+                     JOIN swaps s ON s.chain_id = p_chain_id
+                                 AND s.event_id = j.event_id
+            WHERE NOT j.by_extension
+              AND j.delta0 <> 0
+              AND j.delta1 <> 0
               -- A price is (sqrt_ratio / 2^128)^2. Everything is multiplied out, so the
               -- comparisons are between integers and exact.
               AND (LEAST(ratio_before, ratio_after) ^ 2 * 100 < low ^ 2 * 98
                 OR GREATEST(ratio_before, ratio_after) ^ 2 * 98 > high ^ 2 * 100)
-              AND (ABS(delta1) * 2::NUMERIC ^ 256 * whole * 100 < ABS(delta0) * low ^ 2 * after_fee * 98
-                OR ABS(delta1) * 2::NUMERIC ^ 256 * after_fee * 98 > ABS(delta0) * high ^ 2 * whole * 100)
+              AND (ABS(j.delta1) * 2::NUMERIC ^ 256 * whole * 100 < ABS(j.delta0) * low ^ 2 * after_fee * 98
+                OR ABS(j.delta1) * 2::NUMERIC ^ 256 * after_fee * 98 > ABS(j.delta0) * high ^ 2 * whole * 100)
+            -- Removing a swap also takes its price out of the hour, unless it finds the
+            -- mark. The lock keeps the two apart, so no price is taken out twice. It
+            -- fails instead of waiting, which could end in a deadlock.
+            FOR KEY SHARE OF s NOWAIT
+        ), ignored AS (
+            INSERT INTO ignored_swap_prices (chain_id, token0, token1, block_time, event_id)
+            SELECT p_chain_id, token0, token1, block_time, event_id
+            FROM passing
             ON CONFLICT DO NOTHING
             RETURNING event_id
         )
-        SELECT j.token0,
-               j.token1,
-               date_trunc('hour', j.block_time) AS hour,
-               SUM(ABS(j.delta0 * j.delta1))    AS k_volume,
-               SUM(j.delta1 * j.delta1)         AS total
+        SELECT p.token0,
+               p.token1,
+               date_trunc('hour', p.block_time) AS hour,
+               SUM(ABS(p.delta0 * p.delta1))    AS k_volume,
+               SUM(p.delta1 * p.delta1)         AS total
         FROM ignored
-                 JOIN judged j USING (event_id)
-        GROUP BY j.token0, j.token1, date_trunc('hour', j.block_time)
+                 JOIN passing p USING (event_id)
+        GROUP BY p.token0, p.token1, date_trunc('hour', p.block_time)
     LOOP
         UPDATE hourly_price_data
         SET k_volume = k_volume - v_pair.k_volume,
@@ -145,8 +158,8 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- The worker writes a block and its events in one transaction, so at commit the
--- block is complete.
+-- The worker writes every block with its events in a transaction of its own, so at
+-- commit the block is complete and all earlier ones have been checked.
 CREATE FUNCTION ignore_passing_prices_of_block()
     RETURNS TRIGGER
 AS
@@ -438,8 +451,9 @@ ALTER FUNCTION maintain_hourly_pool_price_history() SET plan_cache_mode = 'force
 
 -- Repairs existing hours, newest first. The last day of each chain is repaired here,
 -- while the workers wait: they still write to those hours, and current prices come
--- from them. pg_cron does the rest, for at most 10 seconds of every minute, and
--- unschedules itself. Dust limits already stored in later hours stay as they are.
+-- from them. pg_cron does the rest, for 10 seconds of every minute, and unschedules
+-- itself. A step that meets a removal of the same blocks fails, and the next minute
+-- tries again. Dust limits already stored in later hours stay as they are.
 CREATE TABLE passing_price_repair
 (
     chain_id   int8        NOT NULL PRIMARY KEY,
@@ -486,6 +500,7 @@ BEGIN
         LOOP
             PERFORM ignore_passing_prices(v_repair.chain_id, v_block);
             v_repair.from_block := v_block;
+            EXIT WHEN clock_timestamp() - v_started >= p_budget;
         END LOOP;
 
         UPDATE passing_price_repair

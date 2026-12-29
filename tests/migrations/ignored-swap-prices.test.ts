@@ -469,3 +469,34 @@ test("repairs existing hours: the last day at once, the rest in steps", async ()
   expect(await rowsOf(db, "hourly_pool_price_history")).toEqual(charts);
   await db.close();
 });
+
+test("a repair step stops at the first block after its time is up", async () => {
+  const db = await createClient({ files: BEFORE });
+  await seed(db);
+  nextBlock = 1;
+  for (const hour of [0, 1, 2, 48])
+    await addBlock(db, T0 + hour * HOUR, [buy(FREE, 1_000n, 1)]);
+  await runMigrations(db, { files: [MIGRATION] });
+
+  // Checking one block now takes longer than a step may.
+  await db.exec(`
+    CREATE OR REPLACE FUNCTION ignore_passing_prices(p_chain_id int8, p_block_number int8) RETURNS void AS $$
+    DECLARE v_until timestamptz := clock_timestamp() + INTERVAL '600 milliseconds';
+    BEGIN
+      WHILE clock_timestamp() < v_until LOOP END LOOP;
+    END;
+    $$ LANGUAGE plpgsql`);
+
+  const repairedFrom: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    await db.query(
+      `SELECT repair_passing_prices_step(1000, '500 milliseconds')`,
+    );
+    const { rows } = await db.query<{ state: string }>(
+      `SELECT from_block || CASE WHEN done THEN ' done' ELSE '' END AS state FROM passing_price_repair`,
+    );
+    repairedFrom.push(rows[0].state);
+  }
+  expect(repairedFrom).toEqual(["3", "2", "1", "1 done"]);
+  await db.close();
+});

@@ -370,20 +370,29 @@ it. The migration describes the rule.
 day of every chain, for about a second on a restored production dump.
 
 **Repair, automatic:** the pg_cron job `repair_passing_prices` repairs older hours, newest
-first, for at most 10 seconds of every minute, and unschedules itself when all chains are
-done. On a restored production dump that is 6 to 10 minutes of work, so about an hour. It
-takes 95,870 of 54.7 million swaps out of 29,000 of 1.4 million pair-hours, and leaves 481
+first, for 10 seconds of every minute, and unschedules itself when all chains are done. On
+a restored dump with production's CPU and memory that takes between one and two hours. It
+takes 95,902 of 54.8 million swaps out of 29,288 of 1.4 million pair-hours, and leaves 482
 without a price. Progress:
 
 ```sql
 SELECT chain_id, from_block, done, updated_at FROM passing_price_repair ORDER BY chain_id;
 ```
 
-Without pg_cron, run `SELECT repair_passing_prices_step();` until it returns true.
+Without pg_cron, run `SELECT repair_passing_prices_step();` until it returns true. A step
+that meets a removal of the same blocks, such as `reset_indexer_cursor`, fails with "could
+not obtain lock on row", and the next minute tries again. The other way round, the removal
+waits up to 10 seconds.
 
-**Rollback:** unschedule the job and drop the trigger `ignore_passing_prices` on `blocks`.
-Restore `refresh_hourly_price_ohlc` and `upsert_hourly_swap_metrics` from 00143. Put the
-prices back, then drop the new functions and tables:
+**Rollback:** first go back to an API version that does not read `ignored_swap_prices`.
+Then undo the rest in a new migration, since 00159 stays recorded as applied:
+
+1. `LOCK TABLE blocks IN SHARE ROW EXCLUSIVE MODE;` as 00159 does, so the workers wait.
+2. Unschedule the job and drop the trigger `ignore_passing_prices` on `blocks`.
+3. Restore `refresh_hourly_price_ohlc` and `upsert_hourly_swap_metrics` from 00143 and
+   `maintain_overview_token_rollups` from 00145, and reset `plan_cache_mode` of
+   `maintain_hourly_pool_price_history`.
+4. Put the prices back, then drop the new functions and tables:
 
 ```sql
 SELECT count(apply_swap_to_hourly_price_data(i.chain_id, i.token0, i.token1, date_trunc('hour', i.block_time),
