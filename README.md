@@ -388,13 +388,14 @@ waits up to 10 seconds.
 Then undo the rest in a new migration, since 00159 stays recorded as applied:
 
 1. `LOCK TABLE passing_price_repair;` waits for a running repair step. Then lock `blocks`
-   and `swaps` as 00159 does, so that the workers wait.
+   and `swaps` as 00159 does, so that the workers wait, but `blocks` in `ACCESS EXCLUSIVE`
+   mode. Dropping its trigger needs that, and asking for it later could deadlock.
 2. Unschedule the job and drop the trigger `ignore_passing_prices` on `blocks`.
 3. Restore `refresh_hourly_price_ohlc` and `upsert_hourly_swap_metrics` from 00143 and
    `maintain_overview_token_rollups` from 00145, and reset `plan_cache_mode` of
    `maintain_hourly_pool_price_history`.
 4. Put the prices back in the order of the swaps, calculate the dust limits and candles of
-   the hours since 00159 again, then drop the new functions and tables:
+   all hours written since 00159 again, then drop the new functions and tables:
 
 ```sql
 DO $$
@@ -409,11 +410,13 @@ BEGIN
     END LOOP;
 END $$;
 
--- Their dust limits came from corrected prices. The extra day covers reorgs; go back
--- further if older blocks were indexed again in the meantime.
+-- Hours written since 00159 got their dust limits from corrected prices. This covers
+-- chains and reorgs up to a day behind. If older hours were written since then, by a chain
+-- further behind, a backfill or a reset cursor, start at the earliest of them instead.
 UPDATE hourly_price_data
 SET dust_threshold0 = NULL, dust_threshold1 = NULL
-WHERE hour >= (SELECT created_at - INTERVAL '1 day' FROM migrations WHERE migration_id = 159);
+WHERE hour >= (SELECT date_trunc('hour', created_at - INTERVAL '24 hours')
+               FROM migrations WHERE migration_id = 159);
 
 SELECT refresh_hourly_price_ohlc(chain_id, token0, token1, hour)
 FROM hourly_price_data
