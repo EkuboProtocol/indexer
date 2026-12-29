@@ -387,18 +387,26 @@ waits up to 10 seconds.
 **Rollback:** first go back to an API version that does not read `ignored_swap_prices`.
 Then undo the rest in a new migration, since 00159 stays recorded as applied:
 
-1. `LOCK TABLE blocks IN SHARE ROW EXCLUSIVE MODE;` as 00159 does, so the workers wait.
+1. `LOCK TABLE passing_price_repair;` waits for a running repair step. Then lock `blocks`
+   and `swaps` as 00159 does, so that the workers wait.
 2. Unschedule the job and drop the trigger `ignore_passing_prices` on `blocks`.
 3. Restore `refresh_hourly_price_ohlc` and `upsert_hourly_swap_metrics` from 00143 and
    `maintain_overview_token_rollups` from 00145, and reset `plan_cache_mode` of
    `maintain_hourly_pool_price_history`.
-4. Put the prices back, then drop the new functions and tables:
+4. Put the prices back in the order of the swaps, then drop the new functions and tables:
 
 ```sql
-SELECT count(apply_swap_to_hourly_price_data(i.chain_id, i.token0, i.token1, date_trunc('hour', i.block_time),
-                                             i.event_id, s.delta0, s.delta1, 1)::text)
-FROM ignored_swap_prices i
-         JOIN swaps s USING (chain_id, event_id);
+DO $$
+DECLARE r record;
+BEGIN
+    FOR r IN SELECT i.*, s.delta0, s.delta1
+             FROM ignored_swap_prices i JOIN swaps s USING (chain_id, event_id)
+             ORDER BY chain_id, event_id
+    LOOP
+        PERFORM apply_swap_to_hourly_price_data(r.chain_id, r.token0, r.token1, date_trunc('hour', r.block_time),
+                                                r.event_id, r.delta0, r.delta1, 1);
+    END LOOP;
+END $$;
 ```
 
 ### 2026-12-25 Starknet events are counted near the head (no schema change)

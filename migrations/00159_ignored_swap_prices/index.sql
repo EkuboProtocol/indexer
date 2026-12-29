@@ -21,9 +21,11 @@
 -- swaps that were left out, so that readers of raw swaps can do the same.
 --
 -- Locks: creating the trigger conflicts with the workers' inserts, so park them on
--- blocks first (the 00120/00123 pattern).
+-- blocks first (the 00120/00123 pattern). reset_indexer_cursor removes swaps before
+-- blocks, so it has to wait at swaps.
 SET LOCAL lock_timeout = '15min';
 LOCK TABLE blocks IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE swaps IN SHARE ROW EXCLUSIVE MODE;
 
 -- Keyed like hourly_price_data, so a reader finds a pair's list in one place.
 CREATE TABLE ignored_swap_prices
