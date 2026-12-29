@@ -352,6 +352,46 @@ Use this file as a base to recreate the stack in a new DigitalOcean App Platform
 Older entries name TypeScript files and `scripts/*.ts` that no longer exist. Commit
 `008e662` is the last one on `main` that has them.
 
+### 2026-12-28 Hourly prices leave out prices that did not last (00159)
+
+`hourly_price_data` no longer counts a swap whose price was gone by the end of its block,
+such as a round trip with a flash loan. One of those could outweigh the rest of the hour:
+ETH/USDC on Ethereum averaged 1.19 USDC on 2026-12-28 at 17:00 UTC, and 1,544.23 without
+it. The migration describes the rule.
+
+- **Unchanged:** volume, fees, TVL, `overview_token_rollups`, `pool_states`, and
+  `hourly_pool_price_history`, where a pool's own chart still shows every price it had.
+- **Changed:** in `hourly_price_data`, `volume0`, `volume1` and `swap_count` leave out the
+  same swaps, as they do dust. An hour with no other swaps has no row.
+- **New:** `ignored_swap_prices` lists the swaps that were left out, by token pair and time
+  like `hourly_price_data`. Readers that calculate a price from `swaps` should skip them too.
+
+**Deploy:** no operator action. The migration parks the workers while it repairs the last
+day of every chain, for about a second on a restored production dump.
+
+**Repair, automatic:** the pg_cron job `repair_passing_prices` repairs older hours, newest
+first, for at most 10 seconds of every minute, and unschedules itself when all chains are
+done. On a restored production dump that is 6 to 10 minutes of work, so about an hour. It
+takes 95,870 of 54.7 million swaps out of 29,000 of 1.4 million pair-hours, and leaves 481
+without a price. Progress:
+
+```sql
+SELECT chain_id, from_block, done, updated_at FROM passing_price_repair ORDER BY chain_id;
+```
+
+Without pg_cron, run `SELECT repair_passing_prices_step();` until it returns true.
+
+**Rollback:** unschedule the job and drop the trigger `ignore_passing_prices` on `blocks`.
+Restore `refresh_hourly_price_ohlc` and `upsert_hourly_swap_metrics` from 00143. Put the
+prices back, then drop the new functions and tables:
+
+```sql
+SELECT count(apply_swap_to_hourly_price_data(i.chain_id, i.token0, i.token1, date_trunc('hour', i.block_time),
+                                             i.event_id, s.delta0, s.delta1, 1)::text)
+FROM ignored_swap_prices i
+         JOIN swaps s USING (chain_id, event_id);
+```
+
 ### 2026-12-25 Starknet events are counted near the head (no schema change)
 
 Since the change that reads each range once (2026-12-24), the Starknet worker skipped the
