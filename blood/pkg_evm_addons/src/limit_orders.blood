@@ -504,7 +504,7 @@ pub fn load_limit_orders_sync_entries(
     mut conn: pg.Conn,
     chain_id: i64,
     emitters: [abi.Address20],
-) -> Vec<LimitOrdersSyncEntry> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Vec<LimitOrdersSyncEntry> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let sql = "SELECT synced_block_number FROM limit_order_sync_state WHERE chain_id = $1 AND emitter = $2"
     let out: Vec<LimitOrdersSyncEntry> = Vec.with_capacity(emitters.len())
     for i in 0u64..emitters.len() {
@@ -531,7 +531,7 @@ pub fn write_limit_orders_sync_state(
     chain_id: i64,
     emitters: [abi.Address20],
     block_number: i64,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     if emitters.is_empty() {
         return
     }

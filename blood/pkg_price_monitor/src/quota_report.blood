@@ -225,7 +225,7 @@ pub fn post_json_report_single_hop(
     token: str,
     json_body: str,
     log_prefix: str,
-) -> Option<u16> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+) -> Option<u16> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
     let timeout = http.ClientTimeout {
         connect_ms: QUOTA_REPORT_TIMEOUT_MS,
         headers_ms: QUOTA_REPORT_TIMEOUT_MS,
@@ -276,7 +276,7 @@ pub fn QuotaReporter.send_credits(
     r: QuotaReporter,
     reading: CreditReading,
     gate_open: bool,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
     let at_ms = now_epoch_ms()
     if r.record_credits(reading, gate_open, at_ms) is .Some(body) {
         if r.url is .Some(u) {
@@ -290,7 +290,7 @@ pub fn QuotaReporter.send_credits(
 
 pub fn QuotaReporter.send_exhausted(
     r: QuotaReporter,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
     if r.record_exhausted() is .Some(body) {
         if r.url is .Some(u) {
             if r.token is .Some(t) {
@@ -357,7 +357,7 @@ pub fn CoinGeckoQuotaGate.trip_at(g: CoinGeckoQuotaGate, now_ms: i64) -> bool {
 pub fn CoinGeckoQuotaGate.trip_and_report(
     g: CoinGeckoQuotaGate,
     err: PriceSyncError,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
     let now = now_epoch_ms()
     if g.trip_at(now) {
         let until_iso = pkg_types.format_iso8601_utc_ms(now + g.pause_ms)

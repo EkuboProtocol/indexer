@@ -7,7 +7,7 @@ pub fn dao_insert_nonfungible_token_transfer(
     chain_id: i64,
     transfer: pkg_types.NonfungibleTokenTransfer,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 9] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -32,7 +32,7 @@ pub fn dao_insert_position_updated(
     chain_id: i64,
     ev: pkg_types.PositionUpdatedInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 14] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -62,7 +62,7 @@ pub fn dao_insert_position_updated_with_synthetic_protocol_fees_paid(
     chain_id: i64,
     ev: pkg_types.PositionUpdatedInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 14] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -97,7 +97,7 @@ pub fn dao_insert_position_fees_collected(
     chain_id: i64,
     ev: pkg_types.PositionFeesCollectedInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 13] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -126,7 +126,7 @@ pub fn dao_insert_pool_initialized(
     chain_id: i64,
     ev: pkg_types.PoolInitializedInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let config_type = ev.pool_key.pool_config_type.as_str()
     let params: [pg.Param; 18] = [
         pkg_types.param_i64(chain_id),
@@ -165,7 +165,7 @@ pub fn dao_insert_mev_capture_pool_key(
     chain_id: i64,
     core_address: uint.U256,
     pool_id: uint.U256,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 3] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_numeric_u256(core_address),
@@ -184,7 +184,7 @@ pub fn dao_insert_zero_seed_launch_pool_key(
     chain_id: i64,
     core_address: uint.U256,
     pool_id: uint.U256,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 3] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_numeric_u256(core_address),
@@ -203,7 +203,7 @@ pub fn dao_insert_protocol_fees_withdrawn(
     chain_id: i64,
     ev: pkg_types.ProtocolFeesWithdrawnInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 9] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -228,7 +228,7 @@ pub fn dao_insert_protocol_fees_paid(
     chain_id: i64,
     ev: pkg_types.ProtocolFeesPaidInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 13] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -257,7 +257,7 @@ pub fn dao_insert_position_fees_withheld(
     chain_id: i64,
     ev: pkg_types.PositionFeesWithheldInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     if ev.amount0.is_negative() || ev.amount1.is_negative() {
         fail pkg_types.IndexerError.Validation("position_fees_withheld amounts must be non-negative")
     }
@@ -292,7 +292,7 @@ pub fn dao_insert_position_withdrawal_fees_withheld(
     chain_id: i64,
     ev: pkg_types.PositionWithdrawalFeesWithheldInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     if ev.withdrawal_protocol_fee_divisor.is_zero() {
         return
     }
@@ -326,7 +326,7 @@ pub fn dao_insert_extension_registered(
     chain_id: i64,
     ev: pkg_types.ExtensionRegisteredInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 7] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -349,7 +349,7 @@ pub fn dao_insert_starknet_extension_call_points(
     chain_id: i64,
     ev: pkg_types.StarknetExtensionCallPointsInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 8] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -376,7 +376,7 @@ pub fn dao_insert_fees_accumulated(
     chain_id: i64,
     ev: pkg_types.FeesAccumulatedInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 9] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -401,7 +401,7 @@ pub fn dao_insert_swapped(
     chain_id: i64,
     ev: pkg_types.SwapEventInsert,
     key: pkg_types.EventKey,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 13] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(key.block_number),
@@ -430,7 +430,7 @@ pub fn dao_apply_op(
     mut conn: pg.Conn,
     chain_id: i64,
     op: pkg_types.DaoOp,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     match op {
         .NonfungibleTokenTransfer { key, data } => dao_insert_nonfungible_token_transfer(mut conn, chain_id, data, key)?,
         .PositionUpdated { key, data } => dao_insert_position_updated(mut conn, chain_id, data, key)?,

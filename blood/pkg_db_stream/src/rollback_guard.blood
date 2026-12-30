@@ -143,7 +143,7 @@ pub fn open_cursor(
     mut conn: pg.Conn,
     chain_id: i64,
     starting_block: i64,
-) -> (pkg_types.IndexerCursor, bool) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> (pkg_types.IndexerCursor, bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     pkg_types.pg_begin(mut conn)?
     let opened = try {
         let existing = dao_load_cursor(mut conn, chain_id)?
@@ -174,7 +174,7 @@ pub fn rollback_cursor(
     landing: pkg_types.ChainHead,
     forget_catch_up: bool,
     max_reorg_depth: Option<i64>,
-) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let landed = pkg_types.IndexerCursor { order_key: landing.number, unique_key: .Some(landing.hash) }
     let head: Option<pkg_types.BlockHead> = if cursor.unique_key is .None { .None } else { .Some(landing.to_block_head()) }
     assert_rollback_depth_allowed(cursor, landing.number, max_reorg_depth)?

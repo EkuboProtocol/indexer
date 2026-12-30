@@ -481,7 +481,7 @@ pub const READ_CURSORS_SQL: str = "SELECT chain_id::text, head_block_number::tex
 pub fn read_cursors_read_only(
     pg_connection_string: str,
     env: pkg_types.EnvMap,
-) -> Vec<CursorRow> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { pkg_types.IndexerError } {
+) -> Vec<CursorRow> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { pkg_types.IndexerError } {
     let conn = pkg_types.connect_postgres_for_env(pg_connection_string, env, "indexer-monitor")?
     defer conn.close()
     pkg_types.pg_begin_read_only(mut conn, 15u64)?
@@ -512,7 +512,7 @@ pub fn post_monitor_report(
     report_token: str,
     json_body: str,
     kind: str,
-) -> Option<u16> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+) -> Option<u16> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
     post_json_report_single_hop(report_url, report_token, json_body, "MONITOR_REPORT kind=${kind}")
 }
 
@@ -565,7 +565,7 @@ pub fn run_head_lag_check_once(
     cfg: MonitorConfig,
     env: pkg_types.EnvMap,
     mut state: HeadLagState,
-) -> HeadLagReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+) -> HeadLagReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
     let rows_res: Result<Vec<CursorRow>, pkg_types.IndexerError> = try {
         Result.Ok(read_cursors_read_only(cfg.pg_connection_string, env)?)
     } catch { e => Result.Err(e) }
@@ -600,7 +600,7 @@ pub fn run_head_lag_check_once(
 /// Deterministic single-shot monitor pass (head-lag check).
 pub fn run_monitor_once(
     env: pkg_types.EnvMap,
-) -> HeadLagReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) -> HeadLagReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { pkg_types.IndexerError } {
     let cfg = load_monitor_config(env)?
     let st = HeadLagState.empty()
     run_head_lag_check_once(cfg, env, mut st)
@@ -610,7 +610,7 @@ pub fn run_monitor_once(
 pub fn run_monitor_daemon(
     env: pkg_types.EnvMap,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { pkg_types.IndexerError } {
     let cfg = load_monitor_config(env)?
     let state = HeadLagState.empty()
     while !cancel.is_cancelled() {

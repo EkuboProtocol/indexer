@@ -1043,7 +1043,7 @@ priv fn make_http_json_response(status_line: str, body: str) -> str {
 }
 
 test "a rate-limited contract read is retried" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.Tasks = std.tasks.PoolTasks } {
         let lo = std.sys.Ipv4Addr.from_bits(0x7f000001u32)
         let listener = std.sys.Net.listen(
             std.sys.SocketAddr.v4(lo, 0u16),

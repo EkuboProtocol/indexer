@@ -114,7 +114,7 @@ pub fn connect_postgres_with_pem(
     conn_str: str,
     ca_cert_pem: Option<str>,
     app_name: str,
-) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { IndexerError } {
+) -> pg.Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { IndexerError } {
     if trim_ws(conn_str).is_empty() {
         fail IndexerError.Config("PG_CONNECTION_STRING must be set")
     }
@@ -152,7 +152,7 @@ pub fn connect_postgres_for_env(
     conn_str: str,
     env: EnvMap,
     app_name: str,
-) -> pg.Conn needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { IndexerError } {
+) -> pg.Conn needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { IndexerError } {
     let pem = load_postgres_tls_pem(env)?
     connect_postgres_with_pem(conn_str, pem, app_name)?
 }
@@ -161,13 +161,13 @@ pub fn connect_postgres_for_env(
 // Explicit non-closure transaction & savepoint helpers
 // ---------------------------------------------------------------------------
 
-pub fn pg_begin(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
+pub fn pg_begin(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { IndexerError } {
     try { let _ = c.simple_query("BEGIN")? } catch {
         e => fail IndexerError.Db("BEGIN failed: ${e}"),
     }
 }
 
-pub fn pg_begin_read_only(mut c: pg.Conn, statement_timeout_sec: u64) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
+pub fn pg_begin_read_only(mut c: pg.Conn, statement_timeout_sec: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { IndexerError } {
     let sql = if statement_timeout_sec > 0u64 {
         "BEGIN READ ONLY; SET LOCAL statement_timeout = '${statement_timeout_sec}s'"
     } else {
@@ -178,7 +178,7 @@ pub fn pg_begin_read_only(mut c: pg.Conn, statement_timeout_sec: u64) needs { st
     }
 }
 
-pub fn pg_commit(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { IndexerError } {
+pub fn pg_commit(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { IndexerError } {
     let results = try { c.simple_query("COMMIT")? } catch {
         e => {
             pg_rollback_quiet(mut c)
@@ -191,7 +191,7 @@ pub fn pg_commit(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { Ind
     }
 }
 
-pub fn pg_rollback_quiet(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+pub fn pg_rollback_quiet(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if c.is_closed() || (c.tx_status() is .Idle) {
         return
     }

@@ -105,7 +105,7 @@ pub fn run_chain_worker(
     base_dir: str,
     network_type: pkg_types.NetworkType,
     cancel: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { pkg_types.IndexerError } {
     let cfg = load_worker_config(host_env, base_dir, network_type)?
     let wtag = worker_log_tag(cfg.env, cfg.chain_id)
     let conn = pkg_types.connect_postgres_for_env(cfg.pg_url, cfg.env, "indexer-${cfg.chain_id}")?
@@ -148,7 +148,7 @@ priv fn run_ui_multiplier_refresher(
     cfg: WorkerConfig,
     wtag: str,
     stop: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+) needs { http.Client, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     let .Some(ui) = cfg.ui_multiplier else { return }
     let absent_probed = Map.new<str, i64>()
     while !stop.is_cancelled() {
@@ -202,7 +202,7 @@ priv fn index_chain(
     wtag: str,
     watchdog: NoBlocksWatchdog,
     cancel: std.tasks.CancelToken,
-) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { pkg_types.IndexerError } {
     let (cursor, fresh) = pkg_db_stream.open_cursor(mut conn, cfg.chain_id, cfg.starting_block)?
     log_worker_info(
         wtag,
@@ -243,7 +243,7 @@ priv fn check_history_started_early_enough(
     cfg: WorkerConfig,
     cursor_block: i64,
     wtag: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pkg_types.IndexerError } {
     match cfg.contracts {
         .Evm(bundle) => {
             let .Some(pin) = bundle.zsl_pin else { return }
@@ -278,7 +278,7 @@ priv fn ChainWorker.step(
     mut w: ChainWorker,
     mut conn: pg.Conn,
     watchdog: NoBlocksWatchdog,
-) -> i64 needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) -> i64 needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { pkg_types.IndexerError } {
     let opts = w.cfg.stream
     if w.state.cursor.unique_key is .None {
         w.recover(mut conn)?
@@ -372,7 +372,7 @@ priv fn ChainWorker.wait_after_failure(
     mut w: ChainWorker,
     mut conn: pg.Conn,
     move e: pkg_types.IndexerError,
-) -> i64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) -> i64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pkg_types.IndexerError } {
     if conn.is_closed() {
         fail e
     }
@@ -402,7 +402,7 @@ priv fn ChainWorker.wait_after_failure(
 priv fn ChainWorker.load_discovered(
     mut w: ChainWorker,
     mut conn: pg.Conn,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     if w.cfg.contracts is .Evm(bundle) {
         w.discovered = load_discovered(mut conn, w.cfg.chain_id, bundle)?
     }
@@ -413,7 +413,7 @@ priv fn ChainWorker.load_discovered(
 priv fn ChainWorker.recover(
     mut w: ChainWorker,
     mut conn: pg.Conn,
-) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pkg_types.IndexerError } {
     let cursor = w.state.cursor
     if cursor.unique_key is .Some(hash) {
         // One answer of a replica on another fork must not delete anything.
@@ -455,7 +455,7 @@ priv fn ChainWorker.recover(
 priv fn ChainWorker.refresh_finality(
     mut w: ChainWorker,
     mut conn: pg.Conn,
-) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pkg_types.IndexerError } {
     if !pkg_db_stream.finality_refresh_due(mut w.state, w.cfg.stream, pkg_price_monitor.now_epoch_ms()) {
         return
     }
@@ -572,7 +572,7 @@ priv fn ChainWorker.write_block(
     watchdog: NoBlocksWatchdog,
     header: pkg_types.ChainHead,
     block: Option<ChainBlock>,
-) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } fails { pkg_types.IndexerError } {
     let started_ms = pkg_price_monitor.now_epoch_ms()
     let chain_id = w.cfg.chain_id
     let previous = w.state.cursor
@@ -641,7 +641,7 @@ priv fn ChainWorker.catch_up_limit_orders(
     mut w: ChainWorker,
     mut conn: pg.Conn,
     watchdog: NoBlocksWatchdog,
-) -> bool needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) -> bool needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { pkg_types.IndexerError } {
     let .Evm(bundle) = w.cfg.contracts else { return false }
     let chain_id = w.cfg.chain_id
     let cursor = w.state.cursor

@@ -107,7 +107,7 @@ pub fn persist_price_updates(
     source: str,
     updates: [PriceUpdate],
     default_validity_ms: i64,
-) -> i64 needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PriceSyncError } {
     if updates.is_empty() {
         return 0i64
     }
@@ -145,7 +145,7 @@ pub fn persist_price_updates(
 /// Calls `SELECT refresh_expired_erc20_token_latest_prices()` (`expirationLoop`).
 pub fn refresh_expired_prices(
     mut conn: pg.Conn,
-) needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PriceSyncError } {
     try {
         let _ = conn.simple_query("SELECT refresh_expired_erc20_token_latest_prices()")?
     } catch {
@@ -158,7 +158,7 @@ pub fn last_stored_price_at(
     mut conn: pg.Conn,
     source: str,
     chain_ids: [i64],
-) -> Option<i64> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+) -> Option<i64> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PriceSyncError } {
     let sql = "SELECT max(\"timestamp\")::text AS last FROM erc20_tokens_latest_price_by_source WHERE source = $1 AND chain_id = ANY($2::int8[])"
     let params: [pg.Param; 2] = [
         pkg_types.param_text(source),
@@ -202,7 +202,7 @@ pub fn fetch_json_text(
     extra_headers: [HttpHeaderKV],
     referrer: Option<str>,
     timeout_ms: u64,
-) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { PriceSyncError } {
     let timeout = http.ClientTimeout {
         connect_ms: timeout_ms,
         headers_ms: timeout_ms,
@@ -260,7 +260,7 @@ pub fn post_json_text(
     url: str,
     json_body: str,
     timeout_ms: u64,
-) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { PriceSyncError } {
     let timeout = http.ClientTimeout {
         connect_ms: timeout_ms,
         headers_ms: timeout_ms,

@@ -374,14 +374,14 @@ priv const MAX_IDLE_CHECK_RX_BYTES: u64 = 65_536
 /// malformed or oversized headers, any leading byte other than `'N'`, `'S'`, or `'A'` (including
 /// incomplete `ErrorResponse` or stray `ReadyForQuery` frames), or exhausting the frame, read,
 /// or byte budget before observing `WouldBlock`.
-pub fn Conn.check_idle(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+pub fn Conn.check_idle(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if c.closed || !(c.tx_status is .Idle) { return false }
     let ok = c.drain_idle_async()
     if !ok { c.closed = true }
     ok
 }
 
-priv fn Conn.drain_idle_async(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+priv fn Conn.drain_idle_async(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let rx_limit = if c.max_pipeline_rx_bytes == 0 || c.max_pipeline_rx_bytes > MAX_IDLE_CHECK_RX_BYTES {
         MAX_IDLE_CHECK_RX_BYTES
     } else {
@@ -430,7 +430,7 @@ priv fn Conn.drain_idle_async(mut c: Conn) -> bool needs { std.sys.Net, std.sys.
 /// Dials a PostgreSQL server using `config`, performs `SSLRequest` / TLS 1.3 upgrade according
 /// to `config.sslmode` (loading system trust roots on demand via `std.sys.TlsRoots`), and
 /// completes the startup and authentication handshake.
-pub fn connect(config: Config) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+pub fn connect(config: Config) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     validate_config(config)?
     let _ = validate_tls_host(config)?
     let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
@@ -439,7 +439,7 @@ pub fn connect(config: Config) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys
 }
 
 /// Dials a PostgreSQL server using `config` and an explicit `tls.TrustStore` (no `std.sys.TlsRoots`).
-pub fn connect_with_roots(config: Config, move roots: tls.TrustStore) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn connect_with_roots(config: Config, move roots: tls.TrustStore) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     validate_config(config)?
     let _ = validate_tls_host(config)?
     let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
@@ -447,7 +447,7 @@ pub fn connect_with_roots(config: Config, move roots: tls.TrustStore) -> Conn ne
     connect_with_stream_roots_deadline(config, move stream, move roots, deadline_ns)?
 }
 
-priv fn conn_finish_tls_upgrade(config: Config, move tcp: TcpTransport, move server_name: tls.ServerName, move roots: tls.TrustStore, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn conn_finish_tls_upgrade(config: Config, move tcp: TcpTransport, move server_name: tls.ServerName, move roots: tls.TrustStore, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     if roots.len() == 0u64 {
         tcp.close()
         fail Error.Tls("TLS trust store is empty")
@@ -456,7 +456,7 @@ priv fn conn_finish_tls_upgrade(config: Config, move tcp: TcpTransport, move ser
     finish_connect(config, .Tls(move tls_t), true, deadline_ns)?
 }
 
-priv fn connect_with_stream_deadline(config: Config, move stream: TcpTransport, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn connect_with_stream_deadline(config: Config, move stream: TcpTransport, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     match ssl_negotiate(config, move stream, deadline_ns)? {
         .Plain(tcp) => finish_connect(config, .Plain(move tcp), false, deadline_ns)?,
         .Upgrade { stream: tcp, server_name } => {
@@ -473,7 +473,7 @@ priv fn connect_with_stream_deadline(config: Config, move stream: TcpTransport, 
     }
 }
 
-priv fn connect_with_stream_roots_deadline(config: Config, move stream: TcpTransport, move roots: tls.TrustStore, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn connect_with_stream_roots_deadline(config: Config, move stream: TcpTransport, move roots: tls.TrustStore, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     match ssl_negotiate(config, move stream, deadline_ns)? {
         .Plain(tcp) => finish_connect(config, .Plain(move tcp), false, deadline_ns)?,
         .Upgrade { stream: tcp, server_name } => {
@@ -483,7 +483,7 @@ priv fn connect_with_stream_roots_deadline(config: Config, move stream: TcpTrans
 }
 
 /// Sends `Terminate` (`'X'`) when the connection is still healthy and closes the transport.
-pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Conn { transport, closed, .. } = move c
     if !closed {
         let term: [u8; 5] = ['X', 0u8, 0u8, 0u8, 4u8]
@@ -494,7 +494,7 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
 
 /// Executes one or more SQL statements via the simple query protocol (`'Q'`).
 /// Always drains messages until `ReadyForQuery` so framing remains synchronized after errors.
-pub fn Conn.simple_query(mut c: Conn, sql: str) -> Vec<QueryResult> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn Conn.simple_query(mut c: Conn, sql: str) -> Vec<QueryResult> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     conn_send_simple_query(mut c, sql)?
     let results: Vec<QueryResult> = []
     let cur_fields: Vec<FieldDesc> = []
@@ -552,7 +552,7 @@ pub fn Conn.simple_query(mut c: Conn, sql: str) -> Vec<QueryResult> needs { std.
 ///
 /// `stmt_id` is treated strictly as a lookup hash when `prepare` is `PrepareMode.Auto` and
 /// `stmt_id != 0`: hits require identical `sql` and parameter OIDs, and collisions execute unnamed.
-pub fn Conn.exec(mut c: Conn, sql: str, params: [Param], stmt_id: u64, prepare: PrepareMode) -> i64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn Conn.exec(mut c: Conn, sql: str, params: [Param], stmt_id: u64, prepare: PrepareMode) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let res: QueryResult = run_extended(mut c, sql, params, stmt_id, prepare, false)?
     res.rows_affected
 }
@@ -561,7 +561,7 @@ pub fn Conn.exec(mut c: Conn, sql: str, params: [Param], stmt_id: u64, prepare: 
 ///
 /// `stmt_id` is treated strictly as a lookup hash when `prepare` is `PrepareMode.Auto` and
 /// `stmt_id != 0`: hits require identical `sql` and parameter OIDs, and collisions execute unnamed.
-pub fn Conn.query(mut c: Conn, sql: str, params: [Param], stmt_id: u64, prepare: PrepareMode) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn Conn.query(mut c: Conn, sql: str, params: [Param], stmt_id: u64, prepare: PrepareMode) -> QueryResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     run_extended(mut c, sql, params, stmt_id, prepare, true)?
 }
 

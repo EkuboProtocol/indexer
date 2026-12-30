@@ -1,7 +1,7 @@
 /// Startup/SCRAM/SSL handshake and extended-query prepared-statement lookup and execution.
 namespace pg
 
-priv fn run_startup(mut c: Conn, cfg: Config, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn run_startup(mut c: Conn, cfg: Config, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     c.tx.clear()
     encode_startup(
         StartupParams {
@@ -184,7 +184,7 @@ priv fn ssl_negotiate(
     fail Error.Protocol("unexpected SSLRequest response byte")
 }
 
-priv fn finish_connect(config: Config, move transport: Transport, is_tls: bool, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn finish_connect(config: Config, move transport: Transport, is_tls: bool, deadline_ns: u64) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let key_res: Result<std.crypto.SipKey, std.os.Errno> = try {
         .Ok(std.crypto.SipKey.random()?)
     } catch {
@@ -514,7 +514,7 @@ priv fn run_extended(
     stmt_id: u64,
     prepare: PrepareMode,
     want_rows: bool,
-) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+) -> QueryResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     if c.closed { fail .Closed }
     let param_oids: Vec<u32> = collect_param_oids(params)
     let can_cache: bool = cache_can_use(c, stmt_id, prepare)
