@@ -10,6 +10,8 @@ concurrency:
 permissions:
   contents: read
 
+# Each step rewrites the runner's event.json. Run actions that read it
+# sequentially. Only independent shell commands run in parallel.
 jobs:
   blood:
     name: Blood typecheck, tests and end-to-end run
@@ -20,12 +22,26 @@ jobs:
       # Reuse compiler output, never a test result.
       BLOOD_NO_VERDICT_CACHE: "1"
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/blood.tar.gz
+          key: blood-archive-${{ env.BLOOD_SHA256 }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      # Blood validates package contents and object receipts. Leave
+      # the workspace database and all test verdicts on this runner.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/blood/v1/pkgs
+            ~/.cache/blood/objs
+            ~/.cache/blood/toolchain
+          key: blood-objects-v1-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('blood/**/*.blood', 'blood/package.lock') }}
+          restore-keys: |
+            blood-objects-v1-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
       - parallel:
-          - uses: actions/checkout@v4
-          - uses: actions/cache@v6
-            with:
-              path: ${{ runner.temp }}/blood.tar.gz
-              key: blood-archive-${{ env.BLOOD_SHA256 }}
           - name: Locate Clang and LLD
             run: |
               if command -v clang && command -v ld.lld; then exit 0; fi
@@ -37,10 +53,6 @@ jobs:
               done
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends clang lld
-          - uses: oven-sh/setup-bun@v2
-            with:
-              bun-version: 1.5.0
-      - parallel:
           - name: Verify and install Blood ${{ env.BLOOD_VERSION }}
             working-directory: ${{ runner.temp }}
             run: |
@@ -52,17 +64,6 @@ jobs:
               tar xzf blood.tar.gz -C blood
               ./blood/blood version
               echo "$PWD/blood" >> "$GITHUB_PATH"
-          # Blood validates package contents and object receipts. Leave
-          # the workspace database and all test verdicts on this runner.
-          - uses: actions/cache@v6
-            with:
-              path: |
-                ~/.cache/blood/v1/pkgs
-                ~/.cache/blood/objs
-                ~/.cache/blood/toolchain
-              key: blood-objects-v1-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('blood/**/*.blood', 'blood/package.lock') }}
-              restore-keys: |
-                blood-objects-v1-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
           - run: bun ci
       - parallel:
           - name: Pull the disposable test database image
@@ -82,11 +83,10 @@ jobs:
     name: Format, lint and types
     runs-on: ubuntu-latest
     steps:
-      - parallel:
-          - uses: actions/checkout@v4
-          - uses: oven-sh/setup-bun@v2
-            with:
-              bun-version: 1.5.0
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
       - parallel:
           - run: bun ci
           # Lint reads the monitor Worker's tsconfig, which needs its own types.
@@ -118,11 +118,10 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - parallel:
-          - uses: actions/checkout@v4
-          - uses: oven-sh/setup-bun@v2
-            with:
-              bun-version: 1.5.0
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
       - run: bun ci
       # Each shard runs every fourth test file. Runs the "test" script so CI
       # and local runs share one timeout. A "./" prefix makes Bun treat each
