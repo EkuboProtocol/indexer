@@ -110,7 +110,31 @@ export function createMigrationDatabase(dataDir = "memory://temp") {
   return new PGlite(dataDir, { extensions: { pg_trgm } });
 }
 
+// Build one clean template per test process. Only the migrations are shared.
+// Each test gets its own database, including its own catalog and sequences.
+let migrated: Promise<Blob> | undefined;
+
+async function migrationTemplate() {
+  const client = createMigrationDatabase();
+  try {
+    await runMigrations(client);
+    return await client.dumpDataDir("none");
+  } finally {
+    await client.close();
+  }
+}
+
 export async function createClient(options: { files?: string[] } = {}) {
+  if (!options.files) {
+    migrated ??= migrationTemplate();
+    return PGlite.create({
+      extensions: { pg_trgm },
+      loadDataDir: await migrated,
+    });
+  }
+
+  // Tests that start at an earlier schema still run the requested migrations
+  // on an empty database.
   const client = createMigrationDatabase();
   try {
     await runMigrations(client, options);

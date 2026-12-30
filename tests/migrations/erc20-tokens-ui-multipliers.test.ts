@@ -1,3 +1,4 @@
+import { rejects } from "node:assert/strict";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
 import { createClient } from "../helpers/db.js";
@@ -96,11 +97,11 @@ describe("00141 erc20_tokens_ui_multipliers", () => {
       { token_address: "2", ui_multiplier: E18 },
     ]);
 
-    expect(
+    await rejects(
       client.query(
         `INSERT INTO erc20_tokens_ui_multipliers (chain_id, token_address, ui_multiplier, checked_at)
          VALUES (4663, 3, 0, NOW())`,
       ),
-    ).rejects.toThrow();
+    );
   });
 });

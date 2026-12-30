@@ -1,3 +1,4 @@
+import { rejects } from "node:assert/strict";
 import { expect, test } from "bun:test";
 import { createClient } from "../helpers/db.js";
 
@@ -95,7 +96,7 @@ async function drift(client: Client) {
 }
 
 test("rewards aggregate forward as rows are inserted, updated and deleted", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const campaign = await seedCampaign(client);
   // computed_rewards is keyed (campaign_reward_period_id, locker, salt), so a
   // group accumulates across periods rather than within one -- which is how a
@@ -140,7 +141,7 @@ test("rewards aggregate forward as rows are inserted, updated and deleted", asyn
 });
 
 test("a zero-sum group survives, because zero rewards are real rows", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const campaign = await seedCampaign(client);
   const period = await seedPeriod(client, campaign);
 
@@ -156,7 +157,7 @@ test("a zero-sum group survives, because zero rewards are real rows", async () =
 });
 
 test("generating a drop clears that period's pending, not the total", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const campaign = await seedCampaign(client);
   const dropped = await seedPeriod(client, campaign);
   const open = await seedPeriod(client, campaign);
@@ -189,7 +190,7 @@ test("generating a drop clears that period's pending, not the total", async () =
 });
 
 test("a period cannot be attached to two drops", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const campaign = await seedCampaign(client);
   const period = await seedPeriod(client, campaign);
   await addReward(client, period, 7, 9, "500");
@@ -201,13 +202,14 @@ test("a period cannot be attached to two drops", async () => {
   // campaign_reward_period_id alone. That is what keeps one drop per period,
   // and it is why summing over the drop join cannot double count. It is an
   // index rather than a constraint, so it does not appear in pg_constraint.
-  expect(generateDrop(client, period)).rejects.toThrow(
+  await rejects(
+    generateDrop(client, period),
     /idx_generated_drop_reward_periods_crp_id/,
   );
 });
 
 test("core_address follows the campaign it is projected from", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const campaign = await seedCampaign(client, 111);
   const period = await seedPeriod(client, campaign);
   await addReward(client, period, 7, 9, "500");
@@ -222,7 +224,7 @@ test("core_address follows the campaign it is projected from", async () => {
 });
 
 test("the matview name still resolves, with the same columns", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const campaign = await seedCampaign(client);
   const period = await seedPeriod(client, campaign);
   await addReward(client, period, 7, 9, "500");
@@ -250,7 +252,7 @@ test("the matview name still resolves, with the same columns", async () => {
 });
 
 test("rebuild reproduces exactly what the triggers maintained", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const campaign = await seedCampaign(client);
   const period = await seedPeriod(client, campaign);
   await addReward(client, period, 7, 9, "500");

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createClient } from "../helpers/db.js";
 
 test("every ON DELETE CASCADE child of blocks can find its rows by index", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   // For each FK into blocks, check there is an index whose first two columns
   // are exactly the FK's columns. Without one, deleting a block sequentially
@@ -41,7 +41,7 @@ test("every ON DELETE CASCADE child of blocks can find its rows by index", async
 });
 
 test("every table that records an event's block is deleted with that block", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   // A row that outlives its block survives a rollback, and can then keep the
   // replacement chain's event out.
@@ -64,7 +64,7 @@ test("every table that records an event's block is deleted with that block", asy
 });
 
 test("blocks still has the 43 cascading children this covers", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   const { rows } = await client.query<{ count: number }>(
     `SELECT COUNT(*)::int AS count

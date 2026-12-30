@@ -99,8 +99,7 @@ async function donation(
   );
 }
 
-async function seed() {
-  const client = await createClient();
+async function seed(client: Client) {
   await ensureIndexerCursor(client, CHAIN_ID);
   const pool = await seedPool(client, 1, true);
   const plain = await seedPool(client, 2, false);
@@ -121,7 +120,7 @@ async function seed() {
   await swap(client, pool, 12, 1, 1, -5_000n, 5_600n, 250, 900n);
   // Block 14 swaps with no donation in between: block 12 accrued nothing.
   await swap(client, pool, 14, 0, 0, 100n, -90n, 250, 1200n);
-  return { client, pool, plain };
+  return pool;
 }
 
 type BlockRow = Record<string, string | number | null>;
@@ -142,7 +141,8 @@ async function blockSeries(client: Client, from: number, to: number) {
 }
 
 test("block series covers MEVCapture pools only, with first touch, tick_last and base fee on input", async () => {
-  const { client, pool } = await seed();
+  await using client = await createClient();
+  const pool = await seed(client);
   const rows = await blockSeries(client, T0, T0 + 2 * DAY);
   expect(rows.map((r) => [r.pool_key_id, r.block_number])).toEqual([
     [pool, 10],
@@ -172,7 +172,8 @@ test("block series covers MEVCapture pools only, with first touch, tick_last and
 });
 
 test("a donation is attributed to the pool's last earlier swapping block; later states are zero or pending", async () => {
-  const { client } = await seed();
+  await using client = await createClient();
+  await seed(client);
   const rows = await blockSeries(client, T0, T0 + 2 * DAY);
   expect(
     rows.map((r) => [
@@ -189,7 +190,8 @@ test("a donation is attributed to the pool's last earlier swapping block; later 
 });
 
 test("a donation arriving after the range still settles an in-range block", async () => {
-  const { client } = await seed();
+  await using client = await createClient();
+  await seed(client);
   await donation(client, 1, 15, 0, 3n, 0n);
   const rows = await blockSeries(client, T0 + DAY, T0 + DAY + 70);
   expect(
@@ -198,7 +200,8 @@ test("a donation arriving after the range still settles an in-range block", asyn
 });
 
 test("daily metrics aggregate the block series per UTC day", async () => {
-  const { client, pool } = await seed();
+  await using client = await createClient();
+  const pool = await seed(client);
   const { rows } = await client.query<Record<string, string | number>>(
     `SELECT day_start::int8::text, pool_key_id, swaps::int AS swaps, first_touch_swaps::int AS first_touch_swaps,
             base_fee0::text, base_fee1::text, surcharge1::text,

@@ -12,7 +12,7 @@ async function reloptions(client: Client, table: string) {
 }
 
 test("hot tables carry an aggressive autovacuum scale factor and fillfactor", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   for (const [table, fillfactor] of [
     ["pool_states", "fillfactor=70"],
@@ -26,7 +26,7 @@ test("hot tables carry an aggressive autovacuum scale factor and fillfactor", as
 });
 
 test("the valid_until index is gone so latest-price updates can go HOT", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   const { rows } = await client.query<{ indexname: string }>(
     `SELECT indexname FROM pg_indexes WHERE tablename = 'erc20_tokens_latest_price'`,

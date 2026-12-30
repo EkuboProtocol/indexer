@@ -12,7 +12,7 @@ async function reloptions(client: Client, table: string) {
 }
 
 test("the price-source table gets HOT headroom for after its repack", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const options = await reloptions(
     client,
     "erc20_tokens_latest_price_by_source",
@@ -22,7 +22,7 @@ test("the price-source table gets HOT headroom for after its repack", async () =
 });
 
 test("large tables re-analyze at 1% churn", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   for (const table of [
     "nonfungible_token_transfers",
     "nonfungible_token_owners",
@@ -94,7 +94,7 @@ async function plan(client: Client) {
 }
 
 test("stale statistics, not a missing index, are what made the positions-history lookup scan a chain", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   // Production's failure mode: statistics gathered before a chain existed,
   // then that chain's rows arrive. Statistics are present (another chain's),
