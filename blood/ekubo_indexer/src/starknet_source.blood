@@ -24,7 +24,7 @@ pub fn write_starknet_block_events(
     rpc_url: str,
     indexing: StarknetIndexing,
     block: pkg_types.StreamStarknetBlock,
-) -> u64 needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> u64 needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let (ops, events) = pkg_starknet.process_block_events(indexing.config, block)?
     if pkg_starknet.block_has_launchy_events(block) {
         let launchy_ops = pkg_starknet.decode_launchy_block(mut conn, chain_id, block, rpc_url)?
@@ -45,7 +45,7 @@ pub fn advance_launchy(
     chain_id: i64,
     previous: pkg_types.IndexerCursor,
     head: pkg_types.BlockHead,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     if head.number < pkg_starknet.LAUNCHY_START {
         return
     }

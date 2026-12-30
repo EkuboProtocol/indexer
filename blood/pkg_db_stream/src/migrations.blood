@@ -143,7 +143,7 @@ pub fn validate_migration_numbering(migrations: [MigrationEntry]) fails { pkg_ty
     }
 }
 
-priv fn ensure_migrations_table(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+priv fn ensure_migrations_table(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let check_res = try { conn.simple_query("SELECT to_regclass('public.migrations')")? } catch {
         e => fail pkg_types.IndexerError.Db("Failed to check migrations table: ${e}"),
     }
@@ -160,7 +160,7 @@ priv fn ensure_migrations_table(mut conn: pg.Conn) needs { std.sys.Net, std.sys.
     }
 }
 
-priv fn get_current_migration_id(mut conn: pg.Conn) -> i32 needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+priv fn get_current_migration_id(mut conn: pg.Conn) -> i32 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let res = try { conn.simple_query("select migration_id as id from migrations order by migration_id desc limit 1")? } catch {
         e => fail pkg_types.IndexerError.Db("Failed to read current migration id: ${e}"),
     }
@@ -201,7 +201,7 @@ priv fn run_migrations_impl(
     mut conn: pg.Conn,
     migrations_dir: str,
     print_progress: bool,
-) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pkg_types.IndexerError } {
     let entries = try { std.sys.Fs.list(migrations_dir)? } catch {
         std.sys.IoError { .. } => fail pkg_types.IndexerError.Io("Failed to list migrations directory: ${migrations_dir}"),
     }
@@ -265,7 +265,7 @@ priv fn run_migrations_impl(
 pub fn run_migrations(
     mut conn: pg.Conn,
     migrations_dir: str,
-) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { pkg_types.IndexerError } {
+) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pkg_types.IndexerError } {
     let saved_timeout = conn.io_timeout_ms()
     conn.set_io_timeout_ms(0u64)
     let res: Result<u64, pkg_types.IndexerError> = try {

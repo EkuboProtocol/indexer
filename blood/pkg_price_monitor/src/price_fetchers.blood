@@ -648,7 +648,7 @@ pub fn ChainlinkCatalogCache.get_or_fetch(
     catalog_url: str,
     refresh_interval_ms: i64,
     now_ms: i64,
-) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { PriceSyncError } {
     if cache.entries.get_view(catalog_url) is .Some(cached) {
         if now_ms - cached.last_attempt_ms < refresh_interval_ms {
             return cached.catalog_json.clone()
@@ -684,7 +684,7 @@ pub fn ChainlinkCatalogCache.get_or_fetch(
     }
 }
 
-priv fn rpc_call_json_result(rpc_url: str, method: str, params_json: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+priv fn rpc_call_json_result(rpc_url: str, method: str, params_json: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { PriceSyncError } {
     let payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params_json}}"
     let body = post_json_text("cl1", "rpc ${method}", rpc_url, payload, PRICE_HTTP_TIMEOUT_MS)?
     let cur = std.json.Cursor.new(body)
@@ -710,7 +710,7 @@ pub fn fetch_chainlink_token_prices_via_rpc(
     chain_id: i64,
     config: ChainlinkChainConfig,
     mut verified_cache: Map<str, bool>,
-) -> (Vec<(abi.Address20, ChainlinkPriceObservation)>, Map<str, bool>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> (Vec<(abi.Address20, ChainlinkPriceObservation)>, Map<str, bool>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { PriceSyncError } {
     if config.feeds.is_empty() {
         return ([], verified_cache.clone())
     }
@@ -810,7 +810,7 @@ pub fn fetch_chainlink_token_prices_via_rpc(
 pub fn fetch_chainlink_tokens(
     mut conn: pg.Conn,
     chain_id: i64,
-) -> Vec<ChainlinkToken> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+) -> Vec<ChainlinkToken> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PriceSyncError } {
     let sql = "SELECT token_address::TEXT, token_symbol FROM erc20_tokens WHERE chain_id = $1 AND visibility_priority >= 0"
     let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
     let res = try { conn.query(sql, params, 0u64, .None)? } catch {
@@ -833,7 +833,7 @@ pub fn fetch_chainlink_reference_prices(
     chain_id: i64,
     token_addresses_dec: [str],
     cutoff_ms: i64,
-) -> Map<str, Vec<f64>> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+) -> Map<str, Vec<f64>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PriceSyncError } {
     let by_tok = Map.new<str, Vec<f64>>()
     if token_addresses_dec.is_empty() { return by_tok }
     let sql = "SELECT token_address::TEXT, value FROM erc20_tokens_latest_price_by_source WHERE chain_id = $1 AND token_address = ANY($2::numeric[]) AND source <> 'cl1' AND valid_until > $3"
@@ -872,7 +872,7 @@ pub fn run_chainlink_job(
     mut catalog_cache: ChainlinkCatalogCache,
     mut round_tracker: ChainlinkRoundTracker,
     mut verified_cache: Map<str, bool>,
-) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { PriceSyncError } {
     let feeds_by_tok = Map.new<str, ChainlinkFeedConfig>()
     let feed_keys: Vec<str> = []
     for i in 0u64..cfg.feeds.len() {
@@ -1035,7 +1035,7 @@ pub fn price_from_quote(
 pub fn fetch_quoter_tokens_with_tvl(
     mut conn: pg.Conn,
     chain_id: i64,
-) -> Vec<QuoterTokenRow> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+) -> Vec<QuoterTokenRow> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PriceSyncError } {
     let sql = "SELECT t.token_address::TEXT, t.token_decimals, t.token_symbol FROM erc20_tokens t WHERE t.chain_id = $1 AND t.visibility_priority >= 0 AND EXISTS (SELECT 1 FROM pool_keys pk JOIN pool_tvl pt USING (pool_key_id) WHERE pk.chain_id = t.chain_id AND (pk.token0 = t.token_address OR pk.token1 = t.token_address) AND (pt.balance0 > 0 OR pt.balance1 > 0))"
     let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
     let res = try { conn.query(sql, params, 0u64, .None)? } catch {
@@ -1078,7 +1078,7 @@ pub fn run_quoter_job_detailed(
     base_url: str,
     spacer: LaunchSpacer,
     log_each_no_route: bool,
-) -> QuoterJobStats needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> QuoterJobStats needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { PriceSyncError } {
     let tokens = fetch_quoter_tokens_with_tvl(mut conn, spec.chain_id)?
     let total_tokens = tokens.len()
     let amount_out = uint.U256.from_u64(spec.quote_amount).wrapping_mul(pow10_u256(spec.decimals))
@@ -1172,7 +1172,7 @@ pub fn run_quoter_job(
     spec: QuoterJobSpec,
     base_url: str,
     spacer: LaunchSpacer,
-) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { PriceSyncError } {
     let stats = run_quoter_job_detailed(mut conn, spec, base_url, spacer, false)?
     stats.inserted
 }
@@ -1242,7 +1242,7 @@ pub fn run_sushiswap_job(
     mut conn: pg.Conn,
     spec: SushiswapJobSpec,
     base_url: str,
-) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { PriceSyncError } {
     let url = if base_url.ends_with("/price/v1") {
         "${base_url}/${spec.chain_id}"
     } else {
@@ -1420,7 +1420,7 @@ pub fn fetch_coingecko_token_addresses(
     min_vis: Option<i16>,
     include_liq: bool,
     hex_digits: u64,
-) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PriceSyncError } {
     let sql = "SELECT t.token_address::TEXT FROM erc20_tokens t WHERE t.chain_id = $1 AND t.token_address > 0 AND ($2::INT2 IS NULL OR t.visibility_priority >= $2::INT2 OR ($3::BOOLEAN AND t.visibility_priority >= 0 AND EXISTS (SELECT 1 FROM pool_keys pk JOIN pool_tvl pt USING (pool_key_id) WHERE pk.chain_id = t.chain_id AND (pk.token0 = t.token_address OR pk.token1 = t.token_address) AND (pt.balance0 > 0 OR pt.balance1 > 0)))) ORDER BY t.token_address"
     let params: [pg.Param; 3] = [
         pkg_types.param_i64(chain_id),
@@ -1444,7 +1444,7 @@ pub fn fetch_coingecko_priced_addresses(
     mut conn: pg.Conn,
     chain_id: i64,
     hex_digits: u64,
-) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { PriceSyncError } {
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PriceSyncError } {
     let sql = "SELECT token_address::TEXT FROM erc20_tokens_latest_price_by_source WHERE chain_id = $1 AND source = 'cg1'"
     let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
     let res = try { conn.query(sql, params, 0u64, .None)? } catch {
@@ -1521,7 +1521,7 @@ pub fn check_coingecko_credits(
     api_key: str,
     quota_gate: CoinGeckoQuotaGate,
     reporter: QuotaReporter,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
     let url = "${base_url}/key"
     let headers: [HttpHeaderKV; 1] = [HttpHeaderKV { name: "x-cg-pro-api-key", value: api_key.clone() }]
     let body_res: Result<str, PriceSyncError> = try {
@@ -1605,7 +1605,7 @@ pub fn run_coingecko_native_job(
     base_url: str,
     api_key: str,
     quota_gate: CoinGeckoQuotaGate,
-) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { PriceSyncError } {
     if mappings.is_empty() || !quota_gate.is_open() { return 0i64 }
     let ids = std.bytes.Bytes.with_capacity(128u64)
     for i in 0u64..mappings.len() {
@@ -1672,7 +1672,7 @@ pub fn run_coingecko_token_job(
     base_url: str,
     api_key: str,
     quota_gate: CoinGeckoQuotaGate,
-) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { PriceSyncError } {
     if !quota_gate.is_open() { return 0i64 }
     let addresses = fetch_coingecko_token_addresses(
         mut conn,
@@ -1774,7 +1774,7 @@ pub fn run_native_mirror_job(
     from_chain_id: i64,
     to_chain_ids: [i64],
     interval_ms: i64,
-) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { PriceSyncError } {
     let sql = "SELECT source::TEXT, value, valid_until::text FROM erc20_tokens_latest_price_by_source WHERE chain_id = $1 AND token_address = 0 AND source IN ('qp1', 'cl1', 'ss1') AND valid_until > NOW() ORDER BY confidence DESC, source LIMIT 1"
     let params: [pg.Param; 1] = [pkg_types.param_i64(from_chain_id)]
     let res = try { conn.query(sql, params, 0u64, .None)? } catch {
@@ -1808,7 +1808,7 @@ pub fn run_bridge_mirror_job(
     mut conn: pg.Conn,
     chain_ids: [i64],
     interval_ms: i64,
-) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { PriceSyncError } {
+) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { PriceSyncError } {
     let sql = "WITH pairs AS (SELECT dest_chain_id AS chain_id, dest_token_address AS token_address, source_chain_id AS from_chain_id, source_token_address AS from_token_address FROM erc20_tokens_bridge_relationships UNION SELECT source_chain_id, source_token_address, dest_chain_id, dest_token_address FROM erc20_tokens_bridge_relationships) SELECT DISTINCT ON (p.chain_id, p.token_address) p.chain_id, p.token_address::TEXT, lp.value, lp.valid_until::text FROM pairs p JOIN erc20_tokens t ON t.chain_id = p.chain_id AND t.token_address = p.token_address JOIN erc20_tokens_latest_price_by_source lp ON lp.chain_id = p.from_chain_id AND lp.token_address = p.from_token_address WHERE p.chain_id = ANY($1::INT8[]) AND p.token_address > 0 AND t.visibility_priority >= 0 AND lp.source <> 'bm1' AND lp.valid_until > NOW() AND lp.value > 0 AND NOT EXISTS (SELECT 1 FROM erc20_tokens_latest_price_by_source own WHERE own.chain_id = p.chain_id AND own.token_address = p.token_address AND own.source <> 'bm1' AND own.valid_until > NOW()) ORDER BY p.chain_id, p.token_address, lp.confidence DESC, p.from_chain_id, lp.source"
     let params: [pg.Param; 1] = [pkg_types.param_i64_array(chain_ids)]
     let res = try { conn.query(sql, params, 0u64, .None)? } catch {
@@ -1946,7 +1946,7 @@ pub fn redact_price_sync_text(text: str, cl_urls: [str], env: pkg_types.EnvMap) 
 /// + optional CoinGecko credits check. Absorbs per-job failures with logged errors.
 pub fn run_price_sync_once(
     env: pkg_types.EnvMap,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { PriceSyncError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } fails { PriceSyncError } {
     let cfg = load_price_sync_config(env)?
     let cl_urls = collect_chainlink_rpc_urls(cfg)
     let metas = create_price_sync_job_metas(cfg)
@@ -2090,7 +2090,7 @@ pub fn wait_cancel_or_ms(cancel: std.tasks.CancelToken, wait_ms: i64) -> bool ne
     cancel.wait_timeout(wait_ms.to_u64() * 1_000_000u64)
 }
 
-priv fn close_opt_pg_conn(move opt: Option<pg.Conn>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_opt_pg_conn(move opt: Option<pg.Conn>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if move opt is .Some(c) {
         pg.Conn.close(move c)
     }
@@ -2101,7 +2101,7 @@ priv fn ensure_price_pg_conn(
     pg_url: str,
     env: pkg_types.EnvMap,
     app_name: str,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
     let taken = std.mem.replace<Option<pg.Conn>>(mut conn_opt, .None)
     if move taken is .Some(existing) {
         if existing.check_idle() {
@@ -2144,7 +2144,7 @@ priv fn run_quoter_worker(
     qp_pg: str,
     qp_env: pkg_types.EnvMap,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     let app_name = "price-sync-quoter-${worker_id}"
     let conn_slot: Option<pg.Conn> = .None
     while !cancel.is_cancelled() {
@@ -2243,7 +2243,7 @@ priv fn run_quoter_worker(
 pub fn run_price_sync_daemon(
     env: pkg_types.EnvMap,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { PriceSyncError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { PriceSyncError } {
     let cfg = load_price_sync_config(env)?
     let cl_urls = collect_chainlink_rpc_urls(cfg)
     let metas = create_price_sync_job_metas(cfg)

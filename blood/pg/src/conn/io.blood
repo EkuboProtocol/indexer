@@ -48,7 +48,7 @@ priv fn conn_compact_rx_all(mut c: Conn) {
     }
 }
 
-priv fn conn_finish_flush(mut c: Conn, move res: Result<(), Error>) needs { std.sys.Net } fails { Error } {
+priv fn conn_finish_flush(mut c: Conn, move res: Result<(), Error>) needs { std.sys.Net, tls.Tls } fails { Error } {
     c.tx.zeroize()
     let .Err(err) = move res else { return }
     c.closed = true
@@ -62,7 +62,7 @@ priv fn conn_finish_flush(mut c: Conn, move res: Result<(), Error>) needs { std.
     fail err
 }
 
-priv fn conn_flush_interleaved(mut c: Conn, drain_async: bool) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn conn_flush_interleaved(mut c: Conn, drain_async: bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     if c.tx.len() == 0u64 { return }
     conn_compact_rx_all(mut c)
     let res: Result<(), Error> = try {
@@ -98,7 +98,7 @@ priv fn conn_compact_rx(mut c: Conn) {
     }
 }
 
-priv fn conn_read_exact(mut c: Conn, need: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn conn_read_exact(mut c: Conn, need: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     while c.rx.len() - c.rx_pos < need {
         conn_compact_rx(mut c)
         let n: u64 = try { transport_read_some_timeout_ms(mut c.transport, mut c.rx, READ_CHUNK, c.io_timeout_ms)? } catch {
@@ -156,7 +156,7 @@ priv fn conn_peek_header(mut c: Conn) -> (u8, u64) fails { Error } {
     (tag, body_len)
 }
 
-priv fn conn_read_msg(mut c: Conn) -> BackendMsg needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn conn_read_msg(mut c: Conn) -> BackendMsg needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     conn_read_exact(mut c, 5u64)?
     let (tag, body_len): (u8, u64) = conn_peek_header(mut c)?
     c.rx_pos += 5u64
@@ -164,7 +164,7 @@ priv fn conn_read_msg(mut c: Conn) -> BackendMsg needs { std.sys.Net, std.sys.Po
     conn_decode_ready_frame(mut c, tag, body_len)?
 }
 
-priv fn read_msg_preserving_err(mut c: Conn, mut first_err: Option<ServerError>) -> BackendMsg needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn read_msg_preserving_err(mut c: Conn, mut first_err: Option<ServerError>) -> BackendMsg needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     try {
         conn_read_msg(mut c)?
     } catch {
@@ -179,7 +179,7 @@ priv fn read_msg_preserving_err(mut c: Conn, mut first_err: Option<ServerError>)
     }
 }
 
-priv fn read_non_async_preserving_err(mut c: Conn, mut first_err: Option<ServerError>) -> BackendMsg needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn read_non_async_preserving_err(mut c: Conn, mut first_err: Option<ServerError>) -> BackendMsg needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     while true {
         let msg: BackendMsg = read_msg_preserving_err(mut c, mut first_err)?
         if inbox_record_async(mut c.inbox, move msg) is .Some(other) {
@@ -189,7 +189,7 @@ priv fn read_non_async_preserving_err(mut c: Conn, mut first_err: Option<ServerE
     .EmptyQueryResponse
 }
 
-priv fn conn_send_simple_query(mut c: Conn, sql: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn conn_send_simple_query(mut c: Conn, sql: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     if c.closed { fail .Closed }
     c.tx.clear()
     let enc_err: Option<Error> = try {
@@ -223,7 +223,7 @@ priv fn bytes_to_utf8(data: [u8], label: str) -> str fails { Error } {
     }
 }
 
-priv fn conn_flush_deadline(mut c: Conn, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn conn_flush_deadline(mut c: Conn, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     if c.tx.len() == 0u64 { return }
     let res: Result<(), Error> = try {
         transport_write_all_deadline(mut c.transport, c.tx.view_of(), deadline_ns, "startup timed out")?
@@ -234,7 +234,7 @@ priv fn conn_flush_deadline(mut c: Conn, deadline_ns: u64) needs { std.sys.Net, 
     conn_finish_flush(mut c, move res)?
 }
 
-priv fn conn_read_exact_deadline(mut c: Conn, need: u64, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn conn_read_exact_deadline(mut c: Conn, need: u64, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     while c.rx.len() - c.rx_pos < need {
         conn_compact_rx(mut c)
         let n: u64 = try { transport_read_some_deadline(mut c.transport, mut c.rx, READ_CHUNK, deadline_ns, "startup timed out")? } catch {
@@ -250,7 +250,7 @@ priv fn conn_read_exact_deadline(mut c: Conn, need: u64, deadline_ns: u64) needs
     }
 }
 
-priv fn conn_read_msg_deadline(mut c: Conn, deadline_ns: u64) -> BackendMsg needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn conn_read_msg_deadline(mut c: Conn, deadline_ns: u64) -> BackendMsg needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     conn_read_exact_deadline(mut c, 5u64, deadline_ns)?
     let (tag, body_len): (u8, u64) = conn_peek_header(mut c)?
     c.rx_pos += 5u64
@@ -258,7 +258,7 @@ priv fn conn_read_msg_deadline(mut c: Conn, deadline_ns: u64) -> BackendMsg need
     conn_decode_ready_frame(mut c, tag, body_len)?
 }
 
-priv fn conn_read_non_async_deadline(mut c: Conn, deadline_ns: u64) -> BackendMsg needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn conn_read_non_async_deadline(mut c: Conn, deadline_ns: u64) -> BackendMsg needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     while true {
         let msg: BackendMsg = conn_read_msg_deadline(mut c, deadline_ns)?
         if inbox_record_async(mut c.inbox, move msg) is .Some(other) {

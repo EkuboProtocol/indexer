@@ -1,4 +1,5 @@
 Workspace {
+    toolchain: "0.0.28"
     members: [
         "abi"
         "pg"
@@ -11,6 +12,6 @@ Workspace {
         "ekubo_indexer"
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
     ]
 }

@@ -503,7 +503,7 @@ pub fn launchy_reward_factory(
     chain_id: i64,
     key: pkg_types.EventKey,
     token_class: uint.U256,
-) -> Option<uint.U256> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Option<uint.U256> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let sql = "SELECT factory FROM starknet_launchy_events WHERE chain_id = $1 AND token = $2 AND token_class = $3 AND kind = 'created' AND (fields->>'deployed_class')::numeric = $3 AND event_id < compute_event_id($4, $5, $6)"
     let params: Vec<pg.Param> = [
         pkg_types.param_i64(chain_id),
@@ -530,7 +530,7 @@ pub fn decode_launchy_block(
     chain_id: i64,
     block: pkg_types.StreamStarknetBlock,
     rpc_url: str,
-) -> Vec<pkg_types.DaoOp> needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Vec<pkg_types.DaoOp> needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let block_number = block.header.number
     let sels = launchy_selectors()
     let classes = Map.new<str, uint.U256>()

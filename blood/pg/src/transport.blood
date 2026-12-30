@@ -550,14 +550,21 @@ priv fn upgrade_tls(
     move server_name: tls.ServerName,
     move roots: tls.TrustStore,
     deadline_ns: u64,
-) -> TlsTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+) -> TlsTransport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let raw_fd: std.os.Fd = tcp_into_fd(move tcp)
     let seed: [u8; 32] = [0u8; 32]
     defer std.mem.volatile_zero(mut seed)
     let (fd, poll): (std.os.Fd, std.sys.Poller) = prepare_tls_resources(move raw_fd, deadline_ns, mut seed)?
     let tls_cfg: tls.ClientConfig = tls.ClientConfig { server_name, roots }
-    // `tls.io.Handshake.client_manual` still takes `seed: [u8; 32]` by value in `pkg/tls/io`.
-    let initial: tls.io.Handshake = tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, std.sys.Clock.wall())
+    let initial: tls.io.Handshake = try {
+        tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, std.sys.Clock.wall())?
+    } catch {
+        err => {
+            // The constructor closes the socket on failure. We still own the poller.
+            close_poller_quiet(mut poll)
+            fail map_tls_err(err)
+        }
+    }
     std.mem.volatile_zero(mut seed)
     let events: Vec<std.sys.PollEvent> = []
     loop (hs: tls.io.Handshake = initial) {
@@ -609,7 +616,7 @@ priv fn tls_wait_deadline(mut t: TlsTransport, want: std.sys.Interest, deadline_
 
 /// Advances one TLS write/flush step: `.Some(0)` means the flush completed,
 /// `.Some(n)` wrote `n` bytes, and `.None` is blocked awaiting peer capacity.
-priv fn tls_write_progress(mut t: TlsTransport, data: [u8], at: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
+priv fn tls_write_progress(mut t: TlsTransport, data: [u8], at: u64) -> Option<u64> needs { std.sys.Net, tls.Tls } fails { Error } {
     if at == data.len() {
         match t.stream.flush() {
             tls.io.Flush.Done => .Some(0u64),
@@ -630,7 +637,7 @@ priv fn tls_write_progress(mut t: TlsTransport, data: [u8], at: u64) -> Option<u
     }
 }
 
-priv fn tls_write_all(mut t: TlsTransport, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn tls_write_all(mut t: TlsTransport, data: [u8]) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let at: u64 = 0u64
     while at < data.len() || t.stream.wants_write() {
         let blocked: bool = match tls_write_progress(mut t, data, at)? {
@@ -642,7 +649,7 @@ priv fn tls_write_all(mut t: TlsTransport, data: [u8]) needs { std.sys.Net, std.
     }
 }
 
-priv fn drain_tls_nb_bounded(mut t: TlsTransport, mut rx: std.bytes.Bytes, max_rx_bytes: u64, drain_async: bool, mut inbox: AsyncInbox) needs { std.sys.Net } fails { Error } {
+priv fn drain_tls_nb_bounded(mut t: TlsTransport, mut rx: std.bytes.Bytes, max_rx_bytes: u64, drain_async: bool, mut inbox: AsyncInbox) needs { std.sys.Net, tls.Tls } fails { Error } {
     drain_inbox_if_async(mut inbox, mut rx, drain_async)
     while rx.len() < max_rx_bytes {
         // `tls.io.Stream.read` decrypts one TLS record at a time (up to 16 KiB plaintext);
@@ -666,7 +673,7 @@ priv fn tls_flush_interleaved(
     drain_async: bool,
     mut inbox: AsyncInbox,
     timeout_ms: u64,
-) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let at: u64 = 0u64
     let n_total: u64 = data.len()
     while at < n_total || t.stream.wants_write() {
@@ -693,7 +700,7 @@ priv fn tls_flush_interleaved(
     }
 }
 
-priv fn tls_read_some_timeout_ms(mut t: TlsTransport, mut dst: std.bytes.Bytes, timeout_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn tls_read_some_timeout_ms(mut t: TlsTransport, mut dst: std.bytes.Bytes, timeout_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     while true {
         match tls_try_read_some(mut t, mut dst)? {
             .Bytes(n) => return n,
@@ -713,11 +720,11 @@ priv fn tls_read_some_timeout_ms(mut t: TlsTransport, mut dst: std.bytes.Bytes, 
     0u64
 }
 
-priv fn tls_read_some(mut t: TlsTransport, mut dst: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn tls_read_some(mut t: TlsTransport, mut dst: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     tls_read_some_timeout_ms(mut t, mut dst, 0u64)?
 }
 
-priv fn tls_try_read_some(mut t: TlsTransport, mut dst: std.bytes.Bytes) -> TryRead needs { std.sys.Net } fails { Error } {
+priv fn tls_try_read_some(mut t: TlsTransport, mut dst: std.bytes.Bytes) -> TryRead needs { std.sys.Net, tls.Tls } fails { Error } {
     let cur: tls.io.Stream = move t.stream
     let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut dst)
     t.stream = next
@@ -729,7 +736,7 @@ priv fn tls_try_read_some(mut t: TlsTransport, mut dst: std.bytes.Bytes) -> TryR
     }
 }
 
-priv fn tls_close(move t: TlsTransport, failed: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn tls_close(move t: TlsTransport, failed: bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let TlsTransport { stream, poll, events: _ } = move t
     close_poller_quiet(mut poll)
     if failed {
@@ -739,7 +746,7 @@ priv fn tls_close(move t: TlsTransport, failed: bool) needs { std.sys.Net, std.s
     }
 }
 
-priv fn transport_try_write_terminate(mut tr: Transport, data: [u8]) needs { std.sys.Net } {
+priv fn transport_try_write_terminate(mut tr: Transport, data: [u8]) needs { std.sys.Net, tls.Tls } {
     if data.len() == 0u64 { return }
     let cur: Transport = move tr
     match cur {
@@ -767,7 +774,7 @@ priv fn transport_flush_interleaved(
     drain_async: bool,
     mut inbox: AsyncInbox,
     timeout_ms: u64,
-) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     if data.len() == 0u64 { return }
     let cur: Transport = move tr
     match cur {
@@ -790,7 +797,7 @@ priv fn transport_flush_interleaved(
     }
 }
 
-priv fn transport_try_drain_once(mut tr: Transport, mut rx: std.bytes.Bytes, max_rx_bytes: u64) needs { std.sys.Net } {
+priv fn transport_try_drain_once(mut tr: Transport, mut rx: std.bytes.Bytes, max_rx_bytes: u64) needs { std.sys.Net, tls.Tls } {
     if rx.len() >= max_rx_bytes { return }
     let cur: Transport = move tr
     let dummy: AsyncInbox = new_dummy_async_inbox()
@@ -861,7 +868,7 @@ priv fn transport_read_some_timeout_ms(
     mut dst: std.bytes.Bytes,
     max_bytes: u64,
     timeout_ms: u64,
-) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let cur: Transport = move tr
     match cur {
         .Plain(tcp) => {
@@ -980,7 +987,7 @@ priv fn tcp_read_some_deadline(
     leave_nonblocking(t.fd, move res)?
 }
 
-priv fn tls_write_all_deadline(mut t: TlsTransport, data: [u8], deadline_ns: u64, timeout_msg: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn tls_write_all_deadline(mut t: TlsTransport, data: [u8], deadline_ns: u64, timeout_msg: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     if deadline_ns == std.u64.MAX { tls_write_all(mut t, data)?; return }
     let at: u64 = 0u64
     while at < data.len() || t.stream.wants_write() {
@@ -994,7 +1001,7 @@ priv fn tls_write_all_deadline(mut t: TlsTransport, data: [u8], deadline_ns: u64
     }
 }
 
-priv fn tls_read_some_deadline(mut t: TlsTransport, mut dst: std.bytes.Bytes, deadline_ns: u64, timeout_msg: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn tls_read_some_deadline(mut t: TlsTransport, mut dst: std.bytes.Bytes, deadline_ns: u64, timeout_msg: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     if deadline_ns == std.u64.MAX { return tls_read_some(mut t, mut dst)? }
     while true {
         if deadline_expired(deadline_ns) { fail Error.Io(timeout_msg.clone()) }
@@ -1007,7 +1014,7 @@ priv fn tls_read_some_deadline(mut t: TlsTransport, mut dst: std.bytes.Bytes, de
     0u64
 }
 
-priv fn transport_write_all_deadline(mut tr: Transport, data: [u8], deadline_ns: u64, timeout_msg: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn transport_write_all_deadline(mut tr: Transport, data: [u8], deadline_ns: u64, timeout_msg: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     if data.len() == 0u64 { return }
     let cur: Transport = move tr
     match cur {
@@ -1030,7 +1037,7 @@ priv fn transport_read_some_deadline(
     max_bytes: u64,
     deadline_ns: u64,
     timeout_msg: str,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let cur: Transport = move tr
     match cur {
         .Plain(tcp) => {
@@ -1046,7 +1053,7 @@ priv fn transport_read_some_deadline(
     }
 }
 
-priv fn transport_try_read_some(mut tr: Transport, mut dst: std.bytes.Bytes, max_bytes: u64) -> TryRead needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn transport_try_read_some(mut tr: Transport, mut dst: std.bytes.Bytes, max_bytes: u64) -> TryRead needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let cur: Transport = move tr
     match cur {
         .Plain(tcp) => {
@@ -1062,7 +1069,7 @@ priv fn transport_try_read_some(mut tr: Transport, mut dst: std.bytes.Bytes, max
     }
 }
 
-priv fn transport_close(move tr: Transport, failed: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn transport_close(move tr: Transport, failed: bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     match move tr {
         .Plain(tcp) => tcp.close(),
         .Tls(tls_t) => tls_close(move tls_t, failed),

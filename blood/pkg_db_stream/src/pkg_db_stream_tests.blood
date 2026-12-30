@@ -393,7 +393,7 @@ test "recovery tries the stored and finalized blocks from the highest down, then
 }
 
 test "run_migrations disables worker io_timeout_ms during slow DDL and restores it afterwards" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.Tasks = std.tasks.PoolTasks } {
         let (_, nonce) = std.sys.Fs.temp_seed("mig")
         let tmp_dir = "/tmp/ekubo-mig-timeout-test-${nonce}"
         std.sys.Fs.make_dir_all(tmp_dir)?

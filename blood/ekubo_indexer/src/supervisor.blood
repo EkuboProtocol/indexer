@@ -89,7 +89,7 @@ pub fn acquire_chain_lock(
     chain_id: i64,
     wtag: str,
     cancel: std.tasks.CancelToken,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { pkg_types.IndexerError } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { pkg_types.IndexerError } {
     let started_ns = std.sys.Clock.now()
     let next_log_ms: u64 = pkg_db_stream.ADVISORY_LOCK_LOG_INTERVAL_MS
     let delay_ms: u64 = pkg_db_stream.ADVISORY_LOCK_INITIAL_DELAY_MS

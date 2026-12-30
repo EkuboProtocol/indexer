@@ -23,7 +23,7 @@ pub fn dao_exec_checked(
     sql: str,
     params: [pg.Param],
     label: str,
-) -> i64 needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     try { conn.exec(sql, params, 0u64, .Auto)? } catch {
         e => fail pkg_types.IndexerError.Db("${label} failed: ${e}"),
     }
@@ -34,7 +34,7 @@ pub fn dao_query_checked(
     sql: str,
     params: [pg.Param],
     label: str,
-) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     try { conn.query(sql, params, 0u64, .Auto)? } catch {
         e => fail pkg_types.IndexerError.Db("${label} failed: ${e}"),
     }
@@ -43,7 +43,7 @@ pub fn dao_query_checked(
 pub fn dao_try_acquire_lock(
     mut conn: pg.Conn,
     chain_id: i64,
-) -> bool needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
     let res = dao_query_checked(
         mut conn,
@@ -60,7 +60,7 @@ pub fn dao_try_acquire_lock(
 pub fn dao_release_lock(
     mut conn: pg.Conn,
     chain_id: i64,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
     let res = dao_query_checked(
         mut conn,
@@ -76,7 +76,7 @@ pub fn dao_release_lock(
 pub fn dao_load_cursor(
     mut conn: pg.Conn,
     chain_id: i64,
-) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
     let res = dao_query_checked(
         mut conn,
@@ -97,7 +97,7 @@ pub fn dao_load_previous_block_cursor(
     mut conn: pg.Conn,
     chain_id: i64,
     before: i64,
-) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 2] = [pkg_types.param_i64(chain_id), pkg_types.param_i64(before)]
     let res = dao_query_checked(
         mut conn,
@@ -117,7 +117,7 @@ pub fn dao_load_previous_block_cursor(
 pub fn dao_load_finalized_cursor(
     mut conn: pg.Conn,
     chain_id: i64,
-) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Option<pkg_types.IndexerCursor> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 1] = [pkg_types.param_i64(chain_id)]
     let res = dao_query_checked(
         mut conn,
@@ -140,7 +140,7 @@ pub fn dao_write_cursor(
     cursor: pkg_types.IndexerCursor,
     expected_cursor: pkg_types.IndexerCursor,
     head: Option<pkg_types.BlockHead>,
-) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> pkg_types.IndexerCursor needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let head_num: Option<i64> = match head { .Some(h) => .Some(h.number), .None => .None }
     let head_hash: Option<uint.U256> = match head { .Some(h) => .Some(h.hash), .None => .None }
     let head_time: Option<i64> = match head { .Some(h) => .Some(h.time_ms), .None => .None }
@@ -171,7 +171,7 @@ pub fn dao_update_finalized_cursor(
     chain_id: i64,
     expected_cursor: pkg_types.IndexerCursor,
     finalized_cursor: pkg_types.IndexerCursor,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 5] = [
         pkg_types.param_i64(finalized_cursor.order_key),
         pkg_types.param_numeric_opt_u256(finalized_cursor.unique_key),
@@ -193,7 +193,7 @@ pub fn dao_delete_old_block_numbers(
     mut conn: pg.Conn,
     chain_id: i64,
     invalidated_block_number: i64,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     let params: [pg.Param; 2] = [
         pkg_types.param_i64(chain_id),
         pkg_types.param_i64(invalidated_block_number),
@@ -212,7 +212,7 @@ pub fn dao_insert_block(
     chain_id: i64,
     block: pkg_types.BlockHead,
     num_events: i32,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     if num_events == 0i32 {
         return
     }
@@ -237,7 +237,7 @@ pub fn dao_insert_block_if_absent(
     chain_id: i64,
     block: pkg_types.BlockHead,
     num_events: i32,
-) needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     if num_events == 0i32 {
         return
     }
@@ -260,7 +260,7 @@ pub fn dao_load_discovered_addresses(
     mut conn: pg.Conn,
     chain_id: i64,
     source: pkg_types.DiscoveredAddressSource,
-) -> Vec<abi.Address20> needs { std.sys.Net, std.sys.Poll } fails { pkg_types.IndexerError } {
+) -> Vec<abi.Address20> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pkg_types.IndexerError } {
     match source.kind {
         .ZeroSeedLaunchToken => {
             let params: [pg.Param; 2] = [
