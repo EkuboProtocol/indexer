@@ -13,7 +13,7 @@ async function seedCursor(client: Client, chainId: number) {
 }
 
 test("indexer_cursor carries the chain head as typed columns", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   const { rows } = await client.query<{
     column_name: string;
@@ -54,7 +54,7 @@ test("indexer_cursor carries the chain head as typed columns", async () => {
 });
 
 test("the migration removes the empty blocks already stored", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   // Nothing should be left that a cascade could never match a child for.
   const { rows } = await client.query<{ count: number }>(
@@ -64,7 +64,7 @@ test("the migration removes the empty blocks already stored", async () => {
 });
 
 test("the empty block sweep and the index that served it are gone", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   const { rows: fn } = await client.query<{ count: number }>(
     `SELECT COUNT(*)::int AS count FROM pg_proc p
@@ -81,7 +81,7 @@ test("the empty block sweep and the index that served it are gone", async () => 
 });
 
 test("get_chain_head_time prefers the cursor and falls back to blocks", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   await seedCursor(client, 7);
 
   // No head recorded yet and no blocks: nothing to report.
@@ -119,7 +119,7 @@ test("get_chain_head_time prefers the cursor and falls back to blocks", async ()
 });
 
 test("reward period readiness follows the cursor head, not the last event block", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   await seedCursor(client, 7);
 
   // compute_pending_reward_periods used MAX(block_time) over blocks. On a
@@ -136,7 +136,7 @@ test("reward period readiness follows the cursor head, not the last event block"
 });
 
 test("the 'blocks' notification follows the head, not the blocks table", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   // quoter-service LISTENs on 'blocks' and re-syncs when it fires. If that
   // stayed on the blocks insert it would stop hearing about empty blocks, and
@@ -165,7 +165,7 @@ test("the 'blocks' notification follows the head, not the blocks table", async (
 });
 
 test("rewinding the cursor clears the head rather than keeping the orphaned one", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   await seedCursor(client, 7);
   await client.query(
     `INSERT INTO blocks (chain_id, block_number, block_hash, block_time, num_events)
@@ -210,7 +210,7 @@ test("rewinding the cursor clears the head rather than keeping the orphaned one"
 });
 
 test("the oracle TWAP window ends at the chain head", async () => {
-  const client = await createClient();
+  await using client = await createClient();
 
   const { rows } = await client.query<{ prosrc: string }>(
     `SELECT prosrc FROM pg_proc p
@@ -227,7 +227,7 @@ test("writeCursor keeps the last known head base fee instead of blanking it", as
   // quotes (shared-quoter-service/src/db.rs). A block derived from eth_getLogs
   // has no base fee to report, and 00127 removes the only other place one was
   // stored, so a null write must not clobber the column.
-  const client = await createClient();
+  await using client = await createClient();
   const chainId = 991_001;
 
   await client.query(`DELETE FROM indexer_cursor WHERE chain_id = $1`, [
@@ -289,7 +289,7 @@ test("writeCursor keeps the last known head base fee instead of blanking it", as
 });
 
 test("blocks no longer carries base_fee_per_gas", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const { rows } = await client.query(
     `SELECT column_name FROM information_schema.columns
      WHERE table_name = 'blocks' AND column_name = 'base_fee_per_gas'`,

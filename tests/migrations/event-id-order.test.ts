@@ -1,3 +1,4 @@
+import { rejects } from "node:assert/strict";
 import { expect, test } from "bun:test";
 import { createClient } from "../helpers/db.js";
 
@@ -21,8 +22,8 @@ test("event IDs keep the order of blocks, transactions and logs", async () => {
     // Halfway through the range the sum once overflowed.
     expect(await id(2 ** 31, 0, 0)).toBe(1n);
     expect(await id(2 ** 32 - 2, 65_535, 65_535)).toBe(2n ** 63n - 2n ** 32n);
-    expect(id(5, 65_535, 65_536)).rejects.toThrow("out of allowed range");
-    expect(id(2 ** 32 - 1, 0, 0)).rejects.toThrow("out of allowed range");
+    await rejects(id(5, 65_535, 65_536), /out of allowed range/);
+    await rejects(id(2 ** 32 - 1, 0, 0), /out of allowed range/);
   } finally {
     await client.close();
   }

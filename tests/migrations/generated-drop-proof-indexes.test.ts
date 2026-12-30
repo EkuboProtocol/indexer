@@ -26,7 +26,7 @@ async function seedProofs(client: Client, drops: number, perDrop: number) {
 }
 
 test("the claims lookup by address is an index scan, not a table scan", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   await seedProofs(client, 20, 2000); // 40,000 rows
 
   const { rows } = await client.query<{ "QUERY PLAN": string }>(
@@ -41,7 +41,7 @@ test("the claims lookup by address is an index scan, not a table scan", async ()
 });
 
 test("the per-drop totals aggregate does not touch the proof-laden heap", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   await seedProofs(client, 20, 2000);
 
   const { rows } = await client.query<{ "QUERY PLAN": string }>(
@@ -53,7 +53,7 @@ test("the per-drop totals aggregate does not touch the proof-laden heap", async 
 });
 
 test("both indexes exist with the expected definitions", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const { rows } = await client.query<{ indexname: string; indexdef: string }>(
     `SELECT indexname, indexdef FROM pg_indexes
      WHERE schemaname = 'incentives' AND tablename = 'generated_drop_proof' ORDER BY indexname`,

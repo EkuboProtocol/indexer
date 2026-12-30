@@ -53,7 +53,7 @@ async function viewed(client: Client, poolKeyId: number) {
 }
 
 test("the stored value is the GREATEST over the five state tables, and the view reads it", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const pool = await seedPool(client, 7, "2000");
 
   // No pool_states row yet: not in the view, not in the table.
@@ -84,7 +84,7 @@ test("the stored value is the GREATEST over the five state tables, and the view 
 });
 
 test("a reorg that removes the newest state lowers the stored value exactly", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const pool = await seedPool(client, 7, "2000");
   await setPoolState(client, pool, 100);
   await client.query(
@@ -117,7 +117,7 @@ async function rowVersion(client: Client, poolKeyId: number) {
 }
 
 test("state rewrites that do not move last_event_id leave the stored row untouched", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const pool = await seedPool(client, 7, "2000");
   await setPoolState(client, pool, 100);
   const before = await rowVersion(client, pool);
@@ -146,7 +146,7 @@ test("state rewrites that do not move last_event_id leave the stored row untouch
 });
 
 test("the driving index and the denormalised key columns are in place", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const pool = await seedPool(client, 7, "2000");
   await setPoolState(client, pool, 100);
 
@@ -228,7 +228,7 @@ test("applying 00123 over existing pools seeds every one of them", async () => {
 });
 
 test("each mutable state table has both triggers, and the UPDATE one only fires on a real move", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const { rows } = await client.query<{
     tgrelid: string;
     tgname: string;
@@ -271,7 +271,7 @@ test("each mutable state table has both triggers, and the UPDATE one only fires 
 });
 
 test("a repair re-syncs the denormalised keys the view joins on", async () => {
-  const client = await createClient();
+  await using client = await createClient();
   const pool = await seedPool(client, 7, "2000");
   await setPoolState(client, pool, 100);
 
