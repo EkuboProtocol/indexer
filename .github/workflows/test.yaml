@@ -16,26 +16,65 @@ jobs:
     runs-on: ubuntu-latest
     env:
       BLOOD_VERSION: "0.0.28"
+      BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+      # Reuse compiler output, never a test result.
+      BLOOD_NO_VERDICT_CACHE: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - run: bun ci
-      - name: Install Blood ${{ env.BLOOD_VERSION }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
-          curl -fsSL "https://github.com/anomalyco/blood/raw/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh --version "${BLOOD_VERSION}"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Blood typecheck, unit tests, and release binary build
-        working-directory: blood
-        run: |
-          blood pkg fetch
-          blood check --all-errors
-          blood test --release --all-reaching
-          mkdir -p bin
-          blood build --release ekubo_indexer.main -o bin/ekubo-indexer
+      - parallel:
+          - uses: actions/checkout@v4
+          - uses: actions/cache@v6
+            with:
+              path: ${{ runner.temp }}/blood.tar.gz
+              key: blood-archive-${{ env.BLOOD_SHA256 }}
+          - name: Locate Clang and LLD
+            run: |
+              if command -v clang && command -v ld.lld; then exit 0; fi
+              for dir in /usr/lib/llvm-*/bin; do
+                if [[ -x "$dir/clang" && -x "$dir/ld.lld" ]]; then
+                  echo "$dir" >> "$GITHUB_PATH"
+                  exit 0
+                fi
+              done
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends clang lld
+          - uses: oven-sh/setup-bun@v2
+            with:
+              bun-version: 1.5.0
+      - parallel:
+          - name: Verify and install Blood ${{ env.BLOOD_VERSION }}
+            working-directory: ${{ runner.temp }}
+            run: |
+              if [[ ! -f blood.tar.gz ]]; then
+                curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o blood.tar.gz
+              fi
+              echo "$BLOOD_SHA256  blood.tar.gz" | sha256sum --check
+              mkdir blood
+              tar xzf blood.tar.gz -C blood
+              ./blood/blood version
+              echo "$PWD/blood" >> "$GITHUB_PATH"
+          # Blood validates package contents and object receipts. Leave
+          # the workspace database and all test verdicts on this runner.
+          - uses: actions/cache@v6
+            with:
+              path: |
+                ~/.cache/blood/v1/pkgs
+                ~/.cache/blood/objs
+                ~/.cache/blood/toolchain
+              key: blood-objects-v1-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('blood/**/*.blood', 'blood/package.lock') }}
+              restore-keys: |
+                blood-objects-v1-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+          - run: bun ci
+      - parallel:
+          - name: Pull the disposable test database image
+            run: docker pull postgres:18
+          - name: Blood typecheck, unit tests, and release binary build
+            working-directory: blood
+            run: |
+              blood pkg fetch
+              blood check --all-errors
+              blood test --release --all-reaching
+              mkdir -p bin
+              blood build --release ekubo_indexer.main -o bin/ekubo-indexer
       - name: End-to-end tests on PostgreSQL 18
         run: bun tests/e2e/run.ts blood/bin/ekubo-indexer
 
@@ -43,11 +82,15 @@ jobs:
     name: Format, lint and types
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-      - run: bun ci
-      # Lint reads the monitor Worker's tsconfig, which needs its own types.
-      - run: npm ci --prefix infra/indexer-monitor
+      - parallel:
+          - uses: actions/checkout@v4
+          - uses: oven-sh/setup-bun@v2
+            with:
+              bun-version: 1.5.0
+      - parallel:
+          - run: bun ci
+          # Lint reads the monitor Worker's tsconfig, which needs its own types.
+          - run: npm ci --prefix infra/indexer-monitor
 
       # Every step runs even when an earlier one fails, so one push reports
       # every kind of problem at once.
@@ -75,8 +118,11 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - parallel:
+          - uses: actions/checkout@v4
+          - uses: oven-sh/setup-bun@v2
+            with:
+              bun-version: 1.5.0
       - run: bun ci
       # Each shard runs every fourth test file. Runs the "test" script so CI
       # and local runs share one timeout. A "./" prefix makes Bun treat each
@@ -85,4 +131,6 @@ jobs:
         run: |
           files=$(find ./tests -name '*.test.ts' | LC_ALL=C sort | awk -v n=4 -v i=${{ matrix.shard }} '(NR - 1) % n == i - 1')
           test -n "$files"
-          bun run test $files
+          # Two processes per four-core runner. As in the local test script,
+          # each process can share the migration template between files.
+          bun run test --parallel=2 --no-isolate $files
