@@ -23,7 +23,7 @@
     "@typescript/native": "npm:typescript@^7.0.2",
     "oxfmt": "0.80.0",
     "oxlint": "1.95.0",
-    "oxlint-tsgolint": "^7.0.2008",
+    "oxlint-tsgolint": "^7.1.2000",
     "postgres": "4.1.1",
     "viem": "^2.58.10"
   }
