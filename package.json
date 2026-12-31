@@ -21,7 +21,7 @@
     "@electric-sql/pglite": "^0.5.17",
     "@types/bun": "^1.4.5",
     "@typescript/native": "npm:typescript@^7.0.2",
-    "oxfmt": "0.80.0",
+    "oxfmt": "0.84.0",
     "oxlint": "1.95.0",
     "oxlint-tsgolint": "^7.0.2008",
     "postgres": "4.1.1",
